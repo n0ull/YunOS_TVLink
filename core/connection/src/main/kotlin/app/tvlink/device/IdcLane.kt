@@ -146,14 +146,25 @@ internal class IdcLane(
     ): DeviceTarget? {
         control.requireTurn()
         when (input) {
-            is Candidate -> return candidate(input, work)
-            is Died -> died(input.session, input.observedAt, work)
-            is RetryDue ->
+            is Candidate -> {
+                return candidate(input, work)
+            }
+
+            is Died -> {
+                died(input.session, input.observedAt, work)
+            }
+
+            is RetryDue -> {
                 if (input.selectionId == selected?.lease?.selectionId && input.retryId == retryId) {
                     retryId = null
                     startAttempt(AttemptOrigin.AUTOMATIC, work)
                 }
-            SlotReleased -> waitingForSlot?.let { startAttempt(it, work) }
+            }
+
+            SlotReleased -> {
+                waitingForSlot?.let { startAttempt(it, work) }
+            }
+
             is Drain -> {
                 if (accepted?.inbox === input.inbox) inbound.drain(input.inbox, work) else inbound.discard(input.inbox)
             }
@@ -164,14 +175,21 @@ internal class IdcLane(
     fun retry(work: MutableList<() -> Unit>): RetryOutcome {
         control.requireTurn()
         return when (status.phase) {
-            ChannelPhase.READY -> RetryOutcome.ALREADY_READY
-            ChannelPhase.CONNECTING, ChannelPhase.RETIRING -> RetryOutcome.BUSY
+            ChannelPhase.READY -> {
+                RetryOutcome.ALREADY_READY
+            }
+
+            ChannelPhase.CONNECTING, ChannelPhase.RETIRING -> {
+                RetryOutcome.BUSY
+            }
+
             ChannelPhase.WAITING_TO_RETRY -> {
                 reconnectJob?.cancel()
                 retryId = null
                 startAttempt(AttemptOrigin.AUTOMATIC, work)
                 RetryOutcome.STARTED
             }
+
             ChannelPhase.IDLE, ChannelPhase.UNAVAILABLE -> {
                 retries = 0
                 startAttempt(AttemptOrigin.MANUAL_RETRY, work)
@@ -473,15 +491,14 @@ internal class IdcLane(
     override fun suspectUnresponsive(session: IdcSessionRef) {
         val bound =
             synchronized(lifecycleLock) {
-                val found = currentIdcBinding
+                val found = currentIdcBinding ?: return
                 val isBindingCurrent =
-                    found != null &&
-                        found.isActive &&
+                    found.isActive &&
                         found.connectionId == session.connectionId &&
                         found.targetLease.selectionId == session.selectionId
                 if (!isBindingCurrent || !healthChecks.add(session)) return
                 found
-            } ?: return
+            }
         scope.launch {
             try {
                 if (!bound.connection.ping() && bound.isActive) bound.connection.shutdown()

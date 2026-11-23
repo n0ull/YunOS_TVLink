@@ -263,10 +263,12 @@ class AppStore(
                 val choice = synchronized(lock) { if (isAccepting) ConnectionInput.Choose(input.target) else null }
                 TurnInput(connection = choice)
             }
+
             Input.Disconnect -> {
                 isStartupEligible = false
                 TurnInput(connection = ConnectionInput.Disconnect)
             }
+
             Input.WifiRouteInvalidated -> {
                 isStartupEligible = false
                 if (state.value.selection.target != null) {
@@ -275,15 +277,31 @@ class AppStore(
                     TurnInput()
                 }
             }
-            is Input.Connection -> TurnInput(connection = input.input)
+
+            is Input.Connection -> {
+                TurnInput(connection = input.input)
+            }
+
             is Input.Remember -> {
                 if (input.input == HistoryInput.Forget) isStartupEligible = false
                 TurnInput(history = input.input)
             }
-            is Input.Restore -> TurnInput(history = HistoryInput.ConfirmRestore(input.proposal))
-            is Input.Shot -> TurnInput(screenshot = input.input)
-            is Input.Applications -> TurnInput(apps = input.input)
-            is Input.Navigate -> TurnInput(navigation = input.action)
+
+            is Input.Restore -> {
+                TurnInput(history = HistoryInput.ConfirmRestore(input.proposal))
+            }
+
+            is Input.Shot -> {
+                TurnInput(screenshot = input.input)
+            }
+
+            is Input.Applications -> {
+                TurnInput(apps = input.input)
+            }
+
+            is Input.Navigate -> {
+                TurnInput(navigation = input.action)
+            }
         }
 
     private fun process(input: Input) {

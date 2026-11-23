@@ -40,6 +40,7 @@ import app.tvlink.screenshot.ScreenshotImage
 import app.tvlink.ui.AppViewModel
 import app.tvlink.ui.icons.AppIcons
 import java.io.IOException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -125,10 +126,11 @@ private fun ScreenshotPreview(
     vm: AppViewModel,
     image: ScreenshotImage?,
     currentSelectionId: Long,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     val loaded by produceState<LoadedScreenshot?>(null, image?.ref) {
         value =
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 val ref = image?.ref ?: return@withContext null
                 val admission = vm.acquireScreenshot(ref)
                 if (admission !is ImageReadAdmission.Acquired) return@withContext null

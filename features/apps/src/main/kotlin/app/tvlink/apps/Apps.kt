@@ -55,7 +55,7 @@ class AppsUpdate internal constructor(
 class Apps(
     private val control: ControlAccess,
     private val idc: IdcAccess,
-    private val clock: MonotonicClock,
+    clock: MonotonicClock,
     private val emit: (AppsInput) -> Boolean,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -197,9 +197,15 @@ class Apps(
         }
         view = view.copy(lastRejection = null)
         when (action) {
-            is AppsAction.Refresh -> if (list == null) startRefresh(time, work)
-            is AppsAction.Open -> startOperation(AppsOperationKind.OPEN, action.packageName, null, time, work)
-            is AppsAction.Install ->
+            is AppsAction.Refresh -> {
+                if (list == null) startRefresh(time, work)
+            }
+
+            is AppsAction.Open -> {
+                startOperation(AppsOperationKind.OPEN, action.packageName, null, time, work)
+            }
+
+            is AppsAction.Install -> {
                 startOperation(
                     AppsOperationKind.INSTALL,
                     action.packageName,
@@ -207,14 +213,24 @@ class Apps(
                     time,
                     work,
                 )
-            is AppsAction.AskUninstall -> askUninstall(action.packageName, time, work)
-            is AppsAction.ConfirmUninstall -> confirmUninstall(action.confirmationId, time, work)
-            is AppsAction.DismissConfirmation ->
+            }
+
+            is AppsAction.AskUninstall -> {
+                askUninstall(action.packageName, time, work)
+            }
+
+            is AppsAction.ConfirmUninstall -> {
+                confirmUninstall(action.confirmationId, time, work)
+            }
+
+            is AppsAction.DismissConfirmation -> {
                 if (confirmation?.prompt?.id ==
                     action.confirmationId
                 ) {
                     dismissConfirmation()
                 }
+            }
+
             is AppsAction.Cancel -> {
                 if (list?.id == action.operationId) {
                     hasPackageDemand = false
@@ -390,6 +406,7 @@ class Apps(
                 if (request != null && request.module == null) request.module = module
                 advanceList(work)
             }
+
             is ModuleObservation.Offline -> {
                 modules.remove(observation.ref)
                 if (module != observation.ref) return
@@ -403,7 +420,10 @@ class Apps(
                 hasPageDemand = visit != null
                 hasPackageDemand = false
             }
-            is ModuleObservation.Payload -> receive(observation, work)
+
+            is ModuleObservation.Payload -> {
+                receive(observation, work)
+            }
         }
     }
 
@@ -527,22 +547,27 @@ class Apps(
         }
         val operation = operations[input.id] ?: return
         when (input.result) {
-            is IdcConnection.WriteResult.Written ->
+            is IdcConnection.WriteResult.Written -> {
                 publishOperation(
                     operation.result.copy(stage = AppsOperationStage.SENT),
                 )
-            is IdcConnection.WriteResult.NotWritten ->
+            }
+
+            is IdcConnection.WriteResult.NotWritten -> {
                 finishOperation(
                     operation,
                     AppsOperationStage.NOT_WRITTEN,
                     AppsProblem.NOT_WRITTEN,
                 )
-            is IdcConnection.WriteResult.Failed ->
+            }
+
+            is IdcConnection.WriteResult.Failed -> {
                 finishOperation(
                     operation,
                     AppsOperationStage.UNCONFIRMED,
                     AppsProblem.UNCONFIRMED,
                 )
+            }
         }
     }
 
@@ -550,17 +575,26 @@ class Apps(
         val request = list ?: return
         if (request.isWriting) return
         when (request.step) {
-            Step.WAKE -> if (request.module != null) sendListStep(request, Step.SYSTEM_INFO, work)
-            Step.SYSTEM_INFO ->
+            Step.WAKE -> {
+                if (request.module != null) sendListStep(request, Step.SYSTEM_INFO, work)
+            }
+
+            Step.SYSTEM_INFO -> {
                 if (request.hasSystemInfo) {
                     readyModule = request.module
                     sendListStep(request, Step.LIST, work)
                 }
-            Step.LIST ->
+            }
+
+            Step.LIST -> {
                 if (request.isFinished || request.isInterrupted) {
                     finishList(if (request.isInterrupted) AppsProblem.INTERRUPTED else null)
                 }
-            Step.OPERATION -> error("An operation cannot occupy the list slot")
+            }
+
+            Step.OPERATION -> {
+                error("An operation cannot occupy the list slot")
+            }
         }
     }
 
@@ -625,7 +659,10 @@ class Apps(
         isList: Boolean,
     ): AppsResources.Slot? =
         when (val result = resources.reserve(session, isList)) {
-            is AppsResources.Admission.Created -> result.slot
+            is AppsResources.Admission.Created -> {
+                result.slot
+            }
+
             is AppsResources.Admission.Rejected -> {
                 reject(result.problem)
                 null

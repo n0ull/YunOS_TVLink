@@ -88,16 +88,29 @@ fun MainShell(
             ) { padding ->
                 Box(Modifier.padding(padding).fillMaxSize()) {
                     when (main.moreSub) {
-                        MoreSub.SCREENSHOT -> ScreenshotScreen(vm)
-                        MoreSub.APPS -> AppsScreen(vm)
-                        MoreSub.SETTINGS -> SettingsScreen(vm)
-                        MoreSub.DONGLE -> key(appView.dongleVisit) { DongleScreen(vm) }
-                        null ->
+                        MoreSub.SCREENSHOT -> {
+                            ScreenshotScreen(vm)
+                        }
+
+                        MoreSub.APPS -> {
+                            AppsScreen(vm)
+                        }
+
+                        MoreSub.SETTINGS -> {
+                            SettingsScreen(vm)
+                        }
+
+                        MoreSub.DONGLE -> {
+                            key(appView.dongleVisit) { DongleScreen(vm) }
+                        }
+
+                        null -> {
                             when (main.tab) {
                                 MainTab.REMOTE -> RemoteScreen(vm)
                                 MainTab.CAST -> CastScreen(vm)
                                 MainTab.MORE -> MoreScreen(vm)
                             }
+                        }
                     }
                 }
             }

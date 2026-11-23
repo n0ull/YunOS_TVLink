@@ -4,16 +4,21 @@ plugins {
     kotlin("multiplatform")
     kotlin("plugin.compose")
     id("org.jetbrains.compose")
-    id("com.github.johnrengelman.shadow") version "8.1.1"
+    id("com.gradleup.shadow") version "9.6.1"
 }
 
 kotlin {
-    jvm()
+    jvm {
+        val mainCompilation = compilations.getByName("main")
+        compilations.create("smoke") {
+            associateWith(mainCompilation)
+        }
+    }
     sourceSets {
         jvmMain.dependencies {
             implementation(compose.desktop.currentOs)
-            implementation("androidx.lifecycle:lifecycle-viewmodel:2.8.7")
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
+            implementation("androidx.lifecycle:lifecycle-viewmodel:2.11.1")
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.11.0")
             implementation(project(":shared"))
         }
     }
@@ -34,7 +39,7 @@ val smokeProbeCompilation =
     kotlin.targets
         .getByName("jvm")
         .compilations
-        .getByName("test")
+        .getByName("smoke")
 
 tasks.register("prepareSmokeProbe") {
     group = "verification"
@@ -69,7 +74,7 @@ val shadowJarTask =
         archiveClassifier.set("")
         archiveVersion.set("")
         from(sourceSets["jvmMain"].output)
-        configurations = listOf(jvmRuntimeConfig.get())
+        configurations.set(listOf(jvmRuntimeConfig.get()))
         mergeServiceFiles()
         manifest {
             attributes["Main-Class"] = compose.desktop.application.mainClass
@@ -78,7 +83,7 @@ val shadowJarTask =
         exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
     }
 
-val distribNoJre by tasks.registering(DefaultTask::class) {
+tasks.register<DefaultTask>("distribNoJre") {
     group = "distribution"
     description = "Assemble the portable (no-JRE) distribution: fat jar + launcher bat"
     dependsOn(shadowJarTask)

@@ -7,7 +7,6 @@ import app.tvlink.device.RemoteFailureReason
 import app.tvlink.device.TextSubmission
 import app.tvlink.proto.ib.RcKey
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -22,12 +21,12 @@ class RemoteFeature(
     private val showNotice: (String) -> Unit,
 ) {
     init {
-        scope.launch(Dispatchers.Default) {
+        scope.launch {
             rc.state.map { it.currentApp }.distinctUntilChanged().collect { app ->
                 if (app != null) showNotice("电视当前应用: $app")
             }
         }
-        scope.launch(Dispatchers.Default) {
+        scope.launch {
             rc.state.map { it.failure }.distinctUntilChanged().collect { failure ->
                 if (failure == null) return@collect
                 if (connection.value.snapshot.selectionId != failure.selectionId) return@collect
@@ -41,7 +40,7 @@ class RemoteFeature(
                 )
             }
         }
-        scope.launch(Dispatchers.Default) {
+        scope.launch {
             asr.delivery.collect { result ->
                 if (result != null && result.source.session == connection.value.context.session) {
                     showNotice(if (result.isSubmitted) "语音指令已写出，电视执行未确认" else "语音指令发送结果未确认")

@@ -59,7 +59,9 @@ Android 和桌面壳各自创建并持有 ViewModel 生命周期后，进入共�
 
 ## 构建与运行
 
-环境要求 **JDK 17** 与 **Android SDK 36**，并在仓库根目录 `local.properties` 中配置 `sdk.dir`。Windows 使用 `gradlew.bat`，Unix 使用 `./gradlew`。
+Android 客户端需要 **Android 6.0（API 23）** 或更高版本。
+
+环境要求 **JDK 17**、**Android SDK Platform 37.2** 与 **Android Build Tools 37.0.0**。在仓库根目录 `local.properties` 中配置 `sdk.dir`。Windows 使用 `gradlew.bat`，Unix 使用 `./gradlew`。
 
 ```bash
 # 运行全部模块测试、ktlint、detekt、Android lint 与契约/架构检查

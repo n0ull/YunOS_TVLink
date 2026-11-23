@@ -84,15 +84,25 @@ internal class AppNavigation {
     private fun applyAction(action: NavigationAction): AppScreen {
         val main = screen as? AppScreen.Main
         return when (action) {
-            is NavigationAction.FindProvisionedDevice -> screen
-            is NavigationAction.SelectTab -> main?.copy(tab = action.tab, moreSub = null) ?: screen
-            is NavigationAction.OpenMore -> main?.copy(tab = MainTab.MORE, moreSub = action.page) ?: screen
-            NavigationAction.Back ->
+            is NavigationAction.FindProvisionedDevice -> {
+                screen
+            }
+
+            is NavigationAction.SelectTab -> {
+                main?.copy(tab = action.tab, moreSub = null) ?: screen
+            }
+
+            is NavigationAction.OpenMore -> {
+                main?.copy(tab = MainTab.MORE, moreSub = action.page) ?: screen
+            }
+
+            NavigationAction.Back -> {
                 when {
                     main == null -> screen
                     main.moreSub == null -> AppScreen.Main()
                     else -> main.copy(moreSub = null)
                 }
+            }
         }
     }
 }

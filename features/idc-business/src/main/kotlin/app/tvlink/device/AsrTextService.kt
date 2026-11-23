@@ -128,13 +128,19 @@ class AsrTextService(
             reconcile(current)
             if (isClosed || observation.ref.session != current) return
             when (observation) {
-                is ModuleObservation.Online -> modules.add(observation.ref)
+                is ModuleObservation.Online -> {
+                    modules.add(observation.ref)
+                }
+
                 is ModuleObservation.Offline -> {
                     modules.remove(observation.ref)
                     active?.takeIf { it.module == observation.ref }?.revoke()
                     if (outcome.value?.source == observation.ref) outcome.value = null
                 }
-                else -> Unit
+
+                else -> {
+                    Unit
+                }
             }
         }
     }

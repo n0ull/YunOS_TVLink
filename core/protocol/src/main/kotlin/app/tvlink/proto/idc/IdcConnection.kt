@@ -242,7 +242,9 @@ class IdcConnection(
                     return true
                 }
 
-                else -> dispatch(p)
+                else -> {
+                    dispatch(p)
+                }
             }
         }
         return false
@@ -431,19 +433,35 @@ class IdcConnection(
         when (p) {
             // maxOf 防回退:周期心跳与 ping() 并发时 ACK 可能乱序到达,
             // 旧值回写会放大 lag 计数,把健康连接误判死亡
-            is HeartBeat ->
+            is HeartBeat -> {
                 synchronized(heartbeatLock) {
                     lastHbAck = maxOf(lastHbAck, p.seq)
                     pendingProbe?.let { probe ->
                         if (p.seq >= probe.sequence) probe.acknowledgement.complete(monotonicMillis())
                     }
                 }
-            is ModuleAvailability -> updateModule(p)
-            is VConnSyn -> Unit
-            is VConnFin -> removeModule(p.moduleId)
+            }
 
-            is VConnData -> onVConnData?.invoke(p.moduleId, p.payload)
-            is DevNameUpdate -> deviceInfo = deviceInfo?.copy(name = p.devName)
+            is ModuleAvailability -> {
+                updateModule(p)
+            }
+
+            is VConnSyn -> {
+                Unit
+            }
+
+            is VConnFin -> {
+                removeModule(p.moduleId)
+            }
+
+            is VConnData -> {
+                onVConnData?.invoke(p.moduleId, p.payload)
+            }
+
+            is DevNameUpdate -> {
+                deviceInfo = deviceInfo?.copy(name = p.devName)
+            }
+
             else -> {
                 System.err.println("IdcConnection: unhandled packet id=${p.packetId} (${p.javaClass.simpleName})")
                 onPacket?.invoke(p)

@@ -29,14 +29,14 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android SDK platform 36
-        run: sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+      - name: Install Android SDK platform 37.2
+        run: sdkmanager --install "platforms;android-37.2" "build-tools;37.0.0"
 
       - uses: gradle/actions/setup-gradle@v6
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Developer tooling tests
         run: python -m unittest discover -s scripts/tests -v
@@ -84,8 +84,8 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android SDK platform 36
-        run: sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+      - name: Install Android SDK platform 37.2
+        run: sdkmanager --install "platforms;android-37.2" "build-tools;37.0.0"
 
       - uses: gradle/actions/setup-gradle@v6
 
@@ -97,12 +97,12 @@ jobs:
         with:
           name: androidApp-debug.apk
           path: clients/android/build/outputs/apk/debug/androidApp-debug.apk
+          if-no-files-found: error
           retention-days: 14
 
   desktop:
     name: Desktop (Windows)
     # 仅 Windows 运行：产物为不含 JRE 的便携 fat jar，需用户自备 Java 17+。
-    # 构建命令：./gradlew :desktopApp:distribNoJre
     runs-on: windows-latest
     needs: test-and-lint
     steps:
@@ -117,10 +117,11 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Build portable fat jar
-        run: ./gradlew :desktopApp:distribNoJre
+        shell: pwsh
+        run: .\gradlew.bat :desktopApp:distribNoJre
 
       - name: Headless desktop fixture self-test
         run: python -m scripts.desktop_smoke self-test
@@ -141,4 +142,5 @@ jobs:
         with:
           name: tvlink-desktop-${{ runner.os }}
           path: clients/desktop/build/distrib-no-jre/TVLink-no-jre/
+          if-no-files-found: error
           retention-days: 14

@@ -12,6 +12,6 @@
 
 - **Desktop**：[PlatformPicker.desktop.kt](../../clients/shared/src/desktopMain/kotlin/app/tvlink/ui/widgets/PlatformPicker.desktop.kt) 使用 `java.awt.FileDialog` 按媒体类型后缀过滤，直接把选中本地文件封装为 `PreparedCastMedia(file)` 交付；桌面端无系统媒体库封面向导，音频不附加封面。
 - **Android 主媒体与伴随封面**：[PlatformPicker.android.kt](../../clients/shared/src/androidMain/kotlin/app/tvlink/ui/widgets/PlatformPicker.android.kt) 在 `Dispatchers.IO` 经 `ContentResolver.openInputStream(uri)` 按 `MAX_MEDIA_BYTES = 1 GiB` 预算通过 `PreparedCastMedia.copyToCache` 写入应用私有 `cache/cast` 临时文件：
-  - 当选择类型为 `CastPicker.Kind.AUDIO` 时，直接基于**当前选定 `Uri`** 使用 `MediaMetadataRetriever`（`setDataSource(context, uri)` + `embeddedPicture`，`finally` 内安全 `release()` 兼容 `minSdk = 21`）提取内嵌专辑封面，在 `MAX_COVER_BYTES = 16 MiB` 预算内写入 `"cover.png"` / `"cover.jpg"` 并随主媒体的 `cover: PreparedCastMedia?` 一同交付；提取失败或无封面时退化为无封面，不再按展示名称重查 `MediaStore`。
+  - 当选择类型为 `CastPicker.Kind.AUDIO` 时，直接基于**当前选定 `Uri`** 使用 `MediaMetadataRetriever`（`setDataSource(context, uri)` + `embeddedPicture`，`finally` 内安全 `release()` 以兼容较早的 Android 版本）提取内嵌专辑封面，在 `MAX_COVER_BYTES = 16 MiB` 预算内写入 `"cover.png"` / `"cover.jpg"` 并随主媒体的 `cover: PreparedCastMedia?` 一同交付；提取失败或无封面时退化为无封面，不再按展示名称重查 `MediaStore`。
   - 准备阶段实时轮询 `ensureActive()` 与 `picker.canPrepare(request)` 响应取消或离开；任一提前退出、异常或取消路径均通过 `pendingCover` 与 `pending` 确保主媒体与封面临时缓存只释放一次且不泄漏。
   - 删除失败通过 `picker::recordCacheReleaseFailure` 上报并在 `hasCacheReleaseFailure` 置位后阻止后续排队。

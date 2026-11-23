@@ -14,9 +14,9 @@ internal fun loadLegacyHistory(): StoredTargetResult {
         DeviceTarget(
             ip,
             store.getString("last.name") ?: ip,
-            store.getString("last.model") ?: "",
-            store.getString("last.uuid") ?: "",
-            store.getString("last.mac") ?: "",
+            store.getString("last.model").orEmpty(),
+            store.getString("last.uuid").orEmpty(),
+            store.getString("last.mac").orEmpty(),
             store.getString("last.projectionPort")?.toIntOrNull() ?: 0,
         )
     return if (isValidTarget(target)) StoredTargetResult.Found(target) else StoredTargetResult.Corrupt

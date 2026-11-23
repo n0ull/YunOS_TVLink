@@ -12,7 +12,7 @@ Android 配网页使用 `DongleBlePairer` 管理扫描和选中的配件。`prov
 
 `Provisioning.pair` 只接纳一个在途操作。UTF-8 凭据与安全字段总计最多 4096 字节，接纳前检查 SSID 和安全参数。接纳后页面清空密码，引擎拥有尚未结算的片段，结果和诊断只含状态。
 
-先成功完成服务发现和 CCC 通知订阅后才提交首个凭据片段。写入保持协议顺序与字节分片。匹配当前尝试及当前特征的写确认才推进队列。适配器在同一 Handler 上排队交付原生回调和计时，保障 Link 调用返回后才处理相应事件。Android 在 API 33 及以上向 GATT 提交显式字节数组，API 21–32 通过相同的写确认推进。 [Android BluetoothGatt](https://developer.android.com/reference/android/bluetooth/BluetoothGatt)
+先成功完成服务发现和 CCC 通知订阅后才提交首个凭据片段。写入保持协议顺序与字节分片。匹配当前尝试及当前特征的写确认才推进队列。适配器在同一 Handler 上排队交付原生回调和计时，保障 Link 调用返回后才处理相应事件。Android 在 API 33 及以上向 GATT 提交显式字节数组。较早的 Android 版本通过相同的写确认推进。 [Android BluetoothGatt](https://developer.android.com/reference/android/bluetooth/BluetoothGatt)
 
 首个凭据写提交前，连接断线或连接／发现超时可重连最多三次。GATT 的每次尝试有独立回调。首个凭据写已由 Android 接纳后，断线、写确认失败或超时结束本次操作并显示结果未确认。用户可以在旧操作结束后明确发起新配网。
 

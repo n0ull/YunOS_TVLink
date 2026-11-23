@@ -80,20 +80,23 @@ fun DevicePickerScreen(vm: AppViewModel) {
         Spacer(Modifier.height(24.dp))
 
         when {
-            searching ->
+            searching -> {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                     Text("正在搜索同一 Wi-Fi 下的电视设备…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
 
-            selection.idc.phase == ChannelPhase.CONNECTING ->
+            selection.idc.phase == ChannelPhase.CONNECTING -> {
                 Text("正在连接…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
 
-            selection.idc.phase == ChannelPhase.UNAVAILABLE ->
+            selection.idc.phase == ChannelPhase.UNAVAILABLE -> {
                 Text("连接失败，请确认设备在线后重试", color = MaterialTheme.colorScheme.error)
+            }
 
-            else ->
+            else -> {
                 Text(
                     if (devices.isEmpty()) {
                         "点击下方按钮搜索设备"
@@ -102,6 +105,7 @@ fun DevicePickerScreen(vm: AppViewModel) {
                     },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
         }
 
         Spacer(Modifier.height(16.dp))

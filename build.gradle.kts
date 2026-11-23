@@ -1,24 +1,23 @@
-import io.gitlab.arturbosch.detekt.Detekt
-import io.gitlab.arturbosch.detekt.extensions.DetektExtension
+import dev.detekt.gradle.Detekt
+import dev.detekt.gradle.extensions.DetektExtension
 import java.util.zip.ZipFile
 import org.gradle.jvm.tasks.Jar
 import org.jlleitschuh.gradle.ktlint.KtlintExtension
 import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 
 plugins {
-    kotlin("multiplatform") version "2.1.20" apply false
-    kotlin("android") version "2.1.20" apply false
-    kotlin("plugin.compose") version "2.1.20" apply false
-    kotlin("plugin.serialization") version "2.1.20" apply false
-    id("com.android.application") version "8.13.2" apply false
-    id("com.android.library") version "8.13.2" apply false
-    id("org.jetbrains.compose") version "1.8.0" apply false
+    kotlin("multiplatform") version "2.4.21" apply false
+    kotlin("plugin.compose") version "2.4.21" apply false
+    kotlin("plugin.serialization") version "2.4.21" apply false
+    id("com.android.application") version "9.5.2" apply false
+    id("com.android.kotlin.multiplatform.library") version "9.5.2" apply false
+    id("org.jetbrains.compose") version "1.12.2" apply false
     // 静态分析与格式化
-    id("org.jlleitschuh.gradle.ktlint") version "12.1.2" apply false
-    id("io.gitlab.arturbosch.detekt") version "1.23.8" apply false
+    id("org.jlleitschuh.gradle.ktlint") version "14.2.0" apply false
+    id("dev.detekt") version "2.0.0-alpha.6" apply false
 }
 
-val checkArchitecture by tasks.registering {
+val checkArchitecture = tasks.register("checkArchitecture") {
     group = "verification"
     description = "Checks project dependencies and shared JVM import boundaries."
     val sources = files(
@@ -68,7 +67,7 @@ val checkArchitecture by tasks.registering {
         for ((module, allowed) in allowedDependencies) {
             val actual = project(":$module").configurations.flatMap { it.dependencies }
                 .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
-                .map { it.dependencyProject.name }.filter { it != module }.toSet()
+                .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
             for (dependency in actual - allowed) {
                 violations.add("$module depends on $dependency; allowed: $allowed. Revise docs/architecture/change-feedback.md and consumer checks together.")
             }
@@ -77,16 +76,39 @@ val checkArchitecture by tasks.registering {
     }
 }
 
-val checkDomainContracts by tasks.registering {
+// Resolve classpaths in tasks of their owning projects so Gradle can hold the project lock.
+fun Project.exportContractClasspath(configurationName: String): Provider<File> {
+    val destination = layout.buildDirectory.file("contract-classpaths/$configurationName.txt")
+    val ownerConfigurations = configurations
+    val taskName = "write${configurationName.replaceFirstChar { it.uppercaseChar() }}ForContracts"
+    return tasks.register(taskName) {
+        val classpath = ownerConfigurations.named(configurationName)
+        inputs.files(classpath)
+        outputs.file(destination)
+        doLast {
+            val file = destination.get().asFile
+            file.parentFile.mkdirs()
+            file.writeText(classpath.get().asPath)
+        }
+    }.map { destination.get().asFile }
+}
+
+val compilerContractClasspath = project(":application").exportContractClasspath("kotlinCompilerClasspath")
+val uiContractClasspath = project(":shared").exportContractClasspath("desktopCompileClasspath")
+val engineContractClasspath = project(":application").exportContractClasspath("compileClasspath")
+val domainContractClasspath = project(":screenshot").exportContractClasspath("compileClasspath")
+val screenshotJar = project(":screenshot").layout.buildDirectory.file("libs/screenshot.jar")
+
+val checkDomainContracts = tasks.register("checkDomainContracts") {
     group = "verification"
     description = "Compiles consumer examples to verify domain and UI visibility boundaries."
     dependsOn(":protocol:jar", ":application:jar", ":cast:jar", ":connection:jar", ":discovery:jar", ":screenshot:jar", ":shared:compileKotlinDesktop")
+    inputs.files(compilerContractClasspath, uiContractClasspath, engineContractClasspath, domainContractClasspath, screenshotJar)
     doLast {
-        val compiler = project(":application").configurations.getByName("kotlinCompilerClasspath").asPath
-        val uiClasspath = project(":shared").configurations.getByName("desktopCompileClasspath").asPath
-        val engineClasspath = project(":application").configurations.getByName("compileClasspath").asPath
-        val domainClasspath = project(":screenshot").configurations.getByName("compileClasspath").asPath +
-            File.pathSeparator + project(":screenshot").layout.buildDirectory.file("libs/screenshot.jar").get().asFile
+        val compiler = compilerContractClasspath.get().readText()
+        val uiClasspath = uiContractClasspath.get().readText()
+        val engineClasspath = engineContractClasspath.get().readText()
+        val domainClasspath = domainContractClasspath.get().readText() + File.pathSeparator + screenshotJar.get().asFile
         val javaName = if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"
         val java = File(System.getProperty("java.home"), "bin/$javaName").absolutePath
         val directory = layout.buildDirectory.dir("contract-fixtures").get().asFile.apply { mkdirs() }
@@ -100,10 +122,10 @@ val checkDomainContracts by tasks.registering {
             ).redirectErrorStream(true).start()
             val result = process.inputStream.bufferedReader().readText()
             val passed = process.waitFor() == 0
+            File(directory, "$name.log").writeText(result)
             check(passed == shouldPass && (shouldPass || result.contains(diagnostic))) {
                 "$name did not produce its required contract verdict:\n$result"
             }
-            File(directory, "$name.log").writeText(result)
             logger.lifecycle("Contract fixture $name: ${if (shouldPass) "compiled" else "rejected as required"}")
         }
         compile("ui-view", "fun render(view: app.tvlink.screenshot.ScreenshotView) = view.capture", uiClasspath, true)
@@ -192,11 +214,11 @@ project(":shared") {
 // ---------------------------------------------------------------------------
 subprojects {
     apply(plugin = "org.jlleitschuh.gradle.ktlint")
-    apply(plugin = "io.gitlab.arturbosch.detekt")
+    apply(plugin = "dev.detekt")
 
     configure<KtlintExtension> {
         // 采用 ktlint 1.x；与 .editorconfig 中 ktlint_code_style = ktlint_official 配合
-        version = "1.4.1"
+        version = "1.8.0"
         outputToConsole = true
         coloredOutput = true
         ignoreFailures = false
@@ -213,10 +235,10 @@ subprojects {
     configure<DetektExtension> {
         // 在 detekt 默认规则集之上叠加 detekt.yml 中的覆盖项
         config.setFrom(files(rootProject.file("detekt.yml")))
-        buildUponDefaultConfig = true
-        allRules = false
-        parallel = true
-        ignoreFailures = false
+        buildUponDefaultConfig.set(true)
+        allRules.set(false)
+        parallel.set(true)
+        ignoreFailures.set(false)
     }
 
     tasks.withType<Detekt>().matching { !it.name.contains("Baseline", ignoreCase = true) }.configureEach {
@@ -228,7 +250,7 @@ subprojects {
             html.outputLocation.set(layout.buildDirectory.file("reports/detekt/$taskName.html"))
             sarif.required.set(true)
             sarif.outputLocation.set(layout.buildDirectory.file("reports/detekt/$taskName.sarif"))
-            md.required.set(false)
+            markdown.required.set(false)
         }
     }
 
@@ -280,15 +302,6 @@ subprojects {
 // afterEvaluate 向任务追加源集目录（含 build/generated），普通 afterEvaluate 里的
 // setSource 会被其覆盖（实测 Res.kt 仍被分析）；projectsEvaluated 晚于一切 afterEvaluate。
 gradle.projectsEvaluated {
-    checkDomainContracts.configure {
-        inputs.files(
-            project(":application").configurations.named("kotlinCompilerClasspath"),
-            project(":shared").configurations.named("desktopCompileClasspath"),
-            project(":application").configurations.named("compileClasspath"),
-            project(":screenshot").configurations.named("compileClasspath"),
-            project(":screenshot").tasks.named("jar"),
-        )
-    }
     subprojects {
         tasks.withType<Detekt>().matching { !it.name.contains("Baseline", ignoreCase = true) }.configureEach {
             setSource(

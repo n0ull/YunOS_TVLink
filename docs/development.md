@@ -23,7 +23,7 @@
 
 ## 本机反馈与脚本编辑
 
-Python开发命令只用标准库（Python 3.9+；CI显式使用3.12），Java部分沿用项目JDK17。脚本位于受版控的`scripts/`；`build/`只保存运行输出。
+Python开发命令只用标准库（Python 3.9+；CI显式使用3.15），Java部分沿用项目JDK17。脚本位于受版控的`scripts/`；`build/`只保存运行输出。
 
 ```powershell
 python -m scripts.verify apps --offline --consumer application:test --consumer shared:desktopTest
@@ -43,7 +43,7 @@ python -m scripts.desktop_smoke run --offline --max-seconds 600
 python -m scripts.desktop_smoke stop --session build/desktop-smoke/<会话目录>
 ```
 
-self-test使用动态本机端口，先编译仅在jvmTest中的SmokeProbe，再用桌面jar副本中的真实AppStore/IDC/IB客户端核对握手、模块SYN、系统信息、两页列表、请求回显和已迁移拥有者关闭。失败不启动GUI。协议编号从已有Kotlin常量读取，缺失/重复即失败；不在临时Python脚本另抄线协议表。该自检不代表完整应用或真机验证。
+self-test使用动态本机端口，先编译`jvmSmoke`中的`SmokeProbe`，再用桌面jar副本中的真实AppStore/IDC/IB客户端核对握手、模块SYN、系统信息、两页列表、请求回显和已迁移拥有者关闭。失败不启动GUI。协议编号从已有Kotlin常量读取，缺失/重复即失败；不在临时Python脚本另抄线协议表。该自检不代表完整应用或真机验证。
 
 run 先执行上述自检，再在生产常量指定的 127.0.0.1 端口启动模拟电视和隔离 JVM。端口占用时报告失败，模拟安装和卸载只改夹具内存。GUI 验证需要实际操作与观察。
 

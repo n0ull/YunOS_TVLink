@@ -207,21 +207,39 @@ class Screenshot(
     ) {
         try {
             when (input) {
-                is Response -> receive(input.observation, work)
-                is Decoded -> decoded(input, work)
-                is SendDue -> send(input, time, work)
-                is Written -> written(input, work)
-                is Deadline -> deadline(input, time, work)
-                is Saved ->
+                is Response -> {
+                    receive(input.observation, work)
+                }
+
+                is Decoded -> {
+                    decoded(input, work)
+                }
+
+                is SendDue -> {
+                    send(input, time, work)
+                }
+
+                is Written -> {
+                    written(input, work)
+                }
+
+                is Deadline -> {
+                    deadline(input, time, work)
+                }
+
+                is Saved -> {
                     if ((view.save as? SaveProgress.Running)?.operationId == input.operationId) {
                         view = view.copy(save = SaveProgress.Finished(input.operationId, input.result))
                         work += { cancelJobs(input.operationId) }
                     }
-                is SaveDeadline ->
+                }
+
+                is SaveDeadline -> {
                     if ((view.save as? SaveProgress.Running)?.operationId == input.operationId) {
                         view = view.copy(save = SaveProgress.Finished(input.operationId, ImageSaveResult.Unconfirmed))
                         work += { cancelJobs(input.operationId) }
                     }
+                }
             }
         } finally {
             discard(input)
@@ -263,9 +281,18 @@ class Screenshot(
         work: MutableList<() -> Unit>,
     ) {
         when (action) {
-            is ScreenshotAction.Capture -> start(context, action.expectedSelectionId, 1, time, work)
-            is ScreenshotAction.Burst -> start(context, action.expectedSelectionId, 5, time, work)
-            is ScreenshotAction.Save -> save(action.image, time, work)
+            is ScreenshotAction.Capture -> {
+                start(context, action.expectedSelectionId, 1, time, work)
+            }
+
+            is ScreenshotAction.Burst -> {
+                start(context, action.expectedSelectionId, 5, time, work)
+            }
+
+            is ScreenshotAction.Save -> {
+                save(action.image, time, work)
+            }
+
             is ScreenshotAction.Cancel -> {
                 if (operation?.id == action.operationId) finish(CaptureEndReason.CANCELLED, work)
                 val saving = view.save as? SaveProgress.Running

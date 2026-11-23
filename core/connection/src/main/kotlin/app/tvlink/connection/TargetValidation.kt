@@ -66,14 +66,26 @@ private fun fitsUtf8(
         val char = text[index++]
         bytes +=
             when {
-                char.code <= 0x7f -> 1
-                char.code <= 0x7ff -> 2
+                char.code <= 0x7f -> {
+                    1
+                }
+
+                char.code <= 0x7ff -> {
+                    2
+                }
+
                 char.isHighSurrogate() -> {
                     if (index == text.length || !text[index++].isLowSurrogate()) return false
                     4
                 }
-                char.isLowSurrogate() -> return false
-                else -> 3
+
+                char.isLowSurrogate() -> {
+                    return false
+                }
+
+                else -> {
+                    3
+                }
             }
         if (bytes > limit) return false
     }

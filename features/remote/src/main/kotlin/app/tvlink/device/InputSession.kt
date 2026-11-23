@@ -245,13 +245,22 @@ class InputSession(
     private suspend fun drain() {
         while (true) {
             when (val step = next()) {
-                Drain.Empty -> wake.receive()
+                Drain.Empty -> {
+                    wake.receive()
+                }
+
                 is Drain.Stop -> {
                     stop(step.end, step.failure)
                     return
                 }
-                is Drain.After -> awaitSampleOrInput(step.time)
-                is Drain.Write -> if (!write(step)) return
+
+                is Drain.After -> {
+                    awaitSampleOrInput(step.time)
+                }
+
+                is Drain.Write -> {
+                    if (!write(step)) return
+                }
             }
         }
     }
@@ -302,7 +311,11 @@ class InputSession(
                 step.hasNonNeutralAxesAfterWrite?.let { hasNonNeutralAxes = it }
                 true
             }
-            is IbWriteResult.NotWritten -> handleNotWritten(step.role, receipt.reason)
+
+            is IbWriteResult.NotWritten -> {
+                handleNotWritten(step.role, receipt.reason)
+            }
+
             IbWriteResult.Unconfirmed -> {
                 stop(InputEnd.FAILED, RemoteFailureReason.UNCONFIRMED)
                 false
@@ -348,7 +361,10 @@ class InputSession(
                     pending.removeFirst()
                     head.write
                 }
-                is Pending.Samples -> nextSample(head, now, deadline)
+
+                is Pending.Samples -> {
+                    nextSample(head, now, deadline)
+                }
             }
         }
 
@@ -375,8 +391,14 @@ class InputSession(
                 val command = IbCommand(IbConst.PROTO_MOUSE, "[${IbConst.EV_REL},0,${sample.dx},${sample.dy},0]")
                 Drain.Write(listOf(command), role)
             }
-            is ContinuousSample.Gamepad -> gamepadWrite(sample.axes, role)
-            is ContinuousSample.Motion -> Drain.Write(listOf(motion(sample)), role)
+
+            is ContinuousSample.Gamepad -> {
+                gamepadWrite(sample.axes, role)
+            }
+
+            is ContinuousSample.Motion -> {
+                Drain.Write(listOf(motion(sample)), role)
+            }
         }
     }
 

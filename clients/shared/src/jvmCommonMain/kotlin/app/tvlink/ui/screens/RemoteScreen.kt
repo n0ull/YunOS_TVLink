@@ -98,7 +98,7 @@ fun RemoteScreen(vm: AppViewModel) {
         Spacer(Modifier.height(12.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (mode) {
-                RemoteMode.KEYPAD ->
+                RemoteMode.KEYPAD -> {
                     KeypadPanel(
                         onKey = {
                             if (it ==
@@ -110,8 +110,9 @@ fun RemoteScreen(vm: AppViewModel) {
                             }
                         },
                     )
+                }
 
-                RemoteMode.TOUCHPAD ->
+                RemoteMode.TOUCHPAD -> {
                     TouchpadPanel(vm, input, isPointerReady = remote.isIbReady) {
                         if (it ==
                             RcKey.POWER
@@ -121,9 +122,19 @@ fun RemoteScreen(vm: AppViewModel) {
                             vm.remote.keyClick(it, remote.selectionId)
                         }
                     }
-                RemoteMode.JOYSTICK -> JoystickPanel(vm, input)
-                RemoteMode.WHEEL -> WheelPanel(vm, input)
-                RemoteMode.MOTION -> MotionPanel(vm, input)
+                }
+
+                RemoteMode.JOYSTICK -> {
+                    JoystickPanel(vm, input)
+                }
+
+                RemoteMode.WHEEL -> {
+                    WheelPanel(vm, input)
+                }
+
+                RemoteMode.MOTION -> {
+                    MotionPanel(vm, input)
+                }
             }
         }
 

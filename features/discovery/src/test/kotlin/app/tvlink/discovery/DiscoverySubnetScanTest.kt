@@ -87,6 +87,7 @@ class DiscoverySubnetScanTest {
                     firstStarted.countDown()
                     awaitIgnoringInterrupts(finishFirst)
                 }
+
                 2 -> {
                     secondStarted.countDown()
                     awaitIgnoringInterrupts(finishSecond)

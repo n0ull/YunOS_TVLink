@@ -224,7 +224,10 @@ internal class IdcInbound(
         event: Event,
     ) {
         when (event) {
-            is Event.Packet -> publishPacket(session, event.packet)
+            is Event.Packet -> {
+                publishPacket(session, event.packet)
+            }
+
             is Event.Module -> {
                 try {
                     val resource = event.resource ?: return
@@ -244,7 +247,10 @@ internal class IdcInbound(
                     release(session, event)
                 }
             }
-            is Event.Payload -> publishPayload(session, event)
+
+            is Event.Payload -> {
+                publishPayload(session, event)
+            }
         }
     }
 

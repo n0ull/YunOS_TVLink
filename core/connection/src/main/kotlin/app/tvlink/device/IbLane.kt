@@ -143,21 +143,33 @@ internal class IbLane(
     ): Boolean {
         control.requireTurn()
         when (input) {
-            is Candidate -> return candidate(input, work)
-            is Died ->
+            is Candidate -> {
+                return candidate(input, work)
+            }
+
+            is Died -> {
                 if (accepted === input.session) {
                     accepted = null
                     synchronized(lock) { currentSession = null }
                     retire(input.session, work)
                     schedule(input.observedAt + 1_000, work)
                 }
-            is RetryDue ->
+            }
+
+            is RetryDue -> {
                 if (input.selectionId == selected?.selectionId && input.retryId == retryId) {
                     retryId = null
                     start(AttemptOrigin.AUTOMATIC, work)
                 }
-            is AppChanged -> deliverApp(input.session, work)
-            SlotReleased -> waitingForSlot?.let { start(it, work) }
+            }
+
+            is AppChanged -> {
+                deliverApp(input.session, work)
+            }
+
+            SlotReleased -> {
+                waitingForSlot?.let { start(it, work) }
+            }
         }
         return false
     }
@@ -165,14 +177,21 @@ internal class IbLane(
     fun retry(work: MutableList<() -> Unit>): RetryOutcome {
         control.requireTurn()
         return when (status.phase) {
-            ChannelPhase.READY -> RetryOutcome.ALREADY_READY
-            ChannelPhase.CONNECTING, ChannelPhase.RETIRING -> RetryOutcome.BUSY
+            ChannelPhase.READY -> {
+                RetryOutcome.ALREADY_READY
+            }
+
+            ChannelPhase.CONNECTING, ChannelPhase.RETIRING -> {
+                RetryOutcome.BUSY
+            }
+
             ChannelPhase.WAITING_TO_RETRY -> {
                 timer?.cancel()
                 retryId = null
                 start(AttemptOrigin.AUTOMATIC, work)
                 RetryOutcome.STARTED
             }
+
             ChannelPhase.IDLE, ChannelPhase.UNAVAILABLE -> {
                 start(AttemptOrigin.MANUAL_RETRY, work)
                 RetryOutcome.STARTED
@@ -463,8 +482,14 @@ internal class IbLane(
         ): IbWriteResult {
             release(batch)
             return when (receipt) {
-                is IbChannel.WriteResult.Written -> IbWriteResult.Written
-                is IbChannel.WriteResult.NotWritten -> IbWriteResult.NotWritten(noWriteReason(batch, receipt.noWrite))
+                is IbChannel.WriteResult.Written -> {
+                    IbWriteResult.Written
+                }
+
+                is IbChannel.WriteResult.NotWritten -> {
+                    IbWriteResult.NotWritten(noWriteReason(batch, receipt.noWrite))
+                }
+
                 is IbChannel.WriteResult.Failed -> {
                     died(session)
                     if (synchronized(lock) { batch.hasPermit }) {
@@ -481,9 +506,15 @@ internal class IbLane(
             reason: IbChannel.WriteResult.NoWrite,
         ): NoWrite =
             when (reason) {
-                IbChannel.WriteResult.NoWrite.QUEUE_FULL -> NoWrite.QUEUE_FULL
-                IbChannel.WriteResult.NoWrite.INVALID_BATCH -> NoWrite.INVALID_BATCH
-                IbChannel.WriteResult.NoWrite.UNUSABLE ->
+                IbChannel.WriteResult.NoWrite.QUEUE_FULL -> {
+                    NoWrite.QUEUE_FULL
+                }
+
+                IbChannel.WriteResult.NoWrite.INVALID_BATCH -> {
+                    NoWrite.INVALID_BATCH
+                }
+
+                IbChannel.WriteResult.NoWrite.UNUSABLE -> {
                     synchronized(lock) {
                         when {
                             batch.isTimedOut -> NoWrite.TIMED_OUT
@@ -491,6 +522,7 @@ internal class IbLane(
                             else -> NoWrite.SESSION_UNAVAILABLE
                         }
                     }
+                }
             }
 
         private fun abandonPending(

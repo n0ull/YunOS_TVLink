@@ -14,6 +14,6 @@ dependencies {
     api(project(":history-api"))
     implementation(project(":history"))
     implementation(project(":screenshot"))
-    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     testImplementation(kotlin("test"))
 }

@@ -193,11 +193,15 @@ class DongleSettingService(
                     modules.add(observation.ref)
                     if (state.value.module == null) changeModule(observation.ref)
                 }
+
                 is ModuleObservation.Offline -> {
                     modules.remove(observation.ref)
                     if (state.value.module == observation.ref) changeModule(modules.firstOrNull())
                 }
-                else -> Unit
+
+                else -> {
+                    Unit
+                }
             }
         }
     }

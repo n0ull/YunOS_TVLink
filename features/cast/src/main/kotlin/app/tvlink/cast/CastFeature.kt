@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
  * 投屏功能状态持有者：控制通道（CastController）+ 内嵌媒体服务器 + 播放快照。
  * 生命周期由 AppViewModel 托管（scope 即其 viewModelScope，destroy 经 onCleared 链调用）。
  */
+@Suppress("LargeClass") // 投屏控制通道与媒体资源在换台和关闭时需要一起撤销。
 class CastFeature(
     parent: CoroutineScope,
     private val permitsTarget: (Long) -> Boolean = { true },
@@ -608,11 +609,13 @@ class CastFeature(
                         updateStatus { it.copy(title = operation.media.title) }
                         true
                     }
+
                     CastController.MediaReply.UNKNOWN -> {
                         uncertain = operation
                         noticeMessage = "投屏结果未确认，可以退出投屏后重新选择"
                         false
                     }
+
                     CastController.MediaReply.NOT_SENT, CastController.MediaReply.REJECTED -> {
                         retire(operation)
                         noticeMessage =
@@ -640,7 +643,7 @@ class CastFeature(
         val canSend = {
             val isGenerationCurrent = isMediaScoped && mediaGeneration.get() == media
             val isMediaSettled = !preparing.get() && uncertain == null
-            !isMediaScoped || isGenerationCurrent && isMediaSettled
+            !isMediaScoped || (isGenerationCurrent && isMediaSettled)
         }
         runControl {
             if (!allows(target) || controller !== current) return@runControl

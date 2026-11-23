@@ -248,12 +248,19 @@ class RcController(
             val ref = checkNotNull(input.session)
             val active =
                 stream ?: when (val admission = ib.writer(ref)) {
-                    is IbWriterAdmission.Created ->
+                    is IbWriterAdmission.Created -> {
                         InputSession(admission.writer, clock, scope) { completed, result ->
                             synchronized(lock) { settleStream(ref, completed, result) }
                         }.also { stream = it }
-                    IbWriterAdmission.Busy -> return@synchronized reject(RemoteAdmission.BUSY)
-                    IbWriterAdmission.Unavailable -> return@synchronized reject(RemoteAdmission.UNAVAILABLE)
+                    }
+
+                    IbWriterAdmission.Busy -> {
+                        return@synchronized reject(RemoteAdmission.BUSY)
+                    }
+
+                    IbWriterAdmission.Unavailable -> {
+                        return@synchronized reject(RemoteAdmission.UNAVAILABLE)
+                    }
                 }
             val result = offer(active)
             if (result == RemoteAdmission.BUSY && isRelease) {
@@ -453,17 +460,31 @@ class RcController(
         val admission =
             submitIb(operation.session, listOf(neutralGamepadCommand()), timeLeft) { result ->
                 when {
-                    result == IbWriteResult.Written -> continueTransition(operation, drained)
-                    result.sessionWasLost() ->
+                    result == IbWriteResult.Written -> {
+                        continueTransition(operation, drained)
+                    }
+
+                    result.sessionWasLost() -> {
                         settleTransition(operation, result.failureReason(), sessionLost = true)
-                    else -> failRequiredNeutral(operation)
+                    }
+
+                    else -> {
+                        failRequiredNeutral(operation)
+                    }
                 }
             }
         when (admission) {
-            RemoteAdmission.BUSY -> failRequiredNeutral(operation)
-            RemoteAdmission.UNAVAILABLE ->
+            RemoteAdmission.BUSY -> {
+                failRequiredNeutral(operation)
+            }
+
+            RemoteAdmission.UNAVAILABLE -> {
                 settleTransition(operation, RemoteFailureReason.NOT_SENT, sessionLost = true)
-            else -> Unit
+            }
+
+            else -> {
+                Unit
+            }
         }
     }
 
@@ -505,10 +526,17 @@ class RcController(
                 )
             }
         when (admission) {
-            RemoteAdmission.BUSY -> settleTransition(operation, RemoteFailureReason.BUSY)
-            RemoteAdmission.UNAVAILABLE ->
+            RemoteAdmission.BUSY -> {
+                settleTransition(operation, RemoteFailureReason.BUSY)
+            }
+
+            RemoteAdmission.UNAVAILABLE -> {
                 settleTransition(operation, RemoteFailureReason.NOT_SENT, sessionLost = true)
-            else -> Unit
+            }
+
+            else -> {
+                Unit
+            }
         }
         return admission
     }

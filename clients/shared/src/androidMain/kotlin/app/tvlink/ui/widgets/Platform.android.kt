@@ -31,12 +31,16 @@ actual fun keyVibrate() {
             ctx.getSystemService(android.content.Context.VIBRATOR_SERVICE) as Vibrator
         }
     when {
-        Build.VERSION.SDK_INT >= 29 ->
+        Build.VERSION.SDK_INT >= 29 -> {
             vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+        }
 
-        Build.VERSION.SDK_INT >= 26 ->
+        Build.VERSION.SDK_INT >= 26 -> {
             vibrator.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
 
-        else -> vibrator.vibrate(40)
+        else -> {
+            vibrator.vibrate(40)
+        }
     }
 }

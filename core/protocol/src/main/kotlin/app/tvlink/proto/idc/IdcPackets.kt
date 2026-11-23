@@ -2,6 +2,7 @@ package app.tvlink.proto.idc
 
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
+import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -686,7 +687,7 @@ fun jsonEscape(s: String): String =
                 '\n' -> append("\\n")
                 '\r' -> append("\\r")
                 '\t' -> append("\\t")
-                else -> if (c < ' ') append("\\u%04x".format(c.code)) else append(c)
+                else -> if (c < ' ') append("\\u%04x".format(Locale.ROOT, c.code)) else append(c)
             }
         }
     }

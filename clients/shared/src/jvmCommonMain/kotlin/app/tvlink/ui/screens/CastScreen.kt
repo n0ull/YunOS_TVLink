@@ -40,6 +40,7 @@ import app.tvlink.cast.CastStatus
 import app.tvlink.cast.CastUiState
 import app.tvlink.ui.AppViewModel
 import app.tvlink.ui.icons.AppIcons
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -233,5 +234,5 @@ private fun SeekBar(
 
 private fun fmtMs(ms: Long): String {
     val s = ms / 1000
-    return "%02d:%02d".format(s / 60, s % 60)
+    return "%02d:%02d".format(Locale.getDefault(), s / 60, s % 60)
 }

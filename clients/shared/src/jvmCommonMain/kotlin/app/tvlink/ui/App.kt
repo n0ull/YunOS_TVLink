@@ -18,9 +18,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.tvlink.application.AppClosing
 import app.tvlink.application.AppScreen
 import app.tvlink.application.MainTab
@@ -79,11 +79,17 @@ fun App(vm: AppViewModel) {
 private fun closingMessage(closing: AppClosing): String {
     val report = closing.report as? CloseReport.Failed
     return when (val settlement = closing.settlement) {
-        CloseReport.Closed ->
+        CloseReport.Closed -> {
             if (report == null) "连接和本地资源已停止，请重新打开应用" else "资源已停止，关闭曾超过期限"
-        is CloseReport.Failed -> "关闭结果未确认：${settlement.owner}"
-        null ->
+        }
+
+        is CloseReport.Failed -> {
+            "关闭结果未确认：${settlement.owner}"
+        }
+
+        null -> {
             if (report == null) "正在关闭连接和本地资源" else "关闭超过期限，仍待结算：${report.owner}"
+        }
     }
 }
 

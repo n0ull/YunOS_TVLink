@@ -194,7 +194,10 @@ internal object Mdns {
         while (buf.hasRemaining()) {
             val l = buf.get().toInt() and 0xFF
             when {
-                l == 0 -> return
+                l == 0 -> {
+                    return
+                }
+
                 l and 0xC0 == 0xC0 -> {
                     if (buf.hasRemaining()) buf.get()
                     return
@@ -216,7 +219,10 @@ internal object Mdns {
         while (guard++ < 128) {
             val l = buf.get().toInt() and 0xFF
             when {
-                l == 0 -> break
+                l == 0 -> {
+                    break
+                }
+
                 l and 0xC0 == 0xC0 -> {
                     val l2 = buf.get().toInt() and 0xFF
                     val ptr = ((l and 0x3F) shl 8) or l2

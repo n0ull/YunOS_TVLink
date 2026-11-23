@@ -30,6 +30,7 @@ import app.tvlink.platform.platformHistoryStorage
 import app.tvlink.screenshot.ImageRef
 import app.tvlink.screenshot.ScreenshotAction
 import app.tvlink.ui.widgets.platformScreenshotImages
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 
 data class AppNotice(
     val id: Long,
@@ -53,6 +55,7 @@ class AppViewModel(
     hasMotionSensor: Boolean =
         app.tvlink.ui.widgets
             .hasMotionSensor(),
+    feedbackDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
     fun navTab(tab: MainTab) = reportDispatch(appStore.navigate(NavigationAction.SelectTab(tab)))
 
@@ -91,7 +94,8 @@ class AppViewModel(
             showNotice = ::showNotice,
         )
     val appView: StateFlow<AppView> get() = appStore.view
-    val remote = RemoteFeature(viewModelScope, connectionChanges, rc, asr, appStore::permitsTarget, ::showNotice)
+    private val feedbackScope = viewModelScope + feedbackDispatcher
+    val remote = RemoteFeature(feedbackScope, connectionChanges, rc, asr, appStore::permitsTarget, ::showNotice)
 
     val closing = appStore.closing
     val discoveryState: StateFlow<DiscoveryState> get() = deviceDiscovery.state
@@ -130,7 +134,7 @@ class AppViewModel(
     }
 
     init {
-        viewModelScope.launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+        feedbackScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var previous = appStore.view.value
             appStore.view.collect { updated ->
                 val selectionChanged = updated.selection != previous.selection
@@ -151,7 +155,7 @@ class AppViewModel(
                 }
             }
         }
-        viewModelScope.launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+        feedbackScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val deliveries = dongleSettings.view.map { it.module to it.isSubmitted }.distinctUntilChanged()
             deliveries.collect { (module, isSubmitted) ->
                 if (isSubmitted != null && module?.session == connectionChanges.value.context.session) {

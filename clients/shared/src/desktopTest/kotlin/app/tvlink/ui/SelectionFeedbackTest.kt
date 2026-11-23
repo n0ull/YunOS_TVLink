@@ -1,6 +1,9 @@
 package app.tvlink.ui
 
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import app.tvlink.application.AppScreen
 import app.tvlink.application.DispatchResult
 import app.tvlink.application.MainTab
@@ -28,8 +31,7 @@ class SelectionFeedbackTest {
     fun clearingTheHostViewModelStartsCleanupOutsideItsCancelledScope() =
         runBlocking<Unit> {
             val owner = ViewModelStore()
-            val vm = AppViewModel(NoHistoryStorage)
-            owner.put("host", vm)
+            val vm = owner.appViewModel { AppViewModel(NoHistoryStorage) }
             owner.clear()
 
             assertEquals(DispatchResult.CLOSED, vm.connectToIp("127.0.0.1"))
@@ -48,8 +50,7 @@ class SelectionFeedbackTest {
                     override suspend fun replace(target: DeviceTarget?): StorageResult = StorageResult.SAVED
                 }
             val owner = ViewModelStore()
-            val vm = AppViewModel(storage)
-            owner.put("startup-feedback", vm)
+            val vm = owner.appViewModel { AppViewModel(storage) }
             try {
                 withTimeout(2_000) {
                     vm.notice.first { it?.message?.contains("无法读取设备历史") == true }
@@ -63,8 +64,7 @@ class SelectionFeedbackTest {
     @Test
     fun invalidManualAddressesAreRejectedWithVisibleFeedback() {
         val owner = ViewModelStore()
-        val vm = AppViewModel(NoHistoryStorage)
-        owner.put("selection-feedback", vm)
+        val vm = owner.appViewModel { AppViewModel(NoHistoryStorage) }
         try {
             assertEquals(DispatchResult.INVALID_INPUT, vm.connectToIp("999.1.1.1"))
             val first = assertNotNull(vm.notice.value)
@@ -83,8 +83,7 @@ class SelectionFeedbackTest {
     @Test
     fun dismissingAnOlderNoticeDoesNotClearANewerNotice() {
         val owner = ViewModelStore()
-        val vm = AppViewModel(NoHistoryStorage)
-        owner.put("notice-seq", vm)
+        val vm = owner.appViewModel { AppViewModel(NoHistoryStorage) }
         try {
             vm.showNotice("first")
             val first = assertNotNull(vm.notice.value)
@@ -108,8 +107,8 @@ class SelectionFeedbackTest {
             ServerSocket(0).use { idc ->
                 ServerSocket(0).use { ib ->
                     val owner = ViewModelStore()
-                    val vm = AppViewModel(NoHistoryStorage, ConnectionPorts(idc.localPort, ib.localPort))
-                    owner.put("wifi-feedback", vm)
+                    val ports = ConnectionPorts(idc.localPort, ib.localPort)
+                    val vm = owner.appViewModel { AppViewModel(NoHistoryStorage, ports) }
                     try {
                         assertEquals(DispatchResult.ACCEPTED, vm.connectToIp("127.0.0.1"))
                         await { vm.appView.value.screen is AppScreen.Main }
@@ -147,8 +146,7 @@ class SelectionFeedbackTest {
     fun staleDiscoveryCandidateIsRejectedWithNoticeAndDoesNotSelectTarget() {
         val discovery = Discovery()
         val owner = ViewModelStore()
-        val vm = AppViewModel(NoHistoryStorage, discovery = discovery)
-        owner.put("discovery-feedback", vm)
+        val vm = owner.appViewModel { AppViewModel(NoHistoryStorage, discovery = discovery) }
         try {
             assertTrue(vm.discoveryState === discovery.state)
             vm.connectTo(Discovery.FoundDevice(ip = "192.0.2.10", name = "OldTV"))
@@ -158,6 +156,11 @@ class SelectionFeedbackTest {
         } finally {
             owner.clear()
         }
+    }
+
+    private fun ViewModelStore.appViewModel(create: () -> AppViewModel): AppViewModel {
+        val factory = viewModelFactory { initializer { create() } }
+        return ViewModelProvider.create(this, factory)[AppViewModel::class]
     }
 
     private suspend fun await(predicate: () -> Boolean) =

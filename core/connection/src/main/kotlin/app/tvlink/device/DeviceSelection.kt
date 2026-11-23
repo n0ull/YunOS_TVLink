@@ -120,10 +120,10 @@ class ConnectionUpdate internal constructor(
 /** Selected-target authority; its concrete channel branches own their session and resource lifetimes. */
 class DeviceSelection(
     private val control: ControlAccess,
-    private val emit: (ConnectionInput) -> Boolean,
+    emit: (ConnectionInput) -> Boolean,
     ports: ConnectionPorts = ConnectionPorts(),
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val clock: MonotonicClock = SystemMonotonicClock,
+    clock: MonotonicClock = SystemMonotonicClock,
 ) {
     private val lifecycleLock = Any()
     private val idcLane = IdcLane(control, emit, clock, dispatcher, ports.idc)
@@ -174,20 +174,26 @@ class DeviceSelection(
                     choose(input.target, work)
                     false
                 }
+
                 is ConnectionInput.Retry -> {
                     retry(input, work)
                     false
                 }
+
                 ConnectionInput.Disconnect, ConnectionInput.Closing -> {
                     clear(work)
                     false
                 }
+
                 is IdcInput -> {
                     val target = idcLane.handle(input, work)
                     if (target != null) synchronized(lifecycleLock) { selected = selected?.copy(target = target) }
                     target != null
                 }
-                is IbInput -> ibLane.handle(input, work)
+
+                is IbInput -> {
+                    ibLane.handle(input, work)
+                }
             }
         val remember =
             if (isChannelAccepted && !hasRemembered) {

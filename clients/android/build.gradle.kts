@@ -1,17 +1,20 @@
 plugins {
-    kotlin("android")
     kotlin("plugin.compose")
     id("com.android.application")
-    id("org.jetbrains.compose")
 }
 
 android {
     namespace = "app.tvlink"
-    compileSdk = 36
-    buildToolsVersion = "36.0.0"
+    compileSdk {
+        version =
+            release(37) {
+                minorApiLevel = 2
+            }
+    }
+    buildToolsVersion = "37.0.0"
     defaultConfig {
         applicationId = "app.tvlink"
-        minSdk = 21
+        minSdk = 23
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
@@ -38,7 +41,6 @@ kotlin {
 
 dependencies {
     implementation(project(":shared"))
-    implementation(compose.preview)
-    implementation("androidx.activity:activity-compose:1.10.1")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
 }
