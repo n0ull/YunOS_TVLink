@@ -1,52 +1,34 @@
 # TVLink
 
-Kotlin Multiplatform LAN client for YunOS TVs/boxes. Original implementation based on reverse-engineering `com.yunos.tvhelper` v5.2.2; no original assets, trademarks, or cloud features.
+Kotlin Multiplatform LAN client for YunOS TVs/boxes, based on reverse-engineering `com.yunos.tvhelper` v5.2.2. See [Product scope](README.md#范围与许可).
 
-## Architecture
+## Repository map
 
-- `androidApp` and `desktopApp` are thin shells entering `app.tvlink.ui.App()`.
-- `shared/src/jvmCommonMain`: protocols, device coordination, Compose UI, and platform `expect` declarations.
-- `shared/src/androidMain` / `desktopMain`: real platform adapters.
-- `app.tvlink.platform`: persistent key-value storage and Android application context.
-- `Discovery` owns scan state and candidates; `DeviceSelection` owns the target, active IDC session, reconnects, and module/VConn callback distribution.
-- `RcController` owns IB; `CastFeature` owns Cast + HTTP; individual services open their own VConn.
-- Keep one implementation behind each seam. Do not add facade/delegation layers or generic socket base classes without multiple real variants.
+- `clients/` — `android/` (`:androidApp`), `desktop/` (`:desktopApp`), `shared/` (`:shared`)
+- `core/` — `protocol/`, `coordination/`, `connection/`, `application/`
+- `features/` — `discovery/`, `cast/`, `remote/`, `idc-business/`, `provisioning/`, `apps-api/`, `apps/`, `history-api/`, `history/`, `screenshot-api/`, `screenshot/`
 
-Protocol behavior must agree with `docs/re/`. Those documents are the protocol source of truth; README does not duplicate frame layouts or ports.
+Logical Gradle project paths (`:androidApp`, `:protocol`, etc.) are mapped in [settings.gradle.kts](settings.gradle.kts).
 
-## Invariants
+## Key references
 
-- Use blocking sockets with the established reader/writer model. Steady-state `IdcConnection.send` and `IbChannel.sendBody` preserve FIFO on their per-connection writers; handshake/keepalive paths are documented in `docs/adr/0001-io-threading-model.md`.
-- Keep socket work off the Android main thread.
-- Preserve `DeviceSelection` connection serialization, generation checks, and callback installation order.
-- UI state uses Compose snapshot state or StateFlow. Resource-owning modules are destroyed through `AppViewModel.onCleared()`.
-- Use `expect/actual` only when platform implementations differ.
+- **Product behavior** → [normal entry points](README.md#当前产品基准). Verify behavior in the owning implementation.
+- **Module changes** → [architecture index](docs/architecture.md#职责与阅读入口). Start with the owning contract, source entry point, and its check. For cross-module changes, identify the affected consumers and contracts.
+- **Protocol changes** → [RE index](docs/re/README.md) for wire facts and evidence.
+- **Development & checks** → [local checks, fixtures, and workflow](docs/development.md).
 
-## Build and verification
+## Current implementation constraints
 
-Use JDK 17 and Android SDK 36. Windows: `gradlew.bat`; Unix: `./gradlew`.
+Keep one implementation behind each seam. Introduce forwarding layers or generic socket bases only for real independent variants. Use `expect`/`actual` for platform differences.
 
-```bash
-./gradlew :shared:desktopTest
-./gradlew :androidApp:assembleDebug
-./gradlew :desktopApp:run
-./gradlew check
-./gradlew ktlintFormat
-```
+For blocking transport, use the reader/writer model and preserve the FIFO, handshake, and keepalive rules in [ADR 0001](docs/adr/0001-io-threading-model.md). Run socket work off the Android main thread.
 
-`check` runs tests, ktlint, detekt, and Android lint. Style comes from `.editorconfig`; detekt rules come from `detekt.yml`.
+Preserve connection serialization, source/generation guards, and callback installation order. For shutdown or handoff, use the [lifecycle contract](docs/architecture/lifecycle.md).
 
-## Agent workflow
+## Working changes
 
-- When subagents are editing files in a Gradle module, defer all Gradle commands until every editing task for that module has completed. Run red/green checks before dispatch or after handoff.
-- When reviewing Kotlin tests or function bodies, use `read(path:raw)` for the initial read; declaration-only reads hide assertions and fixtures.
+Read the complete functions and tests on the affected path. When authorized subagents edit a Gradle module, wait for all editors before running that module's Gradle tasks.
 
-## Project documentation
+If a change needs another module's internal state, a bypass, or a coordinator, reopen the contract and state the affected consumers, migration, and runnable checks.
 
-- `README.md`: user entry, current architecture, build and usage.
-- `TODO.md`: active work and historical device-validation references.
-- `docs/architecture.md`: jointly accepted target architecture and migration constraints; not current implementation status.
-- `docs/re/`: protocol and reverse-engineering evidence.
-- `docs/adr/`: architectural constraints that are not obvious from code.
-- `.scratch/<feature-slug>/`: local markdown issues; see `docs/agents/issue-tracker.md`.
-- Triage labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`; see `docs/agents/triage-labels.md`.
+Review the task, relevant contracts, actual diff, execution evidence, and open issues in a fresh context before concluding.

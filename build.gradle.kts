@@ -1,7 +1,9 @@
-import org.jlleitschuh.gradle.ktlint.KtlintExtension
-import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 import io.gitlab.arturbosch.detekt.Detekt
 import io.gitlab.arturbosch.detekt.extensions.DetektExtension
+import java.util.zip.ZipFile
+import org.gradle.jvm.tasks.Jar
+import org.jlleitschuh.gradle.ktlint.KtlintExtension
+import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 
 plugins {
     kotlin("multiplatform") version "2.1.20" apply false
@@ -14,6 +16,170 @@ plugins {
     // 静态分析与格式化
     id("org.jlleitschuh.gradle.ktlint") version "12.1.2" apply false
     id("io.gitlab.arturbosch.detekt") version "1.23.8" apply false
+}
+
+val checkArchitecture by tasks.registering {
+    group = "verification"
+    description = "Checks project dependencies and shared JVM import boundaries."
+    val sources = files(
+        fileTree(project(":shared").file("src/jvmCommonMain/kotlin")) { include("**/*.kt") },
+        listOf("apps", "apps-api", "protocol", "coordination", "connection", "cast", "discovery", "screenshot-api", "screenshot", "application", "history", "history-api", "remote", "idc-business", "provisioning").map {
+            fileTree(project(":$it").file("src/main/kotlin")) { include("**/*.kt") }
+        },
+    )
+    inputs.files(sources)
+    val sharedProtoPrefix = project(":shared").file("src/jvmCommonMain/kotlin/app/tvlink/proto").relativeTo(rootDir).invariantSeparatorsPath + "/"
+    val protocolSrcPrefix = project(":protocol").file("src").relativeTo(rootDir).invariantSeparatorsPath + "/"
+    doLast {
+        val violations = mutableListOf<String>()
+        val androidImport = Regex("^\\s*import\\s+android\\.")
+        val applicationImport = Regex("^\\s*import\\s+app\\.tvlink\\.(ui|device|platform)(\\.|\\s|$)")
+        for (source in sources.sortedBy { it.path }) {
+            val path = source.relativeTo(rootDir).invariantSeparatorsPath
+            val protocolSource = path.startsWith(sharedProtoPrefix) ||
+                path.startsWith(protocolSrcPrefix)
+            for (line in source.readLines()) {
+                if (androidImport.containsMatchIn(line)) {
+                    violations.add("$path: shared JVM code imports Android: ${line.trim()}")
+                }
+                if (protocolSource && applicationImport.containsMatchIn(line)) {
+                    violations.add("$path: protocol code imports an application module: ${line.trim()}")
+                }
+            }
+        }
+        val allowedDependencies = mapOf(
+            "protocol" to emptySet(),
+            "coordination" to emptySet(),
+            "connection" to setOf("protocol", "coordination"),
+            "cast" to setOf("connection"),
+            "discovery" to setOf("protocol"),
+            "screenshot-api" to setOf("connection"),
+            "screenshot" to setOf("screenshot-api"),
+            "application" to setOf("screenshot-api", "screenshot", "history", "history-api", "apps", "apps-api"),
+            "apps-api" to setOf("connection"),
+            "apps" to setOf("apps-api"),
+            "history-api" to setOf("connection"),
+            "history" to setOf("history-api"),
+            "remote" to setOf("connection"),
+            "idc-business" to setOf("connection"),
+            "provisioning" to emptySet(),
+            "shared" to setOf("application", "cast", "connection", "coordination", "discovery", "remote", "idc-business", "provisioning"),
+        )
+        for ((module, allowed) in allowedDependencies) {
+            val actual = project(":$module").configurations.flatMap { it.dependencies }
+                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
+                .map { it.dependencyProject.name }.filter { it != module }.toSet()
+            for (dependency in actual - allowed) {
+                violations.add("$module depends on $dependency; allowed: $allowed. Revise docs/architecture/change-feedback.md and consumer checks together.")
+            }
+        }
+        check(violations.isEmpty()) { violations.joinToString("\n") }
+    }
+}
+
+val checkDomainContracts by tasks.registering {
+    group = "verification"
+    description = "Compiles consumer examples to verify domain and UI visibility boundaries."
+    dependsOn(":protocol:jar", ":application:jar", ":cast:jar", ":connection:jar", ":discovery:jar", ":screenshot:jar", ":shared:compileKotlinDesktop")
+    doLast {
+        val compiler = project(":application").configurations.getByName("kotlinCompilerClasspath").asPath
+        val uiClasspath = project(":shared").configurations.getByName("desktopCompileClasspath").asPath
+        val engineClasspath = project(":application").configurations.getByName("compileClasspath").asPath
+        val domainClasspath = project(":screenshot").configurations.getByName("compileClasspath").asPath +
+            File.pathSeparator + project(":screenshot").layout.buildDirectory.file("libs/screenshot.jar").get().asFile
+        val javaName = if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"
+        val java = File(System.getProperty("java.home"), "bin/$javaName").absolutePath
+        val directory = layout.buildDirectory.dir("contract-fixtures").get().asFile.apply { mkdirs() }
+        fun compile(name: String, source: String, classpath: String, shouldPass: Boolean, diagnostic: String = "") {
+            val input = File(directory, "$name.kt").apply { writeText(source) }
+            val output = File(directory, name).apply { mkdirs() }
+            val process = ProcessBuilder(
+                java, "-cp", compiler, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
+                "-no-stdlib", "-no-reflect", "-jvm-target", "11", "-classpath", classpath,
+                "-d", output.absolutePath, input.absolutePath,
+            ).redirectErrorStream(true).start()
+            val result = process.inputStream.bufferedReader().readText()
+            val passed = process.waitFor() == 0
+            check(passed == shouldPass && (shouldPass || result.contains(diagnostic))) {
+                "$name did not produce its required contract verdict:\n$result"
+            }
+            File(directory, "$name.log").writeText(result)
+            logger.lifecycle("Contract fixture $name: ${if (shouldPass) "compiled" else "rejected as required"}")
+        }
+        compile("ui-view", "fun render(view: app.tvlink.screenshot.ScreenshotView) = view.capture", uiClasspath, true)
+        compile("application-engine", "fun read(engine: app.tvlink.screenshot.Screenshot) = engine.initialView", engineClasspath, true)
+        compile("ui-engine", "fun bypass(engine: app.tvlink.screenshot.Screenshot) = engine.initialView", uiClasspath, false, "Screenshot")
+        compile("private-state", "fun bypass(engine: app.tvlink.screenshot.Screenshot) = engine.operation", engineClasspath, false, "operation")
+        compile("ui-history-view", "fun render(view: app.tvlink.history.HistoryView) = view.status", uiClasspath, true)
+        compile("application-history-engine", "fun read(engine: app.tvlink.history.History) = engine.initialView", engineClasspath, true)
+        compile("ui-history-engine", "fun bypass(engine: app.tvlink.history.History) = engine.initialView", uiClasspath, false, "History")
+        compile("history-private-state", "fun bypass(engine: app.tvlink.history.History) = engine.latest", engineClasspath, false, "latest")
+        compile("ui-apps-view", "fun render(view: app.tvlink.apps.AppsView) = view.apps", uiClasspath, true)
+        compile("application-apps-engine", "fun read(engine: app.tvlink.apps.Apps) = engine.initialView", engineClasspath, true)
+        compile("ui-apps-engine", "fun bypass(engine: app.tvlink.apps.Apps) = engine.initialView", uiClasspath, false, "Apps")
+        compile("apps-private-state", "fun bypass(engine: app.tvlink.apps.Apps) = engine.list", engineClasspath, false, "list")
+        compile("domain-app", "fun bypass(view: app.tvlink.application.AppView) = view.revision", domainClasspath, false, "application")
+        compile(
+            "application-connection-access",
+            """
+            fun idc(selection: app.tvlink.device.DeviceSelection): app.tvlink.connection.IdcAccess = selection.idcAccess
+            fun ib(selection: app.tvlink.device.DeviceSelection): app.tvlink.connection.IbAccess = selection.ibAccess
+            """.trimIndent(),
+            engineClasspath,
+            true,
+        )
+        compile(
+            "external-native-idc",
+            "fun bypass(selection: app.tvlink.device.DeviceSelection) = selection.connection",
+            uiClasspath,
+            false,
+            "cannot access 'val connection:",
+        )
+        compile(
+            "ui-discovery",
+            "fun read(discovery: app.tvlink.discovery.Discovery) = discovery.state",
+            uiClasspath,
+            true,
+        )
+        compile(
+            "external-mdns",
+            "fun bypass() = app.tvlink.discovery.Mdns.SERVICE",
+            uiClasspath,
+            false,
+            "Mdns",
+        )
+        compile(
+            "discovery-private-scan",
+            "fun bypass(device: app.tvlink.discovery.Discovery.FoundDevice) = device.scanId",
+            uiClasspath,
+            false,
+            "scanId",
+        )
+        compile(
+            "ui-cast",
+            "fun read(cast: app.tvlink.cast.CastFeature) = cast.state",
+            uiClasspath,
+            true,
+        )
+        compile(
+            "external-cast-controller",
+            "fun bypass() = app.tvlink.cast.CastController(\"127.0.0.1\")",
+            uiClasspath,
+            false,
+            "CastController",
+        )
+        compile(
+            "external-media-http-server",
+            "fun bypass() = app.tvlink.cast.MediaHttpServer()",
+            uiClasspath,
+            false,
+            "MediaHttpServer",
+        )
+    }
+}
+
+project(":shared") {
+    afterEvaluate { tasks.named("check") { dependsOn(checkDomainContracts) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -71,6 +237,7 @@ subprojects {
     afterEvaluate {
         tasks.named("check") {
             dependsOn(
+                checkArchitecture,
                 tasks.matching { it.name.startsWith("ktlint") && it.name.endsWith("Check") },
                 // 仅挂 detekt 分析任务，必须排除 detektGenerateConfig（配置生成任务）：
                 // 该任务将根目录 detekt.yml 声明为自己的输出，而各模块 Detekt 任务经
@@ -86,6 +253,25 @@ subprojects {
             )
         }
     }
+
+    plugins.withId("org.jetbrains.kotlin.jvm") {
+        tasks.named<Jar>("jar") {
+            dependsOn(tasks.named("compileKotlin"))
+            doLast {
+                val hasKotlinSources =
+                    fileTree("src/main/kotlin") { include("**/*.kt") }.files.isNotEmpty()
+                if (!hasKotlinSources) return@doLast
+                val jarFile = archiveFile.get().asFile
+                val hasClasses =
+                    ZipFile(jarFile).use { zip ->
+                        zip.entries().asSequence().any { !it.isDirectory && it.name.endsWith(".class") }
+                    }
+                check(hasClasses) {
+                    "$path produced ${jarFile.name} (${jarFile.length()} bytes) with no compiled .class entries"
+                }
+            }
+        }
+    }
 }
 
 // 要求 #4 同样适用于 detekt：排除 build/ 下的生成代码（Compose 资源生成器产出的
@@ -94,6 +280,15 @@ subprojects {
 // afterEvaluate 向任务追加源集目录（含 build/generated），普通 afterEvaluate 里的
 // setSource 会被其覆盖（实测 Res.kt 仍被分析）；projectsEvaluated 晚于一切 afterEvaluate。
 gradle.projectsEvaluated {
+    checkDomainContracts.configure {
+        inputs.files(
+            project(":application").configurations.named("kotlinCompilerClasspath"),
+            project(":shared").configurations.named("desktopCompileClasspath"),
+            project(":application").configurations.named("compileClasspath"),
+            project(":screenshot").configurations.named("compileClasspath"),
+            project(":screenshot").tasks.named("jar"),
+        )
+    }
     subprojects {
         tasks.withType<Detekt>().matching { !it.name.contains("Baseline", ignoreCase = true) }.configureEach {
             setSource(

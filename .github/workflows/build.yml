@@ -34,6 +34,13 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Developer tooling tests
+        run: python -m unittest discover -s scripts/tests -v
+
       - name: Unit tests + ktlint + detekt + Android lint
         run: ./gradlew check
 
@@ -42,7 +49,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: test-report
-          path: shared/build/reports/tests/desktopTest/
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: warn
           retention-days: 7
 
       - name: Upload code quality reports
@@ -51,11 +61,11 @@ jobs:
         with:
           name: code-quality-report
           path: |
-            shared/build/reports/detekt/
-            shared/build/reports/ktlint/
-            shared/build/reports/lint-results-debug.html
-            androidApp/build/reports/lint-results-debug.html
-          if-no-files-found: ignore
+            **/build/reports/detekt/**
+            **/build/reports/ktlint/**
+            **/build/reports/lint-results-*.html
+            build/contract-fixtures/*.log
+          if-no-files-found: warn
           retention-days: 7
 
   android:
@@ -86,7 +96,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: androidApp-debug.apk
-          path: androidApp/build/outputs/apk/debug/androidApp-debug.apk
+          path: clients/android/build/outputs/apk/debug/androidApp-debug.apk
           retention-days: 14
 
   desktop:
@@ -105,12 +115,30 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Build portable fat jar
         run: ./gradlew :desktopApp:distribNoJre
+
+      - name: Headless desktop fixture self-test
+        run: python -m scripts.desktop_smoke self-test
+
+      - name: Upload desktop self-test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-smoke-report
+          path: |
+            build/desktop-smoke/**/run.json
+            build/desktop-smoke/**/*.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload package
         uses: actions/upload-artifact@v7
         with:
           name: tvlink-desktop-${{ runner.os }}
-          path: desktopApp/build/distrib-no-jre/TVLink-no-jre/
+          path: clients/desktop/build/distrib-no-jre/TVLink-no-jre/
           retention-days: 14

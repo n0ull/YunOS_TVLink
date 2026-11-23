@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+git diff --cached --check
+
+modules=()
+check_all=false
+while IFS= read -r -d '' path; do
+    case "$path" in
+        *.kt|*.kts)
+            if ! git diff --quiet -- "$path"; then
+                printf 'Pre-commit requires the staged Kotlin file to match the working copy: %s\n' "$path" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    case "$path" in
+        build.gradle.kts|settings.gradle.kts|gradle.properties|gradle/*|gradlew|gradlew.bat|.editorconfig|detekt.yml)
+            check_all=true
+            ;;
+        clients/shared/*.kt|clients/shared/*.kts) modules+=(shared) ;;
+        clients/android/*.kt|clients/android/*.kts) modules+=(androidApp) ;;
+        clients/desktop/*.kt|clients/desktop/*.kts) modules+=(desktopApp) ;;
+        core/protocol/*.kt|core/protocol/*.kts) modules+=(protocol) ;;
+        core/coordination/*.kt|core/coordination/*.kts) modules+=(coordination) ;;
+        core/connection/*.kt|core/connection/*.kts) modules+=(connection) ;;
+        core/application/*.kt|core/application/*.kts) modules+=(application) ;;
+        features/history/*.kt|features/history/*.kts) modules+=(history) ;;
+        features/history-api/*.kt|features/history-api/*.kts) modules+=(history-api) ;;
+        features/screenshot-api/*.kt|features/screenshot-api/*.kts) modules+=(screenshot-api) ;;
+        features/screenshot/*.kt|features/screenshot/*.kts) modules+=(screenshot) ;;
+        features/apps-api/*.kt|features/apps-api/*.kts) modules+=(apps-api) ;;
+        features/apps/*.kt|features/apps/*.kts) modules+=(apps) ;;
+        features/provisioning/*.kt|features/provisioning/*.kts) modules+=(provisioning) ;;
+        features/remote/*.kt|features/remote/*.kts) modules+=(remote) ;;
+        features/cast/*.kt|features/cast/*.kts) modules+=(cast) ;;
+        features/discovery/*.kt|features/discovery/*.kts) modules+=(discovery) ;;
+        features/idc-business/*.kt|features/idc-business/*.kts) modules+=(idc-business) ;;
+    esac
+done < <(git diff --cached --name-only --no-renames --diff-filter=ACMD -z)
+
+tasks=()
+if "$check_all"; then
+    tasks=(ktlintCheck checkArchitecture)
+else
+    for module in shared androidApp desktopApp protocol coordination connection cast discovery screenshot-api screenshot application history history-api apps-api apps provisioning remote idc-business; do
+        if [[ " ${modules[*]} " == *" $module "* ]]; then
+            tasks+=(":$module:ktlintCheck")
+            if [[ "$module" != androidApp && "$module" != desktopApp ]]; then
+                tasks+=(checkArchitecture)
+            fi
+        fi
+    done
+fi
+
+if ((${#tasks[@]})); then
+    printf 'Pre-commit checks: %s\n' "${tasks[*]}"
+    bash ./gradlew "${tasks[@]}" --console=plain
+fi

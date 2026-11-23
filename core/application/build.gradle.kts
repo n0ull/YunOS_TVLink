@@ -1,0 +1,19 @@
+plugins { kotlin("jvm") }
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+}
+
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11) } }
+
+dependencies {
+    api(project(":apps-api"))
+    implementation(project(":apps"))
+    api(project(":screenshot-api"))
+    api(project(":history-api"))
+    implementation(project(":history"))
+    implementation(project(":screenshot"))
+    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    testImplementation(kotlin("test"))
+}

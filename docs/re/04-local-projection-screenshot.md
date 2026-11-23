@@ -95,7 +95,9 @@ POST /event?state=<null|prepared|playing|paused|loading|stopped|completed|error|
 1. `ui/screenshot/fragment/ScreenShotFragment.java:332-341`：发 `IdcPacket_Cmd_ScreenShot_Req`（packet id **20900**）。Cmd 类包 body 为**两段 LPString**：`LPString({"cmdReqID":N})`（`IdcPacket_CmdReqBase.param_encode`）+ `LPString({"resize_ratio":0,"resize_w":1280,"resize_h":720,"compress_quality":90})`（`resize_h` 实际取自 `LoginConstant.RESULT_WINDWANE_CLOSEW`，值为 720）。
 2. 电视截屏→缩放 1280x720→JPEG q90，回 `IdcPacket_Cmd_ScreenShot_Resp`（id **21000**），body = `LPString({"cmdReqID":N})` + `LPString({"dummy":0})` + `LPBytes(jpeg)`，字节在 `mImgData`。
 3. 保存 `DCIM/电视截屏/<时间戳>.jpg`（`ui/screenshot/util/PhotoSaveUtil.java:14,17,35`，`TV_SCREEN = "/电视截屏/"` 为确定中文目录名，无通配符），触发媒体扫描。
-4. 单击 1 张；长按连拍 300ms/帧，上限 `SCREENSHOT_MAX_NUM`；电视版本 ≥ `SCREENSHOT_RCS_VER` 才可用。
+4. 单击 1 张；长按连拍 300ms/帧，原版 `ScreenShotCfg.SCREENSHOT_MAX_NUM = 18`。原版页面只在本次已连接设备的 `mVer >= ScreenShotCfg.SCREENSHOT_RCS_VER = 2100200800` 时开放截图；该值来自IDC LoginResp的首个int，经`IdcDevInfoInner.setLoginResp`保存，不能用IB版本字符串或Android OS版本代替。
+
+2026-11-16重新核对用户提供的原APK：包名`com.yunos.tvhelper`、versionName `5.2.2`、versionCode `2100500202`（aapt badging）；SHA-256为`0f511b9ee0b2725185a4887c8bb9e4048791019ce6bd6640ef09ba61ab29708f`。jadx核对入口为`ScreenShotCfg`常量初始化、`ScreenShotFragment.initView / mIdcListener.onEstablished`比较，以及`IdcComm.notifyEstablished → IdcDevInfoInner.setLoginResp → IdcPacket_LoginResp.param_decode`。这里只记录协议事实，不收录反编译实现。原App的接纳门限不等于新固件实测支持证据；TVLink的5帧上限是自身资源政策。
 
 ## 7. 录屏：不存在
 

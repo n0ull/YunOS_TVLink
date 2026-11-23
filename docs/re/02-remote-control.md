@@ -19,6 +19,7 @@
 ### 2.1 连接与保活（`inputboost/biz/main/IB.java`、`comm/IbConn.java`）
 - IDC 建立后向 `设备IP:3988` 发起 TCP（NIO 异步 socket，连接超时 6s）。
 - 连接成功即发 `IbPacket(type=1 REQ_HELLO)`；回 `RSP_HELLO(0x10000001)`，body JSON `{"ver":"x.xx","sid":n}`，版本×100 得整数版本号（如 313）。
+- 2026-11-17重新核对原v5.2.2 APK：`IB.processHelloResponse`通过JSON的`getInt("sid")`取得有符号32位会话值；负值须原样参与上行checksum异或，不能用仅接受正数的提取式或缺失时补0。原App要求非空ver；TVLink允许缺失/无法解析的ver作为Unknown继续握手，是本项目兼容政策，不是原App行为。
 - 随后发 `REQ_MODULEINFO(8)`（**空 body**，`new IbPacket(8, …, new byte[0])`）与 `REQ_CHANGETYPE(280)`（body `[%d]`，DEFAULT=32, MOTIONPAD=0, JOYSTICK=1）。
 - 保活：hello 后 10s 首发，之后**每 15s** 发 `REQ_KEEPALIVE(0)`，回包 `0x10000000`。
 - 断线(`onError`)1s 后启动重连任务(`:71-73`:`removeCallbacks`→`start()`→`postDelayed(1000L)`),每 5s 重试(`RetryConnectTask.run()`内 `postDelayed(this, 5000L)`);初始连接失败(`onConnect-failure`,`:40`)仅 `start()` 设标志、不自动重调度,需外部再 `connect()`。

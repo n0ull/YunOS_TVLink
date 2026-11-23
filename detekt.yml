@@ -50,9 +50,6 @@ comments:
     active: false
   CommentOverPrivateProperty:
     active: false
-  # 注：detekt 1.23.x 已移除 ForbiddenComment 规则（原 comments 规则集）。
-  # 如需禁止 FIXME/STOPSHIP/TODO，可在 .editorconfig 中配置 ktlint 的
-  # disabled_rules 或使用 ktlint 自定义；此处不在 detekt 中重复覆盖。
 
 complexity:
   active: true
@@ -164,6 +161,7 @@ potential-bugs:
 
 style:
   active: true
+  # ForbiddenComment 使用默认规则；待办使用 TODO，附上具体风险或追踪项。
   # 与 ktlint 重叠的格式类规则：关闭，交由 ktlint 统一处理
   MaxLineLength:
     active: false

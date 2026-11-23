@@ -3,7 +3,15 @@
 .gradle-home/
 build/
 **/build/
+clients/*/bin/
+core/*/bin/
+features/*/bin/
 .kotlin/
+*.log
+
+# Python development commands
+__pycache__/
+*.py[cod]
 
 # IDE
 .idea/
@@ -26,3 +34,11 @@ media/
 
 # local tool
 tools/
+
+# Local workspace scratch/tooling state
+.scratch/
+.serena/
+
+# AI skills
+.agents/skills/
+/skills-lock.json
