@@ -112,13 +112,14 @@ class AppStoreTest {
     @Test
     fun lateStartupReadCannotTakeOverAProcessedManualDisconnect() =
         runBlocking<Unit> {
-            val loaded = CompletableDeferred<Unit>()
-            val result = CompletableDeferred<StoredTargetResult>()
+            val loadStarted = CompletableDeferred<Unit>()
+            val loadResult = CompletableDeferred<StoredTargetResult>()
+            val target = DeviceTarget("127.0.0.1")
             val storage =
                 object : HistoryStorage {
                     override suspend fun load(): StoredTargetResult {
-                        loaded.complete(Unit)
-                        return result.await()
+                        loadStarted.complete(Unit)
+                        return loadResult.await()
                     }
 
                     override suspend fun replace(target: DeviceTarget?): StorageResult = StorageResult.SAVED
@@ -132,14 +133,17 @@ class AppStoreTest {
                     it.start()
                 }
             try {
-                loaded.await()
-                val before = store.view.value.revision
-                store.disconnect()
-                val disconnected = withTimeout(2_000) { store.view.first { it.revision > before } }
-                result.complete(StoredTargetResult.Found(DeviceTarget("127.0.0.1")))
-                val remembered = withTimeout(2_000) { store.view.first { it.history.target != null } }
-                store.dispatch(ScreenshotAction.Capture(disconnected.selection.selectionId))
-                val settled = withTimeout(2_000) { store.view.first { it.revision >= remembered.revision + 2 } }
+                withTimeout(2_000) { loadStarted.await() }
+                val initialSelectionId = store.view.value.selection.selectionId
+                assertEquals(DispatchResult.ACCEPTED, store.disconnect())
+                val disconnected =
+                    withTimeout(2_000) {
+                        store.view.first { it.selection.selectionId != initialSelectionId }
+                    }
+                loadResult.complete(StoredTargetResult.Found(target))
+                // StateFlow can conflate the load and restore publications, so count from the disconnect.
+                val settled = withTimeout(2_000) { store.view.first { it.revision >= disconnected.revision + 2 } }
+                assertEquals(target, settled.history.target)
                 assertEquals(disconnected.selection, settled.selection)
                 assertEquals(null, settled.selection.target)
             } finally {

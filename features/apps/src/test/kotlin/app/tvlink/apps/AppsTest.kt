@@ -200,6 +200,7 @@ class AppsTest {
                 val open = driver.idc.next()
                 install.complete()
                 open.complete()
+                driver.pumpUntil { driver.view.operations.count { it.stage == AppsOperationStage.SENT } == 2 }
                 driver.idc.respond(install, RpmCodec.INSTALL_RESPONSE, """{"packageName":"com.a","result":2}""")
                 driver.idc.respond(open, RpmCodec.OPEN_RESPONSE, """{"packageName":"com.wrong","result":0}""")
                 driver.idc.respond(
