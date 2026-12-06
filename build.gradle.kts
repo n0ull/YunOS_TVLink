@@ -54,7 +54,16 @@ val checkArchitecture = tasks.register("checkArchitecture") {
             "discovery" to setOf("protocol"),
             "screenshot-api" to setOf("connection"),
             "screenshot" to setOf("screenshot-api"),
-            "application" to setOf("screenshot-api", "screenshot", "history", "history-api", "apps", "apps-api"),
+            "application" to setOf(
+                "screenshot-api",
+                "screenshot",
+                "history",
+                "history-api",
+                "apps",
+                "apps-api",
+                "connection",
+                "protocol",
+            ),
             "apps-api" to setOf("connection"),
             "apps" to setOf("apps-api"),
             "history-api" to setOf("connection"),
@@ -71,6 +80,145 @@ val checkArchitecture = tasks.register("checkArchitecture") {
             for (dependency in actual - allowed) {
                 violations.add("$module depends on $dependency; allowed: $allowed. Revise docs/architecture/change-feedback.md and consumer checks together.")
             }
+        }
+        check(violations.isEmpty()) { violations.joinToString("\n") }
+    }
+}
+
+/**
+ * Target-architecture gate for the redesign slices.
+ *
+ * New sources (the packages listed here) must not import old packages, and the modules
+ * they live in must stay inside the target dependency whitelist. Old modules still in
+ * the same Gradle projects during the transition are allowlisted until the R6 cleanup
+ * deletes them; the allowlist shrinks slice by slice, never grows.
+ */
+val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
+    group = "verification"
+    description =
+        "Checks new redesign sources do not reference old code; declared dependencies stay inside the " +
+            "whitelist and the host runtime graph inside the R6 transition allowlist. Desktop/settings " +
+            "exit and the final runtime graph are R6 items (see docs/redesign/plan.md), not checked here yet."
+    val newSourceDirs =
+        listOf(
+            "core/protocol/src/main/kotlin/app/tvlink/protocol",
+            "core/connection/src/main/kotlin/app/tvlink/link",
+            "core/application/src/main/kotlin/app/tvlink/app",
+            "clients/android/src/main/java/app/tvlink/host",
+            "acceptance/src/main/kotlin/app/tvlink/acceptance",
+        )
+    val sources = files(newSourceDirs.map { fileTree(it) { include("**/*.kt") } })
+    inputs.files(sources)
+    // Declared dependencies are enforcement inputs too: editing a build script must re-run this check.
+    inputs.files(
+        listOf(
+            "clients/android/build.gradle.kts",
+            "core/application/build.gradle.kts",
+            "core/connection/build.gradle.kts",
+            "core/protocol/build.gradle.kts",
+            "acceptance/build.gradle.kts",
+            "settings.gradle.kts",
+        ).map { file(it) },
+    )
+    doLast {
+        val violations = mutableListOf<String>()
+        val oldPackagePrefixes =
+            listOf(
+                "app.tvlink.proto",
+                "app.tvlink.device",
+                "app.tvlink.connection",
+                "app.tvlink.coordination",
+                "app.tvlink.application",
+                "app.tvlink.discovery",
+                "app.tvlink.ui",
+                "app.tvlink.platform",
+                "app.tvlink.screenshot",
+                "app.tvlink.history",
+                "app.tvlink.apps",
+                "app.tvlink.cast",
+                "app.tvlink.remote",
+                "app.tvlink.dongle",
+                "app.tvlink.provisioning",
+                "org.jetbrains.compose",
+            )
+        val forbiddenImport = Regex("^\\s*import\\s+(${oldPackagePrefixes.joinToString("|")})(\\.|\\s|$)")
+        for (source in sources.sortedBy { it.path }) {
+            val path = source.relativeTo(rootDir).invariantSeparatorsPath
+            for (line in source.readLines()) {
+                if (forbiddenImport.containsMatchIn(line)) {
+                    violations.add("$path: new code must not reference old code: ${line.trim()}")
+                }
+            }
+        }
+        // Target whitelist; entries beyond the arrow are the R6 transition allowlist.
+        val allowedDependencies =
+            mapOf(
+                "protocol" to emptySet(),
+                "connection" to setOf("protocol", "coordination"),
+                "application" to setOf(
+                    "connection",
+                    "protocol",
+                    "apps-api",
+                    "apps",
+                    "screenshot-api",
+                    "history-api",
+                    "history",
+                    "screenshot",
+                ),
+                "androidApp" to setOf("application", "shared"),
+                "acceptance" to setOf("application"),
+            )
+        for ((module, allowed) in allowedDependencies) {
+            val actual = project(":$module").configurations.flatMap { it.dependencies }
+                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
+                .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
+            for (dependency in actual - allowed) {
+                violations.add("$module depends on $dependency; target-allowed: $allowed.")
+            }
+        }
+        // The host must stay on AndroidX Compose: Compose Multiplatform artifacts are old-code surface.
+        val androidAppExternalGroups = project(":androidApp").configurations.flatMap { it.dependencies }
+            .filterIsInstance<org.gradle.api.artifacts.ExternalModuleDependency>()
+            .map { it.group }.toSet()
+        val usesComposeMultiplatform = androidAppExternalGroups.any { it?.startsWith("org.jetbrains.compose") == true }
+        if (usesComposeMultiplatform) {
+            violations.add("androidApp depends on org.jetbrains.compose artifacts; use AndroidX Compose.")
+        }
+        // Full runtime graph: no project outside the explicit transition allowlist may creep in.
+        // The allowlist must shrink to the target modules when R6 deletes the old code.
+        val runtimeAllowlist =
+            setOf(
+                "application",
+                "shared",
+                "connection",
+                "protocol",
+                "coordination",
+                "apps",
+                "apps-api",
+                "screenshot",
+                "screenshot-api",
+                "history",
+                "history-api",
+                "cast",
+                "discovery",
+                "remote",
+                "idc-business",
+                "provisioning",
+            )
+        // Declared-dependency closure from the host: every project reachable from :androidApp.
+        // (Resolving debugRuntimeClasspath here is variant-ambiguous outside AGP's own tasks.)
+        fun declaredProjectDeps(module: String): Set<String> =
+            project(":$module").configurations.flatMap { it.dependencies }
+                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
+                .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
+        val runtimeProjects = mutableSetOf<String>()
+        val pending = ArrayDeque(declaredProjectDeps("androidApp"))
+        while (pending.isNotEmpty()) {
+            val next = pending.removeFirst()
+            if (runtimeProjects.add(next)) pending.addAll(declaredProjectDeps(next))
+        }
+        for (dependency in runtimeProjects - runtimeAllowlist) {
+            violations.add("androidApp runtime graph contains $dependency; outside the R6 transition allowlist.")
         }
         check(violations.isEmpty()) { violations.joinToString("\n") }
     }
@@ -260,6 +408,7 @@ subprojects {
         tasks.named("check") {
             dependsOn(
                 checkArchitecture,
+                checkTargetArchitecture,
                 tasks.matching { it.name.startsWith("ktlint") && it.name.endsWith("Check") },
                 // 仅挂 detekt 分析任务，必须排除 detektGenerateConfig（配置生成任务）：
                 // 该任务将根目录 detekt.yml 声明为自己的输出，而各模块 Detekt 任务经

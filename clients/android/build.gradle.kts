@@ -40,7 +40,12 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":application"))
     implementation(project(":shared"))
+    implementation("androidx.compose.runtime:runtime:1.8.0")
+    implementation("androidx.compose.foundation:foundation:1.8.0")
+    implementation("androidx.compose.material3:material3:1.3.2")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
 }

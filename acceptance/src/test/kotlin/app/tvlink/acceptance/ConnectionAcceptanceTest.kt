@@ -1,5 +1,9 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.Screen.DevicePicker
+import app.tvlink.app.Screen.Main
+import app.tvlink.link.NetworkEvent.WifiChanged
+import app.tvlink.link.NetworkEvent.WifiLost
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -279,7 +283,7 @@ class ConnectionAcceptanceTest {
                 advance(100)
 
                 assertEquals("192.168.1.20", env.readHistory().getProperty("ip"))
-                assertEquals(Screen.DevicePicker, app.state.value.screen)
+                assertEquals(DevicePicker, app.state.value.screen)
             }
         }
 
@@ -299,7 +303,7 @@ class ConnectionAcceptanceTest {
                     app.state.value.idc.phase == ChannelPhase.CONNECTED &&
                         app.state.value.ib.phase == ChannelPhase.CONNECTED
                 }
-                assertEquals(Screen.Main(Tab.REMOTE), app.state.value.screen)
+                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
             }
         }
 
@@ -344,7 +348,7 @@ class ConnectionAcceptanceTest {
                     app.state.value.ib.phase == ChannelPhase.CONNECTED &&
                         app.state.value.idc.phase == ChannelPhase.UNAVAILABLE
                 }
-                assertEquals(Screen.Main(Tab.REMOTE), app.state.value.screen)
+                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
                 assertTrue(app.state.value.remote.ibReady)
                 assertEquals(AppsReadiness.NO_CONNECTION, app.state.value.apps.readiness)
             }
@@ -511,10 +515,10 @@ class ConnectionAcceptanceTest {
                 app.connect("192.168.1.20")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
 
-                env.sendNetwork(NetworkEvent.WifiLost)
+                env.sendNetwork(WifiLost)
                 runCurrent()
 
-                assertEquals(Screen.DevicePicker, app.state.value.screen)
+                assertEquals(DevicePicker, app.state.value.screen)
                 assertTrue(app.state.value.searching)
                 assertEquals(
                     "192.168.1.20",
@@ -535,7 +539,7 @@ class ConnectionAcceptanceTest {
             withAcceptanceApp { env, app ->
                 env.writeHistory("192.168.1.20")
                 val host = env.lan.addHost("192.168.1.20", "TV")
-                env.sendNetwork(NetworkEvent.WifiChanged("another-network"))
+                env.sendNetwork(WifiChanged("another-network"))
 
                 app.start()
                 advance(5_000)

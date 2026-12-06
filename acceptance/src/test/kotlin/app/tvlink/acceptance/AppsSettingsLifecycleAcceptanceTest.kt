@@ -1,5 +1,11 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.AppsAction.AskUninstall
+import app.tvlink.app.AppsAction.ConfirmUninstall
+import app.tvlink.app.AppsAction.Open
+import app.tvlink.app.PropertyResult.Unconfirmed
+import app.tvlink.app.PropertyResult.Value
+import app.tvlink.app.Screen.Main
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -69,7 +75,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 val host = connect(app, env) { modules += appStoreModule }
                 app.openMore(MorePage.APPS)
 
-                app.apps(AppsAction.Open("a.pkg"))
+                app.apps(Open("a.pkg"))
                 advance(100)
 
                 assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 14 })
@@ -88,13 +94,13 @@ class AppsSettingsLifecycleAcceptanceTest {
                     app.state.value.apps.apps
                         .isNotEmpty()
                 }
-                app.apps(AppsAction.AskUninstall("a.pkg"))
+                app.apps(AskUninstall("a.pkg"))
                 advance(10)
                 val confirmation = assertNotNull(app.state.value.apps.confirmation)
                 assertTrue(confirmation.remainingMillis > 0)
 
                 advance(30_000)
-                app.apps(AppsAction.ConfirmUninstall(confirmation.id))
+                app.apps(ConfirmUninstall(confirmation.id))
                 advance(100)
 
                 assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 11 })
@@ -154,7 +160,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 app.queryProperty("ro.product.model")
                 advance(100)
 
-                assertEquals(PropertyResult.Value("ro.product.model", "M638_ALI"), app.state.value.property)
+                assertEquals(Value("ro.product.model", "M638_ALI"), app.state.value.property)
             }
         }
 
@@ -169,7 +175,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 app.queryProperty("ro.product.model")
                 advance(5_000)
 
-                assertEquals(PropertyResult.Unconfirmed, app.state.value.property)
+                assertEquals(Unconfirmed, app.state.value.property)
             }
         }
 
@@ -262,9 +268,9 @@ class AppsSettingsLifecycleAcceptanceTest {
                 app.openMore(MorePage.APPS)
 
                 app.back()
-                assertEquals(Screen.Main(Tab.MORE), app.state.value.screen)
+                assertEquals(Main(Tab.MORE), app.state.value.screen)
                 app.back()
-                assertEquals(Screen.Main(Tab.REMOTE), app.state.value.screen)
+                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
             }
         }
 
