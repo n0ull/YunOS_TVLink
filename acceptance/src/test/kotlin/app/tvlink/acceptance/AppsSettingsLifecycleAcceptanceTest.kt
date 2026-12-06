@@ -202,7 +202,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S14 settings show the build version and no MAC when unknown`() =
         runTest {
             withAcceptanceApp { env, app ->
-                connect(app, env)
+                connect(app, env, ib = false)
 
                 assertEquals(env.appVersion, app.state.value.settings.appVersion)
                 assertNull(app.state.value.settings.mac)
@@ -264,7 +264,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S16 back walks from a subpage to the remote root`() =
         runTest {
             withAcceptanceApp { env, app ->
-                connect(app, env)
+                connect(app, env, ib = false)
                 app.openMore(MorePage.APPS)
 
                 app.back()
@@ -279,7 +279,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S16 closing is asynchronous and reports settlement`() =
         runTest {
             withAcceptanceApp { env, app ->
-                connect(app, env)
+                connect(app, env, ib = false)
 
                 val closing = async { app.close() }
                 runCurrent()

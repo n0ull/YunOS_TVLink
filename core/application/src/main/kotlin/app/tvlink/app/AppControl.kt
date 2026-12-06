@@ -6,7 +6,9 @@ import app.tvlink.link.DeviceSelection
 import app.tvlink.link.DiscoveredDevice
 import app.tvlink.link.DiscoveredSource
 import app.tvlink.link.Discovery
+import app.tvlink.link.LaneFailure
 import app.tvlink.link.LanePhase
+import app.tvlink.link.RetryOutcome
 import app.tvlink.link.isIpLiteral
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -21,18 +23,21 @@ fun createApp(services: PlatformServices): TvLinkApp = AppControl(services)
 /**
  * Serial application turn over DeviceLink state.
  *
- * This slice wires discovery and the minimal IDC selection only. Later slices add their
- * domains behind the same turn; their actions stay inert until their slice lands.
+ * Discovery, the IDC connection lane, notices, navigation and the common close deadline
+ * live here. Later slices add their domains behind the same turn; their actions stay
+ * inert until their slice lands.
  */
 internal class AppControl(
     private val services: PlatformServices,
 ) : TvLinkApp {
     private val controlLoop = ControlLoop()
     private val discovery = Discovery(services.discoveryInput)
-    private val selection = DeviceSelection(services.ports)
+    private val selection = DeviceSelection(services.ports, services.clock)
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
+    private val noticeQueue = NoticeQueue()
 
-    private val mutableState = MutableStateFlow(AppSnapshot())
+    private val mutableState =
+        MutableStateFlow(AppSnapshot(settings = SettingsView(appVersion = services.appVersion)))
     override val state: StateFlow<AppSnapshot> = mutableState
 
     private var isStarted = false
@@ -108,8 +113,44 @@ internal class AppControl(
         }
     }
 
-    override fun retry(channel: Channel) {
-        // Channel retry lands with the connection slice; inert until then.
+    override fun retry(
+        channel: Channel,
+        selectionId: Long,
+    ) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            when (channel) {
+                Channel.IDC -> {
+                    val (outcome, connecting) =
+                        selection.retry(selectionId, controlLoop) { settled -> applySelection(settled) }
+                    when (outcome) {
+                        RetryOutcome.STALE -> addNotice("设备已切换，请重试")
+                        RetryOutcome.BUSY -> addNotice("连接正在进行，请稍候")
+                        RetryOutcome.ALREADY_CONNECTED -> Unit
+                        RetryOutcome.STARTED -> connecting?.let { applySelection(it) }
+                    }
+                }
+
+                Channel.IB -> {
+                    // The IB lane lands with the remote slice; until then a current-selection
+                    // retry is reported instead of silently doing nothing.
+                    if (selectionId != selection.currentSelectionId()) {
+                        addNotice("设备已切换，请重试")
+                    } else {
+                        addNotice("遥控通道暂不可用")
+                    }
+                }
+            }
+        }
+    }
+
+    override fun acknowledgeNotice(id: Long) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            if (noticeQueue.remove(id)) {
+                mutableState.value = mutableState.value.copy(notices = noticeQueue.snapshot())
+            }
+        }
     }
 
     override fun disconnect() {
@@ -121,7 +162,8 @@ internal class AppControl(
             mutableState.value =
                 current.copy(
                     screen = Screen.DevicePicker,
-                    idc = ChannelView(),
+                    idc = ChannelView(selectionId = settled.selectionId),
+                    ib = ChannelView(selectionId = settled.selectionId),
                     settings = SettingsView(appVersion = current.settings.appVersion),
                 )
         }
@@ -132,15 +174,36 @@ internal class AppControl(
     }
 
     override fun openTab(tab: Tab) {
-        // Navigation beyond the device picker lands with later slices.
+        controlLoop.turn {
+            if (isClosed) return@turn
+            if (mutableState.value.screen is Screen.Main) {
+                mutableState.value = mutableState.value.copy(screen = Screen.Main(tab))
+            }
+        }
     }
 
     override fun openMore(page: MorePage) {
-        // Navigation beyond the device picker lands with later slices.
+        controlLoop.turn {
+            if (isClosed) return@turn
+            if (mutableState.value.screen is Screen.Main) {
+                mutableState.value = mutableState.value.copy(screen = Screen.Main(Tab.MORE, page))
+            }
+        }
     }
 
     override fun back() {
-        // Back handling lands with the lifecycle slice.
+        controlLoop.turn {
+            if (isClosed) return@turn
+            val current = mutableState.value
+            val main = current.screen as? Screen.Main ?: return@turn
+            val next =
+                when {
+                    main.more != null -> Screen.Main(Tab.MORE)
+                    main.tab != Tab.REMOTE -> Screen.Main(Tab.REMOTE)
+                    else -> return@turn
+                }
+            mutableState.value = current.copy(screen = next)
+        }
     }
 
     override fun setRemoteMode(mode: RemoteMode) = Unit
@@ -206,30 +269,57 @@ internal class AppControl(
     override fun queryProperty(key: String) = Unit
 
     /**
-     * Seal first, then stop discovery and the session, then wait for settlement.
-     * The report describes what actually stopped, never what was merely requested.
+     * Seal first (closing is visible at once), then stop discovery and the session under one
+     * shared five-second deadline taken from the injected monotonic clock. The report
+     * describes what actually stopped before the deadline, never what was merely requested.
+     * Blocking component closes run on their own threads; settlement is polled on the clock
+     * so a virtual clock in tests drives the same deadline as the real one in production.
      */
     override suspend fun close(): CloseReport {
-        val (deferred, isFirstCaller) =
+        val (deferred, isFirstCaller, deadlineMillis) =
             controlLoop.turn {
                 val existing = closeDeferred
                 if (existing != null) {
-                    existing to false
+                    Triple(existing, false, 0L)
                 } else {
                     isClosed = true
                     mutableState.value = mutableState.value.copy(closing = true)
                     val created = CompletableDeferred<CloseReport>()
                     closeDeferred = created
-                    created to true
+                    Triple(created, true, services.clock.nowMillis() + CLOSE_DEADLINE_MS)
                 }
             }
         if (!isFirstCaller) return deferred.await()
-        val discoveryReport = discovery.close()
-        val selectionReport = selection.close()
-        scope.cancel()
-        val failedReports = listOf(discoveryReport, selectionReport).filter { !it.closed }
-        val report =
-            if (failedReports.isEmpty()) {
+        scope.launch {
+            val discoveryDone = CompletableDeferred<CloseReport>()
+            val selectionDone = CompletableDeferred<CloseReport>()
+            Thread({
+                discoveryDone.complete(runBlockingClose { discovery.close() })
+            }, "app-close-discovery").apply { isDaemon = true }.start()
+            Thread({
+                selectionDone.complete(runBlockingClose { selection.close() })
+            }, "app-close-selection").apply { isDaemon = true }.start()
+            var report: CloseReport? = null
+            while (report == null) {
+                services.clock.sleep(CLOSE_POLL_MS)
+                report = settledReport(discoveryDone, selectionDone, deadlineMillis)
+            }
+            deferred.complete(report)
+            scope.cancel()
+        }
+        return deferred.await()
+    }
+
+    private suspend fun settledReport(
+        discoveryDone: CompletableDeferred<CloseReport>,
+        selectionDone: CompletableDeferred<CloseReport>,
+        deadlineMillis: Long,
+    ): CloseReport? {
+        val isDiscoveryDone = discoveryDone.isCompleted
+        val isSelectionDone = selectionDone.isCompleted
+        if (isDiscoveryDone && isSelectionDone) {
+            val failedReports = listOf(discoveryDone.await(), selectionDone.await()).filter { !it.closed }
+            return if (failedReports.isEmpty()) {
                 CloseReport(closed = true)
             } else {
                 CloseReport(
@@ -238,9 +328,20 @@ internal class AppControl(
                     unsettled = failedReports.sumOf { it.unsettled },
                 )
             }
-        deferred.complete(report)
-        return report
+        }
+        if (services.clock.nowMillis() >= deadlineMillis) {
+            val unsettled = listOf(isDiscoveryDone, isSelectionDone).count { !it }
+            return CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = unsettled)
+        }
+        return null
     }
+
+    private fun runBlockingClose(block: () -> CloseReport): CloseReport =
+        try {
+            block()
+        } catch (_: Exception) {
+            CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = 1)
+        }
 
     private fun selectTarget(target: DeviceSelection.Target) {
         controlLoop.requireTurn()
@@ -279,10 +380,15 @@ internal class AppControl(
             current.copy(
                 screen = if (settled.phase == LanePhase.CONNECTED) Screen.Main(Tab.REMOTE) else current.screen,
                 idc = settled.toChannelView(),
+                ib = current.ib.copy(selectionId = settled.selectionId),
                 settings =
                     current.settings.copy(
+                        ip = target?.ip.orEmpty(),
                         deviceName = deviceName,
-                        deviceModel = settled.deviceModel.ifBlank { target?.model.orEmpty() },
+                        deviceModel =
+                            settled.deviceModel
+                                .ifBlank { target?.model.orEmpty() }
+                                .ifBlank { null },
                         mac = target?.mac?.ifBlank { null },
                     ),
             )
@@ -290,8 +396,15 @@ internal class AppControl(
 
     private fun DeviceSelection.State.toChannelView(): ChannelView {
         val failure =
-            if (phase == LanePhase.UNAVAILABLE) ChannelFailure.FIRST_CONNECT_FAILED else null
-        return ChannelView(phase = phase.toSnapshotPhase(), failure = failure)
+            when (failure) {
+                LaneFailure.FIRST_CONNECT_FAILED -> ChannelFailure.FIRST_CONNECT_FAILED
+                null -> null
+            }
+        return ChannelView(
+            phase = phase.toSnapshotPhase(),
+            failure = failure,
+            selectionId = selectionId,
+        )
     }
 
     private fun LanePhase.toSnapshotPhase(): ChannelPhase =
@@ -338,10 +451,17 @@ internal class AppControl(
             projectionPort = projectionPort,
         )
 
-    private fun addNotice(text: String) {
+    private fun addNotice(
+        text: String,
+        severity: Severity = Severity.NORMAL,
+    ) {
         controlLoop.requireTurn()
-        val notices = mutableState.value.notices
-        if (notices.lastOrNull()?.text == text) return
-        mutableState.value = mutableState.value.copy(notices = notices + Notice(text))
+        noticeQueue.push(text, severity)
+        mutableState.value = mutableState.value.copy(notices = noticeQueue.snapshot())
+    }
+
+    private companion object {
+        const val CLOSE_DEADLINE_MS = 5_000L
+        const val CLOSE_POLL_MS = 10L
     }
 }

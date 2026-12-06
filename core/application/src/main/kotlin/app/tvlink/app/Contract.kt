@@ -21,6 +21,10 @@ interface PlatformServices {
     val dispatcher: CoroutineDispatcher
     val ports: ConnectionPorts
         get() = ConnectionPorts()
+
+    /** Build version shown on the settings page; supplied by the host, never hardcoded in app code. */
+    val appVersion: String
+        get() = ""
 }
 
 enum class Tab { REMOTE, CAST, MORE }
@@ -65,6 +69,8 @@ data class ChannelView(
     val phase: ChannelPhase = ChannelPhase.IDLE,
     val retryAtMillis: Long? = null,
     val failure: ChannelFailure? = null,
+    /** Selection this view belongs to; retry actions carry it back for the owner to check. */
+    val selectionId: Long = 0,
 )
 
 data class DeviceCard(
@@ -85,6 +91,8 @@ data class DeviceCard(
 data class Notice(
     val text: String,
     val severity: Severity = Severity.NORMAL,
+    /** Monotonic identity assigned by the queue owner; the UI confirms by id. */
+    val id: Long = 0,
 )
 
 data class DeviceTarget(
@@ -171,6 +179,7 @@ sealed interface PropertyResult {
 }
 
 data class SettingsView(
+    val ip: String = "",
     val deviceName: String = "",
     val deviceModel: String? = null,
     val mac: String? = null,
@@ -206,6 +215,7 @@ data class AppSnapshot(
     val property: PropertyResult? = null,
     val settings: SettingsView = SettingsView(),
     val history: DeviceTarget? = null,
+    /** Notice queue, newest policy order: the first entry is the one being shown. */
     val notices: List<Notice> = emptyList(),
     val closing: Boolean = false,
 )
@@ -248,7 +258,14 @@ interface TvLinkApp {
 
     fun connect(ip: String)
 
-    fun retry(channel: Channel)
+    /** Retries one channel for the selection the caller saw; the owner checks the id first. */
+    fun retry(
+        channel: Channel,
+        selectionId: Long,
+    )
+
+    /** Confirms (dismisses) the notice with this id; unknown ids are ignored. */
+    fun acknowledgeNotice(id: Long)
 
     fun disconnect()
 

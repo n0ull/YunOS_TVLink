@@ -363,9 +363,10 @@ class ConnectionAcceptanceTest {
                 app.start()
                 app.connect("192.168.1.20")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
+                val selectionId = app.state.value.idc.selectionId
                 app.disconnect()
 
-                app.retry(Channel.IDC)
+                app.retry(Channel.IDC, selectionId)
 
                 assertTrue(
                     app.state.value.notices
@@ -450,7 +451,7 @@ class ConnectionAcceptanceTest {
                 host.dropConnections()
                 runCurrent()
                 advance(1_000)
-                app.retry(Channel.IDC)
+                app.retry(Channel.IDC, app.state.value.idc.selectionId)
                 runCurrent()
 
                 assertEquals(2, host.attempts(Channel.IDC))
@@ -474,7 +475,7 @@ class ConnectionAcceptanceTest {
                 assertEquals(ChannelPhase.UNAVAILABLE, app.state.value.idc.phase)
                 assertEquals(3, host.attempts(Channel.IDC))
 
-                app.retry(Channel.IDC)
+                app.retry(Channel.IDC, app.state.value.idc.selectionId)
                 runCurrent()
 
                 assertEquals(4, host.attempts(Channel.IDC))

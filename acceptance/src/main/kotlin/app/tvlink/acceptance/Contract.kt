@@ -44,6 +44,9 @@ interface Lan {
         name: String,
     ): Host
 
+    /** Loopback port of the host's scripted IDC server, when it has one. */
+    fun idcPortFor(ip: String): Int? = null
+
     fun removeHost(ip: String)
 
     fun clearHosts()
@@ -105,7 +108,11 @@ interface AcceptanceEnvironment : AutoCloseable {
 // COMPAT(R6 旧代码整体删除时): acceptance harness keeps its AcceptanceEnvironment entry;
 // 本适配把环境转成产品 PlatformServices 后委托 :application，R6 一并收口时删除本文件该入口。
 
-/** Adapts the acceptance environment onto the product's PlatformServices and starts the real app. */
+/**
+ * Adapts the acceptance environment onto the product's PlatformServices and starts the real app.
+ * Scripted TVs listen on loopback; the session route maps the advertised LAN address to the
+ * host's loopback port while the target identity stays put.
+ */
 fun createApp(environment: AcceptanceEnvironment): TvLinkApp =
     createProductApp(
         object : app.tvlink.app.PlatformServices {
@@ -118,7 +125,14 @@ fun createApp(environment: AcceptanceEnvironment): TvLinkApp =
             override val discoveryInput: DiscoveryInput = LanDiscoveryInput(environment.lan, environment.dispatcher)
             override val networkEvents: Flow<NetworkEvent> = environment.network.events
             override val dispatcher: CoroutineDispatcher = environment.dispatcher
-            override val ports: ConnectionPorts = ConnectionPorts()
+            override val appVersion: String = environment.appVersion
+            override val ports: ConnectionPorts =
+                ConnectionPorts(
+                    sessionEndpoint = { ip, defaultPort ->
+                        environment.lan.idcPortFor(ip)?.let { port -> "127.0.0.1" to port }
+                            ?: (ip to defaultPort)
+                    },
+                )
         },
     )
 
@@ -274,4 +288,14 @@ interface NoticePolicy {
     fun drain(): List<Notice>
 }
 
-fun createNoticePolicy(): NoticePolicy = TODO("Notice policy is not implemented yet")
+/** The acceptance policy is the product queue itself, exercised through the test boundary. */
+fun createNoticePolicy(): NoticePolicy =
+    object : NoticePolicy {
+        private val queue = app.tvlink.app.NoticeQueue()
+
+        override fun push(notice: Notice) {
+            queue.push(notice.text, notice.severity)
+        }
+
+        override fun drain(): List<Notice> = queue.drain()
+    }

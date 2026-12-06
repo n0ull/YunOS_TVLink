@@ -48,6 +48,12 @@ class AndroidPlatformServices(
 
     override val clock: MonotonicClock = SystemMonotonicClock
 
+    /** The build version from the installed package; the settings page shows it verbatim. */
+    override val appVersion: String =
+        runCatching {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
+        }.getOrNull().orEmpty()
+
     override val discoveryInput: DiscoveryInput =
         SocketDiscovery(
             localAddress = {

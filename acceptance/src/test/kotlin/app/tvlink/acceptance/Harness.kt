@@ -2,9 +2,16 @@
 
 package app.tvlink.acceptance
 
+import app.tvlink.protocol.IdcCodec
+import app.tvlink.protocol.IdcConst
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -68,6 +75,84 @@ class FakeHost(
 
     override fun dropConnections() {
         dropped = true
+        runCatching { currentSocket?.close() }
+    }
+
+    // --- Scripted IDC server on loopback -------------------------------------
+    // The product dials real sockets; the fake LAN address is routed to this port by the
+    // acceptance adapter, so each host answers IDC logins like a TV would.
+
+    private val idcServerSocket = ServerSocket(0)
+
+    val idcPort: Int = idcServerSocket.localPort
+    private val idcServerRunning = AtomicBoolean(true)
+
+    @Volatile
+    private var currentSocket: Socket? = null
+
+    private val idcServerThread =
+        Thread({ serveIdc() }, "acceptance-tv-$ip").apply {
+            isDaemon = true
+            start()
+        }
+
+    fun closeIdcServer() {
+        if (idcServerRunning.compareAndSet(true, false)) {
+            runCatching { idcServerSocket.close() }
+            runCatching { currentSocket?.close() }
+            idcServerThread.interrupt()
+        }
+    }
+
+    private fun serveIdc() {
+        while (idcServerRunning.get()) {
+            val socket =
+                try {
+                    idcServerSocket.accept()
+                } catch (_: Exception) {
+                    return
+                }
+            record(TvMessage.ConnectionAttempt(Channel.IDC))
+            currentSocket = socket
+            try {
+                handleIdcSession(socket)
+            } catch (_: Exception) {
+                // Client disconnect is an expected way for a session to end.
+            } finally {
+                if (currentSocket === socket) currentSocket = null
+                runCatching { socket.close() }
+            }
+        }
+    }
+
+    private fun handleIdcSession(socket: Socket) {
+        if (!idcAvailable) return
+        val reader = IdcCodec.FrameReader(socket.getInputStream())
+        reader.readFrame() ?: return
+        socket.getOutputStream().write(loginResponseFrame())
+        socket.getOutputStream().flush()
+        while (reader.readFrame() != null) {
+            // Discard session frames until the client goes away.
+        }
+    }
+
+    private fun loginResponseFrame(): ByteArray {
+        val json =
+            """{"dev_name":${jsonString(name)},"dev_model":${jsonString(model)},"dev_uuid":"",""" +
+                """"dev_os":"","dev_os_ver":"","dev_ddhparamkeys":[]}"""
+        val jsonBytes = json.toByteArray(Charsets.UTF_8)
+        val body = ByteBuffer.allocate(12 + 4 + jsonBytes.size)
+        body.putInt((rcsVersion ?: 1L).toInt())
+        body.putInt(ACCEPTANCE_CONN_KEY)
+        body.putInt(0)
+        body.putInt(jsonBytes.size)
+        body.put(jsonBytes)
+        return IdcCodec.encodeFrame(IdcConst.ID_LOGIN_RESP, ACCEPTANCE_CONN_KEY, body.array())
+    }
+
+    private fun jsonString(value: String): String {
+        val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        return "\"$escaped\""
     }
 
     override fun queueScreenshot(jpeg: ByteArray) {
@@ -90,6 +175,10 @@ class FakeHost(
     }
 
     fun takeProperty(key: String): String? = properties.remove(key)
+
+    private companion object {
+        const val ACCEPTANCE_CONN_KEY = 777
+    }
 }
 
 class FakeLan : Lan {
@@ -106,12 +195,19 @@ class FakeLan : Lan {
         name: String,
     ): Host = hostsByIp.getOrPut(ip) { FakeHost(ip, name) }
 
+    override fun idcPortFor(ip: String): Int? = hostsByIp[ip]?.idcPort
+
     override fun removeHost(ip: String) {
-        hostsByIp.remove(ip)
+        hostsByIp.remove(ip)?.closeIdcServer()
     }
 
     override fun clearHosts() {
+        hostsByIp.values.forEach { it.closeIdcServer() }
         hostsByIp.clear()
+    }
+
+    fun closeServers() {
+        hostsByIp.values.forEach { it.closeIdcServer() }
     }
 
     fun host(ip: String): FakeHost = hostsByIp.getValue(ip)
@@ -137,6 +233,7 @@ class TestEnvironment(
     override val appVersion = "2.0.0-test"
 
     override fun close() {
+        lan.closeServers()
         root.toFile().deleteRecursively()
     }
 }
@@ -176,6 +273,9 @@ fun TestScope.awaitCondition(
             "condition was not met within $timeoutMillis ms of virtual time"
         }
         advance(10)
+        // Connection outcomes arrive on real socket threads, not the test scheduler:
+        // yield real time each step so a fast virtual spin cannot outrun the handshake.
+        LockSupport.parkNanos(200_000)
     }
 }
 
