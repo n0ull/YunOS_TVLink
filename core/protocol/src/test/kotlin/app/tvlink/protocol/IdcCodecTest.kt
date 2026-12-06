@@ -23,6 +23,14 @@ class IdcCodecTest {
     }
 
     @Test
+    fun encodeOpCmdKeyBodyIsKeyCodeThenClick() {
+        val body = IdcCodec.encodeOpCmdKeyBody(19)
+        val buffer = ByteBuffer.wrap(body)
+        assertEquals(19, buffer.int)
+        assertEquals(IdcConst.KEY_OP_CLICK, buffer.int)
+    }
+
+    @Test
     fun frameReaderReturnsNullOnDesync() {
         val desynced = ByteArray(16) // magic 0 instead of IdcConst.MAGIC
         val reader = IdcCodec.FrameReader(ByteArrayInputStream(desynced))

@@ -20,6 +20,12 @@ object IdcConst {
     const val ID_LOGIN_REQ = 10000
     const val ID_LOGIN_ENCRYPTION_RESP = 10090
     const val ID_LOGIN_RESP = 10100
+    const val ID_OPCMD_KEY = 10500
+
+    /** OpCmd_Key operations: the fallback path only ever sends click, never down/up pairs. */
+    const val KEY_OP_CLICK = 0
+    const val KEY_OP_DOWN = 1
+    const val KEY_OP_UP = 2
 }
 
 /** Login type ordinal goes on the wire; NORMAL and DETECT are the only values this client sends. */
@@ -72,6 +78,17 @@ object IdcCodec {
         val body = ByteBuffer.allocate(lpStringSize(json))
         body.putLPString(json)
         return encodeFrame(IdcConst.ID_LOGIN_REQ, IdcConst.UNASSIGNED_KEY, body.array())
+    }
+
+    /** OpCmd_Key body: big-endian key code then operation (0 click, 1 down, 2 up). */
+    fun encodeOpCmdKeyBody(
+        keyCode: Int,
+        keyOp: Int = IdcConst.KEY_OP_CLICK,
+    ): ByteArray {
+        val body = ByteBuffer.allocate(8)
+        body.putInt(keyCode)
+        body.putInt(keyOp)
+        return body.array()
     }
 
     fun decodeLoginResponse(body: ByteArray): LoginResponse {

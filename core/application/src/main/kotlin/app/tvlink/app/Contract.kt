@@ -25,6 +25,13 @@ interface PlatformServices {
     /** Build version shown on the settings page; supplied by the host, never hardcoded in app code. */
     val appVersion: String
         get() = ""
+
+    /**
+     * One short vibration per remote key press. The host implementation vibrates directly,
+     * bypassing the system haptic-feedback toggle; tests may leave the silent default.
+     */
+    val keyVibrate: () -> Unit
+        get() = { }
 }
 
 enum class Tab { REMOTE, CAST, MORE }

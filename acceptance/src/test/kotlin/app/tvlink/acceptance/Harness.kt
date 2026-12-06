@@ -2,6 +2,8 @@
 
 package app.tvlink.acceptance
 
+import app.tvlink.protocol.IbCodec
+import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
 import java.net.ServerSocket
@@ -11,6 +13,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -71,11 +74,13 @@ class FakeHost(
 
     fun record(message: TvMessage) {
         synchronized(messages) { messages += message }
+        recordedMessageCount.incrementAndGet()
     }
 
     override fun dropConnections() {
         dropped = true
         runCatching { currentSocket?.close() }
+        runCatching { currentIbSocket?.close() }
     }
 
     // --- Scripted IDC server on loopback -------------------------------------
@@ -131,9 +136,126 @@ class FakeHost(
         reader.readFrame() ?: return
         socket.getOutputStream().write(loginResponseFrame())
         socket.getOutputStream().flush()
-        while (reader.readFrame() != null) {
-            // Discard session frames until the client goes away.
+        while (true) {
+            val frame = reader.readFrame() ?: break
+            recordIdcFrame(frame)
         }
+    }
+
+    private fun recordIdcFrame(frame: IdcCodec.Frame) {
+        if (frame.packetId != IdcConst.ID_OPCMD_KEY || frame.body.size < 8) return
+        val body = ByteBuffer.wrap(frame.body)
+        val keyCode = body.int
+        val keyOp = body.int
+        val pressed =
+            when (keyOp) {
+                IdcConst.KEY_OP_CLICK -> null
+                IdcConst.KEY_OP_DOWN -> true
+                IdcConst.KEY_OP_UP -> false
+                else -> return
+            }
+        record(TvMessage.Key(Channel.IDC, keyCode, pressed))
+    }
+
+    // --- Scripted IB server on loopback --------------------------------------
+    // Answers HELLO like a real TV (negative sid, zero downstream reserve/checksum),
+    // then records the key and change-type frames the product sends.
+
+    private val ibServerSocket = ServerSocket(0)
+
+    val ibPort: Int = ibServerSocket.localPort
+    private val ibServerRunning = AtomicBoolean(true)
+
+    @Volatile
+    private var currentIbSocket: Socket? = null
+
+    private val ibServerThread =
+        Thread({ serveIb() }, "acceptance-tv-ib-$ip").apply {
+            isDaemon = true
+            start()
+        }
+
+    fun closeIbServer() {
+        if (ibServerRunning.compareAndSet(true, false)) {
+            runCatching { ibServerSocket.close() }
+            runCatching { currentIbSocket?.close() }
+            ibServerThread.interrupt()
+        }
+    }
+
+    private fun serveIb() {
+        while (ibServerRunning.get()) {
+            val socket =
+                try {
+                    ibServerSocket.accept()
+                } catch (_: Exception) {
+                    return
+                }
+            record(TvMessage.ConnectionAttempt(Channel.IB))
+            currentIbSocket = socket
+            try {
+                handleIbSession(socket)
+            } catch (_: Exception) {
+                // Client disconnect is an expected way for a session to end.
+            } finally {
+                if (currentIbSocket === socket) currentIbSocket = null
+                runCatching { socket.close() }
+            }
+        }
+    }
+
+    private fun handleIbSession(socket: Socket) {
+        if (!ibAvailable) return
+        val reader = IbCodec.FrameReader(socket.getInputStream())
+        val firstFrame = reader.readFrame() ?: return
+        val isHelloRequest = firstFrame.type == IbConst.REQ_HELLO
+        if (isHelloRequest) {
+            socket.getOutputStream().write(helloResponseFrame())
+            socket.getOutputStream().flush()
+        } else {
+            recordIbFrame(firstFrame)
+        }
+        while (true) {
+            val frame = reader.readFrame() ?: break
+            recordIbFrame(frame)
+        }
+    }
+
+    private fun recordIbFrame(frame: IbCodec.Frame) {
+        if (frame.type == IbConst.PROTO_MOUSE) {
+            parseIbKeyFrame(frame.body)?.let { record(it) }
+        } else if (frame.type == IbConst.REQ_CHANGETYPE) {
+            bracketInts(frame.body).firstOrNull()?.let { record(TvMessage.ChangeType(it)) }
+        }
+        // Keepalive, module-info and other link frames are consumed silently.
+    }
+
+    private fun parseIbKeyFrame(body: ByteArray): TvMessage.Key? {
+        val values = bracketInts(body)
+        val isKeyEvent = values.size >= 5 && values[0] == 1
+        if (!isKeyEvent) return null
+        return TvMessage.Key(Channel.IB, code = values[1], pressed = values[4] == 1)
+    }
+
+    private fun bracketInts(body: ByteArray): List<Int> =
+        Regex("-?\\d+")
+            .findAll(String(body, Charsets.UTF_8))
+            .mapNotNull { it.value.toIntOrNull() }
+            .toList()
+
+    private fun helloResponseFrame(): ByteArray {
+        val version =
+            ibVersion?.let { versionCode -> "${versionCode / 100}.${(versionCode % 100).toString().padStart(2, '0')}" }
+                ?: ""
+        val body = """{"ver":"$version", "sid":-310}""".toByteArray(Charsets.UTF_8)
+        val frame = ByteBuffer.allocate(IbCodec.HEADER_SIZE + body.size)
+        frame.putInt(IbConst.MAGIC)
+        frame.putInt(body.size)
+        frame.putInt(IbConst.RSP_MASK or IbConst.REQ_HELLO)
+        frame.putInt(0) // reserve: real TVs send 0 downstream
+        frame.putInt(0) // checksum: likewise unchecked on receive
+        frame.put(body)
+        return frame.array()
     }
 
     private fun loginResponseFrame(): ByteArray {
@@ -197,17 +319,28 @@ class FakeLan : Lan {
 
     override fun idcPortFor(ip: String): Int? = hostsByIp[ip]?.idcPort
 
+    override fun ibPortFor(ip: String): Int? = hostsByIp[ip]?.ibPort
+
     override fun removeHost(ip: String) {
-        hostsByIp.remove(ip)?.closeIdcServer()
+        hostsByIp.remove(ip)?.let { host ->
+            host.closeIdcServer()
+            host.closeIbServer()
+        }
     }
 
     override fun clearHosts() {
-        hostsByIp.values.forEach { it.closeIdcServer() }
+        hostsByIp.values.forEach { host ->
+            host.closeIdcServer()
+            host.closeIbServer()
+        }
         hostsByIp.clear()
     }
 
     fun closeServers() {
-        hostsByIp.values.forEach { it.closeIdcServer() }
+        hostsByIp.values.forEach { host ->
+            host.closeIdcServer()
+            host.closeIbServer()
+        }
     }
 
     fun host(ip: String): FakeHost = hostsByIp.getValue(ip)
@@ -253,10 +386,31 @@ suspend fun TestScope.withAcceptanceApp(block: suspend TestScope.(AcceptanceEnvi
     }
 }
 
+/** Total frames recorded by every scripted TV in this JVM; lets [advance] wait for IO quiescence. */
+private val recordedMessageCount = AtomicLong(0)
+
 /** Advances virtual time by [millis] and runs everything scheduled up to that point. */
 fun TestScope.advance(millis: Long) {
     advanceTimeBy(millis)
     runCurrent()
+    // Socket writes land on real IO threads, not the test scheduler: park in 1 ms rounds
+    // until no scripted TV has recorded a frame for two consecutive rounds (bounded), so a
+    // fast virtual advance cannot outrun the loopback TV recording a frame — the same
+    // reason awaitCondition parks below. A single fixed park is not enough under load.
+    var lastRecordedCount = recordedMessageCount.get()
+    var quietRounds = 0
+    var rounds = 0
+    while (quietRounds < 2 && rounds < 50) {
+        LockSupport.parkNanos(1_000_000)
+        rounds++
+        val currentRecordedCount = recordedMessageCount.get()
+        if (currentRecordedCount == lastRecordedCount) {
+            quietRounds++
+        } else {
+            quietRounds = 0
+            lastRecordedCount = currentRecordedCount
+        }
+    }
 }
 
 /**

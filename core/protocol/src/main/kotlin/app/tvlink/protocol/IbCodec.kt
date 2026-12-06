@@ -2,10 +2,7 @@ package app.tvlink.protocol
 
 import java.io.DataInputStream
 import java.io.InputStream
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.nio.ByteBuffer
-import java.util.Random
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -15,13 +12,27 @@ import kotlinx.serialization.json.intOrNull
 object IbConst {
     const val PORT = 3988
     const val MAGIC = 0x11228899
+    const val REQ_KEEPALIVE = 0
     const val REQ_HELLO = 1
+    const val REQ_MODULEINFO = 8
+    const val PROTO_G_SENSOR = 257
+    const val PROTO_GYRO_SENSOR = 260
+    const val PROTO_MOUSE = 263
+    const val REQ_CHANGETYPE = 280
+    const val PROTO_JOYSTICK = 296
+    const val CHANGETYPE_DEFAULT = 32
     const val RSP_MASK = 0x10000000
 }
 
 data class IbHello(
     val version: String,
     val sessionId: String,
+)
+
+/** One IB batch entry: a frame type plus its text body, encoded as UTF-8 on the wire. */
+data class IbCommand(
+    val type: Int,
+    val body: String,
 )
 
 /**
@@ -33,36 +44,97 @@ data class IbHello(
 object IbCodec {
     const val HEADER_SIZE = 20
     const val MAX_PROBE_BODY_SIZE = 1024
+    const val MAX_FRAME_BODY_SIZE = 1024 * 1024
 
     private val json = Json { isLenient = true }
 
-    fun encodeHello(reserve: Int): ByteArray {
-        val frame = ByteBuffer.allocate(HEADER_SIZE)
+    data class Frame(
+        val type: Int,
+        val body: ByteArray,
+    )
+
+    fun encodeHello(reserve: Int): ByteArray = encodeFrame(IbConst.REQ_HELLO, ByteArray(0), reserve, helloId = 0)
+
+    /**
+     * Encodes one upstream frame. The checksum folds the signed session id in as-is: a negative
+     * sid still participates verbatim, so it must never be parsed as unsigned.
+     */
+    fun encodeFrame(
+        type: Int,
+        body: ByteArray,
+        reserve: Int,
+        helloId: Int,
+    ): ByteArray {
+        val frame = ByteBuffer.allocate(HEADER_SIZE + body.size)
         frame.putInt(IbConst.MAGIC)
-        frame.putInt(0)
-        frame.putInt(IbConst.REQ_HELLO)
+        frame.putInt(body.size)
+        frame.putInt(type)
         frame.putInt(reserve)
-        frame.putInt(reserve)
+        frame.putInt((body.size + reserve) xor helloId)
+        frame.put(body)
         return frame.array()
     }
 
     /** Reads one frame as type to body, or null when magic/size are wrong or the stream ends. */
-    fun readFrame(input: InputStream): Pair<Int, ByteArray>? =
-        try {
-            val source = DataInputStream(input)
-            val headerBytes = ByteArray(HEADER_SIZE)
-            source.readFully(headerBytes)
-            val header = ByteBuffer.wrap(headerBytes)
-            if (header.int != IbConst.MAGIC) return null
-            val bodySize = header.int
-            if (bodySize !in 0..MAX_PROBE_BODY_SIZE) return null
-            val type = header.int
-            val body = ByteArray(bodySize)
-            if (body.isNotEmpty()) source.readFully(body)
-            type to body
-        } catch (_: Exception) {
-            null
-        }
+    fun readFrame(input: InputStream): Pair<Int, ByteArray>? {
+        val frame = FrameReader(input, MAX_PROBE_BODY_SIZE).readFrame() ?: return null
+        return frame.type to frame.body
+    }
+
+    /**
+     * Sequential frame reader for one socket. Only magic and body size are checked on receive:
+     * real TVs send reserve=0/checksum=0 downstream, so validating them would kill every real
+     * IB channel. A null frame means EOF or a lost boundary; the caller drops the session.
+     */
+    class FrameReader(
+        input: InputStream,
+        private val maxBodySize: Int = MAX_FRAME_BODY_SIZE,
+    ) {
+        private val source = DataInputStream(input)
+
+        fun readFrame(): Frame? =
+            try {
+                val headerBytes = ByteArray(HEADER_SIZE)
+                source.readFully(headerBytes)
+                val header = ByteBuffer.wrap(headerBytes)
+                if (header.int != IbConst.MAGIC) return null
+                val bodySize = header.int
+                val isBodySizeInRange = bodySize in 0..maxBodySize
+                if (!isBodySizeInRange) return null
+                val type = header.int
+                val body = ByteArray(bodySize)
+                if (body.isNotEmpty()) source.readFully(body)
+                Frame(type = type, body = body)
+            } catch (_: Exception) {
+                null
+            }
+    }
+
+    /**
+     * Parses a HELLO version into its integer domain: "3.29" to 329, "3.2" to 302, "3" to 300.
+     * Blank or unparseable versions stay unknown (null) instead of collapsing to 0, so callers
+     * cannot mistake "version unknown" for "version below every threshold".
+     */
+    fun parseVer(version: String): Int? {
+        if (version.isBlank()) return null
+        val parts = version.split('.')
+        val isPartCountValid = parts.size in 1..2
+        if (!isPartCountValid) return null
+        if (parts.last().isEmpty()) return null
+        val major = parts.first().toIntOrNull() ?: return null
+        // Minor is a version component, so "3.2" is 302 (below a 3.13 gate), not 320.
+        // A present but unparseable minor stays unknown instead of being guessed as 0.
+        val minorPart = parts.getOrNull(1)
+        val minor =
+            if (minorPart == null) {
+                0
+            } else {
+                minorPart.padStart(2, '0').take(2).toIntOrNull() ?: return null
+            }
+        val isMajorInRange = major >= 0 && major <= (Int.MAX_VALUE - minor) / 100
+        if (!isMajorInRange) return null
+        return major * 100 + minor
+    }
 
     /** sid must parse as a signed integer; a negative sid still feeds the upstream checksum as-is. */
     fun parseHello(bodyBytes: ByteArray): IbHello? {
@@ -77,30 +149,4 @@ object IbCodec {
         val version = (fields["ver"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         return IbHello(version = version, sessionId = sessionId.toString())
     }
-}
-
-/** Single HELLO probe with no session, reader, writer or keepalive behind it. */
-object IbTransport {
-    fun probeIbHello(
-        host: String,
-        port: Int = IbConst.PORT,
-        timeoutMs: Int,
-        isActive: () -> Boolean = { true },
-    ): IbHello? =
-        try {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
-                socket.tcpNoDelay = true
-                socket.soTimeout = timeoutMs
-                val output = socket.getOutputStream()
-                output.write(IbCodec.encodeHello(Random().nextInt()))
-                output.flush()
-                val (type, body) = IbCodec.readFrame(socket.getInputStream()) ?: return null
-                val isHelloResponse = type == (IbConst.RSP_MASK or IbConst.REQ_HELLO)
-                if (!isHelloResponse || !isActive()) return null
-                IbCodec.parseHello(body)
-            }
-        } catch (_: Exception) {
-            null
-        }
 }

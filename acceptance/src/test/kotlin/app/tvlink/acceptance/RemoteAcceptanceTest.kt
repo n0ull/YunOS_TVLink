@@ -58,8 +58,8 @@ class RemoteAcceptanceTest {
     fun `S7 version gated keys fall back on an old IB`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
-                host.ibVersion = 312
+                // The version is scripted into the HELLO answer, so it must be set before connecting.
+                val host = connect(app, env) { ibVersion = 312 }
 
                 app.keyDown(RemoteKey.OK)
                 app.keyUp(RemoteKey.OK)

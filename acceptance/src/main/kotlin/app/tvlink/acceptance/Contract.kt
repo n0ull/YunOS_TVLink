@@ -4,6 +4,8 @@ import app.tvlink.app.createApp as createProductApp
 import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.MonotonicClock
+import app.tvlink.protocol.IbConst
+import app.tvlink.protocol.IdcConst
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
@@ -46,6 +48,9 @@ interface Lan {
 
     /** Loopback port of the host's scripted IDC server, when it has one. */
     fun idcPortFor(ip: String): Int? = null
+
+    /** Loopback port of the host's scripted IB server, when it has one. */
+    fun ibPortFor(ip: String): Int? = null
 
     fun removeHost(ip: String)
 
@@ -128,13 +133,25 @@ fun createApp(environment: AcceptanceEnvironment): TvLinkApp =
             override val appVersion: String = environment.appVersion
             override val ports: ConnectionPorts =
                 ConnectionPorts(
-                    sessionEndpoint = { ip, defaultPort ->
-                        environment.lan.idcPortFor(ip)?.let { port -> "127.0.0.1" to port }
-                            ?: (ip to defaultPort)
-                    },
+                    sessionEndpoint = { ip, defaultPort -> sessionRoute(environment, ip, defaultPort) },
                 )
         },
     )
+
+/** Routes each lane to its own scripted loopback server; the target identity stays put. */
+private fun sessionRoute(
+    environment: AcceptanceEnvironment,
+    ip: String,
+    defaultPort: Int,
+): Pair<String, Int> {
+    val scriptedPort =
+        when (defaultPort) {
+            IdcConst.TCP_PORT -> environment.lan.idcPortFor(ip)
+            IbConst.PORT -> environment.lan.ibPortFor(ip)
+            else -> null
+        }
+    return scriptedPort?.let { port -> "127.0.0.1" to port } ?: (ip to defaultPort)
+}
 
 // ---------------------------------------------------------------------------
 // Messages observed by the TV

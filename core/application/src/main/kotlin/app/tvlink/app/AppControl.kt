@@ -35,6 +35,18 @@ internal class AppControl(
     private val selection = DeviceSelection(services.ports, services.clock)
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
     private val noticeQueue = NoticeQueue()
+    private val remote =
+        RcController(
+            scope = scope,
+            clock = services.clock,
+            control = controlLoop,
+            requireTurn = { controlLoop.requireTurn() },
+            laneContext = { selectionId -> selection.laneContext(selectionId) },
+            writeIb = { selectionId, commands -> selection.writeIb(selectionId, commands) },
+            writeIdcKey = { selectionId, keyCode -> selection.writeIdcKey(selectionId, keyCode) },
+            vibrateKeyPress = services.keyVibrate,
+            notify = { text -> addNotice(text) },
+        )
 
     private val mutableState =
         MutableStateFlow(AppSnapshot(settings = SettingsView(appVersion = services.appVersion)))
@@ -132,12 +144,13 @@ internal class AppControl(
                 }
 
                 Channel.IB -> {
-                    // The IB lane lands with the remote slice; until then a current-selection
-                    // retry is reported instead of silently doing nothing.
-                    if (selectionId != selection.currentSelectionId()) {
-                        addNotice("设备已切换，请重试")
-                    } else {
-                        addNotice("遥控通道暂不可用")
+                    val (outcome, connecting) =
+                        selection.retryIb(selectionId, controlLoop) { settled -> applySelection(settled) }
+                    when (outcome) {
+                        RetryOutcome.STALE -> addNotice("设备已切换，请重试")
+                        RetryOutcome.BUSY -> addNotice("连接正在进行，请稍候")
+                        RetryOutcome.ALREADY_CONNECTED -> Unit
+                        RetryOutcome.STARTED -> connecting?.let { applySelection(it) }
                     }
                 }
             }
@@ -164,6 +177,7 @@ internal class AppControl(
                     screen = Screen.DevicePicker,
                     idc = ChannelView(selectionId = settled.selectionId),
                     ib = ChannelView(selectionId = settled.selectionId),
+                    remote = RemoteView(),
                     settings = SettingsView(appVersion = current.settings.appVersion),
                 )
         }
@@ -208,13 +222,49 @@ internal class AppControl(
 
     override fun setRemoteMode(mode: RemoteMode) = Unit
 
-    override fun keyDown(key: RemoteKey) = Unit
+    override fun keyDown(key: RemoteKey) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.keyDown(key, mutableState.value.idc.selectionId)
+            syncPowerConfirmation()
+        }
+    }
 
-    override fun keyUp(key: RemoteKey) = Unit
+    override fun keyUp(key: RemoteKey) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.keyUp(key)
+            syncPowerConfirmation()
+        }
+    }
 
-    override fun confirmPower() = Unit
+    override fun confirmPower() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.confirmPower(mutableState.value.idc.selectionId)
+            syncPowerConfirmation()
+        }
+    }
 
-    override fun dismissPower() = Unit
+    override fun dismissPower() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.dismissPower()
+            syncPowerConfirmation()
+        }
+    }
+
+    private fun syncPowerConfirmation() {
+        controlLoop.requireTurn()
+        val current = mutableState.value
+        val isPendingChanged = current.remote.pendingPowerConfirmation != remote.powerConfirmationPending
+        if (isPendingChanged) {
+            mutableState.value =
+                current.copy(
+                    remote = current.remote.copy(pendingPowerConfirmation = remote.powerConfirmationPending),
+                )
+        }
+    }
 
     override fun touchpadMove(
         dx: Int,
@@ -283,6 +333,7 @@ internal class AppControl(
                     Triple(existing, false, 0L)
                 } else {
                     isClosed = true
+                    remote.reset()
                     mutableState.value = mutableState.value.copy(closing = true)
                     val created = CompletableDeferred<CloseReport>()
                     closeDeferred = created
@@ -376,11 +427,25 @@ internal class AppControl(
             settled.deviceName
                 .ifBlank { target?.name.orEmpty() }
                 .ifBlank { target?.ip.orEmpty() }
+        val isSelectionChanged = settled.selectionId != current.idc.selectionId
+        if (isSelectionChanged) remote.reset()
+        val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
+        val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
+        val remoteView =
+            if (isSelectionChanged) {
+                RemoteView(ibReady = isIbConnected)
+            } else {
+                current.remote.copy(
+                    ibReady = isIbConnected,
+                    pendingPowerConfirmation = remote.powerConfirmationPending,
+                )
+            }
         mutableState.value =
             current.copy(
-                screen = if (settled.phase == LanePhase.CONNECTED) Screen.Main(Tab.REMOTE) else current.screen,
+                screen = if (hasConnectedLane) Screen.Main(Tab.REMOTE) else current.screen,
                 idc = settled.toChannelView(),
-                ib = current.ib.copy(selectionId = settled.selectionId),
+                ib = settled.toIbChannelView(),
+                remote = remoteView,
                 settings =
                     current.settings.copy(
                         ip = target?.ip.orEmpty(),
@@ -390,6 +455,7 @@ internal class AppControl(
                                 .ifBlank { target?.model.orEmpty() }
                                 .ifBlank { null },
                         mac = target?.mac?.ifBlank { null },
+                        ibVersion = settled.ibVersionText,
                     ),
             )
     }
@@ -402,6 +468,19 @@ internal class AppControl(
             }
         return ChannelView(
             phase = phase.toSnapshotPhase(),
+            failure = failure,
+            selectionId = selectionId,
+        )
+    }
+
+    private fun DeviceSelection.State.toIbChannelView(): ChannelView {
+        val failure =
+            when (ibFailure) {
+                LaneFailure.FIRST_CONNECT_FAILED -> ChannelFailure.FIRST_CONNECT_FAILED
+                null -> null
+            }
+        return ChannelView(
+            phase = ibPhase.toSnapshotPhase(),
             failure = failure,
             selectionId = selectionId,
         )

@@ -1,24 +1,39 @@
 package app.tvlink.host
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.MorePage
+import app.tvlink.app.RemoteKey
 import app.tvlink.app.Screen
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
@@ -102,6 +117,26 @@ private fun ConnectedScreen(
                 Text("设置")
             }
         }
+        if (mainScreen.tab == Tab.REMOTE && mainScreen.more == null) {
+            KeypadPanel(app)
+        }
+        if (snapshot.remote.pendingPowerConfirmation) {
+            AlertDialog(
+                onDismissRequest = { app.dismissPower() },
+                title = { Text("电源") },
+                text = { Text("确定要关闭电源吗？") },
+                confirmButton = {
+                    Button(onClick = { app.confirmPower() }) {
+                        Text("确认")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { app.dismissPower() }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
         Button(
             onClick = { app.retry(Channel.IDC, snapshot.idc.selectionId) },
             modifier = Modifier.padding(top = 8.dp),
@@ -109,11 +144,93 @@ private fun ConnectedScreen(
             Text("重试电视控制通道")
         }
         Button(
+            onClick = { app.retry(Channel.IB, snapshot.ib.selectionId) },
+            modifier = Modifier.padding(top = 8.dp),
+        ) {
+            Text("重试遥控通道")
+        }
+        Button(
             onClick = { app.disconnect() },
             modifier = Modifier.padding(top = 8.dp),
         ) {
             Text("断开当前设备")
         }
+    }
+}
+
+/** Keypad surface: press and release reach the app so it can own long-press repetition. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun KeypadPanel(app: TvLinkApp) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(label = "电源", key = RemoteKey.POWER, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "魔键", key = RemoteKey.MAGIC, app = app, modifier = Modifier.weight(1f))
+        }
+        KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.fillMaxWidth())
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(label = "◀", key = RemoteKey.LEFT, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "OK", key = RemoteKey.OK, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "▶", key = RemoteKey.RIGHT, app = app, modifier = Modifier.weight(1f))
+        }
+        KeyButton(label = "▼", key = RemoteKey.DOWN, app = app, modifier = Modifier.fillMaxWidth())
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(label = "返回", key = RemoteKey.BACK, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "主页", key = RemoteKey.HOME, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "菜单", key = RemoteKey.MENU, app = app, modifier = Modifier.weight(1f))
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(
+                label = "音量−",
+                key = RemoteKey.VOLUME_DOWN,
+                app = app,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(
+                label = "音量+",
+                key = RemoteKey.VOLUME_UP,
+                app = app,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun KeyButton(
+    label: String,
+    key: RemoteKey,
+    app: TvLinkApp,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier =
+            modifier
+                .padding(vertical = 4.dp)
+                .height(52.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp))
+                .pointerInput(key, app) {
+                    detectTapGestures(
+                        onPress = {
+                            app.keyDown(key)
+                            try {
+                                awaitRelease()
+                            } finally {
+                                app.keyUp(key)
+                            }
+                        },
+                    )
+                },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = label)
     }
 }
 

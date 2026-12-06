@@ -27,6 +27,28 @@ class IbProbeTest {
     }
 
     @Test
+    fun parseVerUsesTheIntegerVersionDomain() {
+        assertEquals(329, IbCodec.parseVer("3.29"))
+        assertEquals(302, IbCodec.parseVer("3.2"))
+        assertEquals(300, IbCodec.parseVer("3"))
+        assertEquals(null, IbCodec.parseVer(""))
+        assertEquals(null, IbCodec.parseVer("3.x"))
+        assertEquals(null, IbCodec.parseVer("3.29.1"))
+    }
+
+    @Test
+    fun encodeFrameFoldsTheSignedSidIntoTheChecksum() {
+        val body = "[1,103,0,0,1]".toByteArray(Charsets.UTF_8)
+        val frame = IbCodec.encodeFrame(IbConst.PROTO_MOUSE, body, reserve = 100, helloId = -310)
+        val header = ByteBuffer.wrap(frame)
+        assertEquals(IbConst.MAGIC, header.int)
+        assertEquals(body.size, header.int)
+        assertEquals(IbConst.PROTO_MOUSE, header.int)
+        assertEquals(100, header.int)
+        assertEquals((body.size + 100) xor -310, header.int)
+    }
+
+    @Test
     fun parseHelloRequiresAnIntegerSid() {
         assertNull(IbCodec.parseHello("""{"ver":"3.29"}""".toByteArray()))
         assertNull(IbCodec.parseHello("""{"sid":310.5,"ver":"3.29"}""".toByteArray()))

@@ -8,6 +8,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import app.tvlink.app.PlatformServices
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.LanAddress
@@ -53,6 +56,36 @@ class AndroidPlatformServices(
         runCatching {
             appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
         }.getOrNull().orEmpty()
+
+    /**
+     * Direct Vibrator use on purpose: Compose haptic feedback obeys the system touch-feedback
+     * toggle and can be silently swallowed, while key vibration must always fire (real-device
+     * regression). A haptics failure must never break the key path, hence runCatching.
+     */
+    @Suppress("DEPRECATION") // Legacy vibrate(long) is the pre-API-26 path.
+    override val keyVibrate: () -> Unit = {
+        runCatching {
+            val vibrator =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                } else {
+                    appContext.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                }
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                }
+
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> {
+                    vibrator.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE))
+                }
+
+                else -> {
+                    vibrator.vibrate(40)
+                }
+            }
+        }
+    }
 
     override val discoveryInput: DiscoveryInput =
         SocketDiscovery(
