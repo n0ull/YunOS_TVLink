@@ -102,6 +102,29 @@ class ConnectionAcceptanceTest {
             }
         }
 
+    /** S1 发现设备：IDC 与 mDNS 都不可用时，仍能通过 IB 探测发现并标注“遥控扫描”。 */
+    @Test
+    fun `S1 an IB only TV is discovered and marked as remote scan`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = env.lan.addHost("192.168.1.20", "")
+                host.idcAvailable = false
+                host.ibAvailable = true
+                env.lan.mdnsResponds = false
+                app.start()
+
+                app.searchDevices()
+                advance(35_000)
+
+                val device =
+                    app.state.value.devices
+                        .single()
+                assertEquals(DeviceSource.IB_SCAN, device.source)
+                assertEquals("未命名设备", device.title)
+                assertEquals("遥控扫描", device.badge)
+            }
+        }
+
     // ------------------------------------------------------------------ S2
 
     /** S2 手动 IP 连接：非法地址就地报错，不发起连接。 */
@@ -235,7 +258,10 @@ class ConnectionAcceptanceTest {
                 advance(100)
 
                 assertNull(app.state.value.history)
-                assertNull(env.readHistory().getProperty("ip"))
+                val record = env.readHistory()
+                assertEquals("2", record.getProperty("schema"))
+                assertNull(record.getProperty("ip"))
+                assertTrue(env.historyFile().toFile().isFile)
             }
         }
 
@@ -291,6 +317,8 @@ class ConnectionAcceptanceTest {
                     app.state.value.idc.phase == ChannelPhase.UNAVAILABLE &&
                         app.state.value.ib.phase == ChannelPhase.UNAVAILABLE
                 }
+                assertEquals(ChannelFailure.FIRST_CONNECT_FAILED, app.state.value.idc.failure)
+                assertEquals(ChannelFailure.FIRST_CONNECT_FAILED, app.state.value.ib.failure)
                 val idcAttempts = host.attempts(Channel.IDC)
                 val ibAttempts = host.attempts(Channel.IB)
 
@@ -372,6 +400,7 @@ class ConnectionAcceptanceTest {
                 advance(1)
                 assertEquals(3, host.attempts(Channel.IDC))
                 assertEquals(ChannelPhase.UNAVAILABLE, app.state.value.idc.phase)
+                assertEquals(ChannelFailure.RETRIES_EXHAUSTED, app.state.value.idc.failure)
 
                 advance(30_000)
                 assertEquals(3, host.attempts(Channel.IDC))

@@ -218,15 +218,20 @@ enum class AppsStage {
 
 enum class AppsOperationKind { OPEN, INSTALL, UNINSTALL }
 
+enum class ChannelFailure { FIRST_CONNECT_FAILED, RETRIES_EXHAUSTED }
+
 data class ChannelView(
     val phase: ChannelPhase = ChannelPhase.IDLE,
     val retryAtMillis: Long? = null,
+    val failure: ChannelFailure? = null,
 )
 
 data class DeviceCard(
     val ip: String,
     val name: String,
     val source: DeviceSource,
+    val title: String = name,
+    val badge: String? = null,
 )
 
 data class Notice(
