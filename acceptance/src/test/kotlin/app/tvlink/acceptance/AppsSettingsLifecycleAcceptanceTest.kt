@@ -1,0 +1,290 @@
+package app.tvlink.acceptance
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+
+/**
+ * S12 应用管理 / S13 系统属性 / S14 设置与关于 / S15 提示 / S16 关闭与返回。
+ */
+class AppsSettingsLifecycleAcceptanceTest {
+    private val appStoreModule = "com.yunos.idc.appstore"
+
+    // ------------------------------------------------------------------ S12
+
+    /** S12 应用管理：电视没有 appstore 模块时说明不支持。 */
+    @Test
+    fun `S12 apps require the appstore module`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env)
+
+                app.openMore(MorePage.APPS)
+                advance(10_000)
+
+                assertTrue(
+                    app.state.value.apps.apps
+                        .isEmpty(),
+                )
+                assertTrue(
+                    app.state.value.notices
+                        .isNotEmpty(),
+                )
+            }
+        }
+
+    /** S12 应用管理：分页合并后按显示名排序。 */
+    @Test
+    fun `S12 apps pages are merged and sorted by display name`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += appStoreModule }
+                host.queueAppsPage(
+                    AppsPage(listOf(TvApp("b.pkg", "Beta"), TvApp("a.pkg", "Alpha")), isFinished = false),
+                )
+                host.queueAppsPage(AppsPage(listOf(TvApp("c.pkg", "Charlie")), isFinished = true))
+
+                app.openMore(MorePage.APPS)
+
+                awaitCondition { app.state.value.apps.apps.size == 3 }
+                assertEquals(
+                    listOf("Alpha", "Beta", "Charlie"),
+                    app.state.value.apps.apps
+                        .map { it.name },
+                )
+            }
+        }
+
+    /** S12 应用管理：未就绪时不发送打开请求。 */
+    @Test
+    fun `S12 actions are not sent before the module is ready`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += appStoreModule }
+                app.openMore(MorePage.APPS)
+
+                app.apps(AppsAction.Open("a.pkg"))
+                advance(100)
+
+                assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 14 })
+            }
+        }
+
+    /** S12 应用管理：卸载确认 30 秒后过期且只能使用一次。 */
+    @Test
+    fun `S12 the uninstall confirmation expires after thirty seconds`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += appStoreModule }
+                host.queueAppsPage(AppsPage(listOf(TvApp("a.pkg", "Alpha")), isFinished = true))
+                app.openMore(MorePage.APPS)
+                awaitCondition {
+                    app.state.value.apps.apps
+                        .isNotEmpty()
+                }
+                app.apps(AppsAction.AskUninstall("a.pkg"))
+                advance(10)
+                val confirmation = assertNotNull(app.state.value.apps.confirmation)
+                assertTrue(confirmation.remainingMillis > 0)
+
+                advance(30_000)
+                app.apps(AppsAction.ConfirmUninstall(confirmation.id))
+                advance(100)
+
+                assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 11 })
+                assertNull(app.state.value.apps.confirmation)
+            }
+        }
+
+    /** S12 应用管理：非法安装输入就地报错，对话框保持打开。 */
+    @Test
+    fun `S12 invalid install input keeps the dialog open`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += appStoreModule }
+                app.openMore(MorePage.APPS)
+                app.openInstallDialog()
+
+                app.submitInstall("", "not-a-url")
+                advance(100)
+
+                assertTrue(app.state.value.apps.installDialogOpen)
+                assertNotNull(app.state.value.apps.installError)
+                assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 7 })
+            }
+        }
+
+    /** S12 应用管理：安装应答 2 只表示下载已开始，不表示已安装。 */
+    @Test
+    fun `S12 a successful install request reports download started`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += appStoreModule }
+                host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
+                app.openMore(MorePage.APPS)
+                awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
+                app.openInstallDialog()
+
+                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk")
+                advance(1_000)
+
+                val install =
+                    app.state.value.apps.operations
+                        .lastOrNull { it.kind == AppsOperationKind.INSTALL }
+                assertEquals(AppsStage.DOWNLOAD_STARTED, install?.stage)
+            }
+        }
+
+    // ------------------------------------------------------------------ S13
+
+    /** S13 系统属性：查询返回 key = value。 */
+    @Test
+    fun `S13 a property query returns the TV value`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                host.queueProperty("ro.product.model", "M638_ALI")
+
+                app.queryProperty("ro.product.model")
+                advance(100)
+
+                assertEquals(PropertyResult.Value("ro.product.model", "M638_ALI"), app.state.value.property)
+            }
+        }
+
+    /** S13 系统属性：5 秒无应答显示未确认。 */
+    @Test
+    fun `S13 a property query times out as unconfirmed`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                host.queueProperty("ro.product.model", null)
+
+                app.queryProperty("ro.product.model")
+                advance(5_000)
+
+                assertEquals(PropertyResult.Unconfirmed, app.state.value.property)
+            }
+        }
+
+    /** S13 系统属性：空键、超长键、含 NUL 的键在本地拒绝。 */
+    @Test
+    fun `S13 invalid property keys are rejected locally`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+
+                app.queryProperty(" ")
+                app.queryProperty("a".repeat(1_025))
+                app.queryProperty("a\u0000b")
+                advance(100)
+
+                assertTrue(host.received.none { it is TvMessage.PropertyRequest })
+            }
+        }
+
+    // ------------------------------------------------------------------ S14
+
+    /** S14 设置与关于：版本来自构建配置，MAC 未知时为空并由 UI 显示占位。 */
+    @Test
+    fun `S14 settings show the build version and no MAC when unknown`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env)
+
+                assertEquals(env.appVersion, app.state.value.settings.appVersion)
+                assertNull(app.state.value.settings.mac)
+            }
+        }
+
+    /** S14 设置与关于：设备名缺失时回退到 IP。 */
+    @Test
+    fun `S14 settings fall back to the IP as device name`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                env.lan.addHost("192.168.1.20", "")
+                app.start()
+                app.connect("192.168.1.20")
+                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
+
+                assertEquals("192.168.1.20", app.state.value.settings.deviceName)
+            }
+        }
+
+    // ------------------------------------------------------------------ S15
+
+    /** S15 提示：容量 3，普通提示满时丢弃最旧的。 */
+    @Test
+    fun `S15 notices keep at most three and drop the oldest`() {
+        val policy = createNoticePolicy()
+        listOf("a", "b", "c", "d").forEach { policy.push(Notice(it)) }
+
+        assertEquals(listOf("b", "c", "d"), policy.drain().map { it.text })
+    }
+
+    /** S15 提示：新错误清空排队中的普通提示。 */
+    @Test
+    fun `S15 an error clears queued normal notices`() {
+        val policy = createNoticePolicy()
+        policy.push(Notice("a"))
+        policy.push(Notice("b"))
+
+        policy.push(Notice("boom", Severity.ERROR))
+        policy.push(Notice("c"))
+
+        assertEquals(listOf("boom", "c"), policy.drain().map { it.text })
+    }
+
+    /** S15 提示：连续相同文本合并为一条。 */
+    @Test
+    fun `S15 identical consecutive notices are merged`() {
+        val policy = createNoticePolicy()
+        policy.push(Notice("same"))
+        policy.push(Notice("same"))
+
+        assertEquals(listOf("same"), policy.drain().map { it.text })
+    }
+
+    // ------------------------------------------------------------------ S16
+
+    /** S16 返回：子页 → 更多根 → 遥控根。 */
+    @Test
+    fun `S16 back walks from a subpage to the remote root`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env)
+                app.openMore(MorePage.APPS)
+
+                app.back()
+                assertEquals(Screen.Main(Tab.MORE), app.state.value.screen)
+                app.back()
+                assertEquals(Screen.Main(Tab.REMOTE), app.state.value.screen)
+            }
+        }
+
+    /** S16 关闭：异步关闭，界面立即可见 closing，报告在截止前完成。 */
+    @Test
+    fun `S16 closing is asynchronous and reports settlement`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env)
+
+                val closing = async { app.close() }
+                runCurrent()
+
+                assertTrue(app.state.value.closing)
+                assertFalse(closing.isCompleted)
+
+                advance(5_000)
+
+                assertTrue(closing.isCompleted)
+                assertTrue(closing.await().closed)
+            }
+        }
+}

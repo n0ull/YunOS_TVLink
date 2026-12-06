@@ -1,0 +1,379 @@
+package app.tvlink.acceptance
+
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.net.URL
+import java.nio.file.Files
+import javax.imageio.ImageIO
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
+
+/**
+ * S10 投屏 / S11 截屏。
+ */
+class CastAndScreenshotAcceptanceTest {
+    // ------------------------------------------------------------------ S10
+
+    /** S10 投屏：选媒后发送 setmedia 并开始播放。 */
+    @Test
+    fun `S10 picking media casts it and starts playback`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                app.openTab(Tab.CAST)
+
+                app.pickMedia(MediaKind.VIDEO)
+
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                val setMedia = host.received.filterIsInstance<TvMessage.SetMedia>().single()
+                assertEquals("clip.mp4", setMedia.name)
+                assertEquals("video", setMedia.mediaType)
+                assertTrue(setMedia.url.startsWith("http://"))
+                awaitCondition { host.received.contains(TvMessage.CastRequest("/play")) }
+            }
+        }
+
+    /** S10 投屏：进度乐观显示，电视未跟上时 2.5 秒后回退。 */
+    @Test
+    fun `S10 seek keeps the target briefly and reverts when the TV does not follow`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                app.openTab(Tab.CAST)
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                host.playbackPositionMs = 10_000
+                host.playbackDurationMs = 120_000
+
+                app.seekTo(60_000)
+                advance(1_000)
+
+                assertEquals(60_000, app.state.value.cast.positionMs)
+                assertTrue(host.received.contains(TvMessage.CastRequest("/seek?value=60000")))
+
+                advance(1_500)
+                assertEquals(10_000, app.state.value.cast.positionMs)
+            }
+        }
+
+    /** S10 投屏：播放结束后停止轮询。 */
+    @Test
+    fun `S10 polling stops when playback completes`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                app.openTab(Tab.CAST)
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                host.playbackState = "completed"
+                host.playbackPositionMs = host.playbackDurationMs
+                advance(5_000)
+                val pollsAfterCompletion = host.received.count { it == TvMessage.CastRequest("/playback-info") }
+
+                advance(5_000)
+
+                assertEquals(
+                    pollsAfterCompletion,
+                    host.received.count { it == TvMessage.CastRequest("/playback-info") },
+                )
+            }
+        }
+
+    /** S10 投屏：控制通道死亡后下一次操作重建一次，再失败则提示。 */
+    @Test
+    fun `S10 a dead cast channel is rebuilt once`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                app.openTab(Tab.CAST)
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                val connections = host.received.count { it == TvMessage.CastConnectionAttempt }
+
+                host.dropConnections()
+                app.cast(CastAction.PAUSE)
+                advance(500)
+
+                assertEquals(connections + 1, host.received.count { it == TvMessage.CastConnectionAttempt })
+                assertTrue(host.received.contains(TvMessage.CastRequest("/pause")))
+
+                host.dropConnections()
+                app.cast(CastAction.PAUSE)
+                advance(500)
+
+                assertEquals(connections + 1, host.received.count { it == TvMessage.CastConnectionAttempt })
+                assertTrue(
+                    app.state.value.notices
+                        .isNotEmpty(),
+                )
+            }
+        }
+
+    /** S10 投屏：启动时清空缓存目录，投屏结束后删除媒体副本。 */
+    @Test
+    fun `S10 the cast cache is cleared on start and after casting`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val stale = env.cacheDir.resolve("cast").resolve("stale.cache")
+                Files.createDirectories(stale.parent)
+                Files.writeString(stale, "old")
+
+                val host = connect(app, env)
+                assertTrue(Files.notExists(stale))
+
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", ByteArray(1024) { it.toByte() })
+                app.openTab(Tab.CAST)
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                app.cast(CastAction.STOP)
+                advance(1_000)
+
+                val remaining =
+                    Files.list(env.cacheDir.resolve("cast")).use { stream ->
+                        stream.filter { it.fileName.toString().startsWith("cast-") }.count()
+                    }
+                assertEquals(0, remaining)
+            }
+        }
+
+    /** S10 投屏（HTTP 供片）：完整、HEAD、Range、416、404、405、query。 */
+    @Test
+    fun `S10 the media server implements full, head, range, 416, 404, 405 and query`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val media = MediaSource("clip.mp4", "video/mp4", ByteArray(64) { (it + 1).toByte() })
+                val url = castAndGetUrl(env, app, media)
+                val path = URI(url).path
+
+                val full = request(url)
+                assertEquals(200, full.code)
+                assertContentEquals(media.bytes, full.body)
+                assertEquals(media.bytes.size.toString(), full.header("Content-Length"))
+
+                val head = request(url, method = "HEAD")
+                assertEquals(200, head.code)
+                assertEquals(media.bytes.size.toString(), head.header("Content-Length"))
+                assertEquals(0, head.body.size)
+
+                val range = request(url, range = "bytes=2-5")
+                assertEquals(206, range.code)
+                assertEquals("bytes 2-5/${media.bytes.size}", range.header("Content-Range"))
+                assertContentEquals(media.bytes.copyOfRange(2, 6), range.body)
+
+                val unsatisfiable = request(url, range = "bytes=999999-")
+                assertEquals(416, unsatisfiable.code)
+                assertEquals("bytes */${media.bytes.size}", unsatisfiable.header("Content-Range"))
+
+                val query = request("$url?token=1")
+                assertEquals(200, query.code)
+                assertContentEquals(media.bytes, query.body)
+
+                assertEquals(404, request("$url-does-not-exist").code)
+                assertEquals(405, request(url, method = "POST").code)
+            }
+        }
+
+    /** S10 投屏（HTTP 供片）：只服务已连接电视的源 IP。 */
+    @Test
+    fun `S10 the media server rejects a different source IP`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val url = castAndGetUrl(env, app, MediaSource("clip.mp4", "video/mp4", "hello".toByteArray()))
+                val uri = URI(url)
+                val raw =
+                    Socket().use { socket ->
+                        socket.bind(InetSocketAddress("127.0.0.2", 0))
+                        socket.connect(InetSocketAddress(uri.host, uri.port))
+                        socket.getOutputStream().write(
+                            "GET ${uri.path} HTTP/1.1\r\nHost: ${uri.host}\r\nConnection: close\r\n\r\n"
+                                .toByteArray(),
+                        )
+                        socket.getInputStream().readBytes().toString(Charsets.ISO_8859_1)
+                    }
+
+                assertTrue(raw.startsWith("HTTP/1.1 403"), raw)
+            }
+        }
+
+    /** S10 投屏（HTTP 供片）：Content-Type 优先系统提供的 MIME。 */
+    @Test
+    fun `S10 content type prefers the system MIME`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val reply =
+                    request(castAndGetUrl(env, app, MediaSource("clip.bin", "video/mp4", "hello".toByteArray())))
+                assertEquals("video/mp4", reply.header("Content-Type"))
+            }
+        }
+
+    /** S10 投屏（HTTP 供片）：系统没有 MIME 时按扩展名推断。 */
+    @Test
+    fun `S10 content type falls back to the extension`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val reply = request(castAndGetUrl(env, app, MediaSource("clip.mp4", null, "hello".toByteArray())))
+                assertEquals("video/mp4", reply.header("Content-Type"))
+            }
+        }
+
+    // ------------------------------------------------------------------ S11
+
+    /** S11 截屏：收到一帧后显示预览并给出摘要。 */
+    @Test
+    fun `S11 a capture shows the preview and the summary`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                host.queueScreenshot(jpeg(0xFF0000))
+                app.openMore(MorePage.SCREENSHOT)
+
+                app.capture()
+                advance(1_000)
+
+                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                assertNotNull(app.state.value.screenshot.latestId)
+                assertEquals(1, app.state.value.screenshot.received)
+                assertEquals(1, app.state.value.screenshot.planned)
+            }
+        }
+
+    /** S11 截屏：连拍 5 帧，帧间隔 300ms。 */
+    @Test
+    fun `S11 a burst requests five frames with 300 ms gaps`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                repeat(5) { host.queueScreenshot(jpeg(0xFF0000)) }
+                app.openMore(MorePage.SCREENSHOT)
+
+                app.capture(burst = true)
+                advance(0)
+                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                advance(299)
+                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                advance(1)
+                assertEquals(2, host.received.count { it is TvMessage.ScreenshotRequest })
+            }
+        }
+
+    /** S11 截屏：版本过低时禁用；版本未知时允许尝试并提示。 */
+    @Test
+    fun `S11 unsupported versions disable capture and unknown versions allow an attempt`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.openMore(MorePage.SCREENSHOT)
+
+                host.rcsVersion = 2_100_200_799L
+                advance(10)
+                assertEquals(CaptureAvailability.UNSUPPORTED, app.state.value.screenshot.availability)
+                app.capture()
+                advance(100)
+                assertEquals(0, host.received.count { it is TvMessage.ScreenshotRequest })
+
+                host.rcsVersion = null
+                advance(10)
+                assertEquals(CaptureAvailability.UNKNOWN, app.state.value.screenshot.availability)
+                host.queueScreenshot(jpeg(0x00FF00))
+                app.capture()
+                advance(1_000)
+                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                assertTrue(
+                    app.state.value.notices
+                        .any { it.text.contains("未知") },
+                )
+            }
+        }
+
+    /** S11 截屏：保存当前预览显示的那一帧。 */
+    @Test
+    fun `S11 saving writes the displayed frame`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                val frame = jpeg(0x0000FF)
+                host.queueScreenshot(frame)
+                app.openMore(MorePage.SCREENSHOT)
+                app.capture()
+                advance(1_000)
+                assertNotNull(app.state.value.screenshot.displayedId)
+
+                app.saveScreenshot()
+                advance(1_000)
+
+                val saved = Files.list(env.picturesDir).use { it.toList() }.single()
+                assertContentEquals(frame, Files.readAllBytes(saved))
+            }
+        }
+
+    // ------------------------------------------------------------------ helpers
+
+    private suspend fun kotlinx.coroutines.test.TestScope.castAndGetUrl(
+        env: AcceptanceEnvironment,
+        app: TvLinkApp,
+        media: MediaSource,
+    ): String {
+        val host = connect(app, env)
+        env.picker.next = media
+        app.openTab(Tab.CAST)
+        app.pickMedia(MediaKind.VIDEO)
+        awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+        return host.received
+            .filterIsInstance<TvMessage.SetMedia>()
+            .last()
+            .url
+    }
+
+    private fun jpeg(color: Int): ByteArray {
+        val image = BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB)
+        for (x in 0 until 2) {
+            for (y in 0 until 2) image.setRGB(x, y, color)
+        }
+        return ByteArrayOutputStream().use { out ->
+            ImageIO.write(image, "jpg", out)
+            out.toByteArray()
+        }
+    }
+
+    private data class HttpReply(
+        val code: Int,
+        val headers: Map<String, List<String>>,
+        val body: ByteArray,
+    ) {
+        fun header(name: String): String? =
+            headers.entries
+                .firstOrNull { it.key.equals(name, ignoreCase = true) }
+                ?.value
+                ?.single()
+    }
+
+    private fun request(
+        url: String,
+        method: String = "GET",
+        range: String? = null,
+    ): HttpReply {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.connectTimeout = 5_000
+        connection.readTimeout = 5_000
+        range?.let { connection.setRequestProperty("Range", it) }
+        val code = connection.responseCode
+        val headers = connection.headerFields.mapNotNull { (key, value) -> key?.let { it to value } }.toMap()
+        val stream = if (code >= 400) connection.errorStream else connection.inputStream
+        val body = if (method == "HEAD" || stream == null) ByteArray(0) else stream.use { it.readBytes() }
+        connection.disconnect()
+        return HttpReply(code, headers, body)
+    }
+}

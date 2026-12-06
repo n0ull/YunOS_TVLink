@@ -34,6 +34,7 @@ val moduleDirs = mapOf(
     ":history" to "features/history",
     ":screenshot-api" to "features/screenshot-api",
     ":screenshot" to "features/screenshot",
+    ":acceptance" to "acceptance",
 )
 
 for ((projectPath, relativeDir) in moduleDirs) {

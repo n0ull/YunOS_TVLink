@@ -1,0 +1,313 @@
+package app.tvlink.acceptance
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+
+/**
+ * S7 遥控按键与长按 / S8 触控板、手柄、方向盘 / S9 文本指令。
+ */
+class RemoteAcceptanceTest {
+    private val asrModule = "com.yunos.tv.asr:etao"
+
+    // ------------------------------------------------------------------ S7
+
+    /** S7 按键：IB 可用时短按发送 down+up。 */
+    @Test
+    fun `S7 a key uses IB down and up when IB is ready`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+
+                app.keyDown(RemoteKey.UP)
+                app.keyUp(RemoteKey.UP)
+                advance(100)
+
+                val keys = host.received.filterIsInstance<TvMessage.Key>()
+                assertEquals(
+                    listOf(
+                        TvMessage.Key(Channel.IB, 103, true),
+                        TvMessage.Key(Channel.IB, 103, false),
+                    ),
+                    keys,
+                )
+            }
+        }
+
+    /** S7 按键：没有 IB 且该键有 IDC 码时回退为 IDC click。 */
+    @Test
+    fun `S7 a key falls back to an IDC click without IB`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+
+                app.keyDown(RemoteKey.UP)
+                app.keyUp(RemoteKey.UP)
+                advance(100)
+
+                val keys = host.received.filterIsInstance<TvMessage.Key>()
+                assertEquals(listOf(TvMessage.Key(Channel.IDC, 19, null)), keys)
+            }
+        }
+
+    /** S7 按键：IB 版本未知或低于 3.13 时，版本门限键回退 IDC，方向键仍走 IB。 */
+    @Test
+    fun `S7 version gated keys fall back on an old IB`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                host.ibVersion = 312
+
+                app.keyDown(RemoteKey.OK)
+                app.keyUp(RemoteKey.OK)
+                app.keyDown(RemoteKey.UP)
+                app.keyUp(RemoteKey.UP)
+                advance(100)
+
+                val keys = host.received.filterIsInstance<TvMessage.Key>()
+                assertTrue(keys.contains(TvMessage.Key(Channel.IDC, 23, null)))
+                assertTrue(keys.contains(TvMessage.Key(Channel.IB, 103, true)))
+            }
+        }
+
+    /** S7 按键：长按只对方向键和音量键重复，500ms 后每 100ms 一次。 */
+    @Test
+    fun `S7 long press repeats directions and volume only`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+
+                app.keyDown(RemoteKey.UP)
+                advance(499)
+                assertEquals(1, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
+                advance(1)
+                assertEquals(2, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
+                advance(100)
+                assertEquals(3, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
+                app.keyUp(RemoteKey.UP)
+
+                app.keyDown(RemoteKey.OK)
+                advance(600)
+                assertEquals(1, host.received.count { it == TvMessage.Key(Channel.IB, 28, true) })
+                app.keyUp(RemoteKey.OK)
+            }
+        }
+
+    /** S7 按键：电源键需要二次确认。 */
+    @Test
+    fun `S7 power requires confirmation`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+
+                app.keyDown(RemoteKey.POWER)
+                app.keyUp(RemoteKey.POWER)
+                advance(100)
+                assertTrue(app.state.value.remote.pendingPowerConfirmation)
+                assertTrue(host.received.none { it is TvMessage.Key && it.code == 116 })
+
+                app.confirmPower()
+                advance(100)
+                assertTrue(host.received.any { it == TvMessage.Key(Channel.IB, 116, true) })
+            }
+        }
+
+    // ------------------------------------------------------------------ S8
+
+    /** S8 触控板：拖动发送相对位移，点击发送鼠标左键。 */
+    @Test
+    fun `S8 touchpad sends relative moves and a left click`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
+                advance(10)
+
+                app.touchpadMove(10, -5)
+                app.touchpadClick()
+                advance(100)
+
+                assertTrue(host.received.contains(TvMessage.MouseMove(10, -5)))
+                assertTrue(host.received.any { it is TvMessage.Key && it.code == 272 && it.pressed == true })
+                assertTrue(host.received.any { it is TvMessage.Key && it.code == 272 && it.pressed == false })
+            }
+        }
+
+    /** S8 触控板：没有 IB 时鼠标区禁用，方向键仍可用。 */
+    @Test
+    fun `S8 the touchpad pointer is disabled without IB`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
+                advance(10)
+
+                assertEquals(RemoteMode.TOUCHPAD, app.state.value.remote.mode)
+                assertFalse(app.state.value.remote.pointerEnabled)
+                app.touchpadMove(10, 10)
+                advance(100)
+                assertTrue(host.received.none { it is TvMessage.MouseMove })
+            }
+        }
+
+    /** S8 手柄/方向盘：需要 IB；否则拒绝并保留原模式。 */
+    @Test
+    fun `S8 joystick and wheel require IB`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env, ib = false)
+
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                advance(10)
+                assertEquals(RemoteMode.KEYPAD, app.state.value.remote.mode)
+                assertTrue(
+                    app.state.value.notices
+                        .isNotEmpty(),
+                )
+
+                app.setRemoteMode(RemoteMode.WHEEL)
+                advance(10)
+                assertEquals(RemoteMode.KEYPAD, app.state.value.remote.mode)
+            }
+        }
+
+    /** S8 手柄：只松开左摇杆时右摇杆保持非中立。 */
+    @Test
+    fun `S8 a joystick release only clears the released stick`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                advance(10)
+
+                app.joystick(GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f))
+                advance(50)
+                app.joystick(GamepadAxes(leftX = 0f, leftY = 0f, rightX = 1f, rightY = 1f), release = true)
+                advance(50)
+
+                val last = host.received.filterIsInstance<TvMessage.Joystick>().last()
+                assertEquals(listOf(128, 128, 255, 255), last.axes)
+            }
+        }
+
+    /** S8 模式切换：先排空并回中，再发送 CHANGETYPE。 */
+    @Test
+    fun `S8 a mode change drains and recenters before changing type`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                advance(10)
+                app.joystick(GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f))
+                advance(50)
+
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
+                advance(200)
+
+                val messages = host.received
+                val changeIndex = messages.indexOfLast { it == TvMessage.ChangeType(32) }
+                val neutralIndex = messages.indexOfLast { it == TvMessage.Joystick(listOf(128, 128, 128, 128)) }
+                assertTrue(neutralIndex in 0 until changeIndex, "neutral must be written before CHANGETYPE")
+            }
+        }
+
+    /** S8 连续输入：按 40ms 节流。 */
+    @Test
+    fun `S8 continuous samples are throttled to forty milliseconds`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
+                advance(10)
+
+                repeat(10) { app.touchpadMove(1, 1) }
+                advance(1)
+                assertEquals(1, host.received.count { it is TvMessage.MouseMove })
+                advance(40)
+                assertEquals(2, host.received.count { it is TvMessage.MouseMove })
+            }
+        }
+
+    // ------------------------------------------------------------------ S9
+
+    /** S9 文本指令：发送完整会话，包间间隔 150ms。 */
+    @Test
+    fun `S9 a text command sends the full session with gaps`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule }
+
+                app.textCommand("打开优酷")
+                runCurrent()
+                assertEquals(1, host.modulePayloads(asrModule).size)
+                advance(149)
+                assertEquals(1, host.modulePayloads(asrModule).size)
+                advance(1)
+                assertEquals(2, host.modulePayloads(asrModule).size)
+                advance(149)
+                assertEquals(2, host.modulePayloads(asrModule).size)
+                advance(1)
+                assertEquals(3, host.modulePayloads(asrModule).size)
+
+                val payloads = host.modulePayloads(asrModule).map { it.payload }
+                assertTrue(payloads[0].contains("record_start"))
+                assertTrue(payloads[1].contains("asr_streaming"))
+                assertTrue(payloads[2].contains("record_stop"))
+            }
+        }
+
+    /** S9 文本指令：空文本拒绝且不发送。 */
+    @Test
+    fun `S9 empty text is rejected`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule }
+
+                app.textCommand("   ")
+
+                assertTrue(
+                    app.state.value.notices
+                        .isNotEmpty(),
+                )
+                assertTrue(host.modulePayloads(asrModule).isEmpty())
+            }
+        }
+
+    /** S9 文本指令：转义后超过 64 KiB 的帧在本地拒绝。 */
+    @Test
+    fun `S9 an escaped payload over 64 KiB is rejected`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule }
+
+                app.textCommand("\u0000".repeat(16_384))
+
+                assertTrue(
+                    app.state.value.notices
+                        .isNotEmpty(),
+                )
+                assertTrue(host.modulePayloads(asrModule).isEmpty())
+            }
+        }
+
+    /** S9 文本指令：ASR 模块不在线时提示不可用。 */
+    @Test
+    fun `S9 an offline ASR module is reported as unavailable`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+
+                app.textCommand("打开优酷")
+
+                assertTrue(
+                    app.state.value.notices
+                        .any { it.text.contains("语音模块不可用") },
+                )
+                assertTrue(host.modulePayloads().isEmpty())
+            }
+        }
+}
