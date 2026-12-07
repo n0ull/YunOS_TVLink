@@ -102,6 +102,7 @@ class Slice2ConnectionTest {
                 }
             override val networkEvents = emptyFlow<NetworkEvent>()
             override val dispatcher = Dispatchers.IO
+            override val historyStorage: HistoryStorage = MemoryHistoryStorage()
             override val ports = ConnectionPorts(idc = idcPort)
             override val appVersion = "9.9-test"
         }

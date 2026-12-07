@@ -1,5 +1,6 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.HistoryStorage
 import app.tvlink.app.createApp as createProductApp
 import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryInput
@@ -118,7 +119,10 @@ interface AcceptanceEnvironment : AutoCloseable {
  * Scripted TVs listen on loopback; the session route maps the advertised LAN address to the
  * host's loopback port while the target identity stays put.
  */
-fun createApp(environment: AcceptanceEnvironment): TvLinkApp =
+fun createApp(
+    environment: AcceptanceEnvironment,
+    historyStorage: HistoryStorage = FileHistoryStorage(environment.filesDir.resolve("history.properties")),
+): TvLinkApp =
     createProductApp(
         object : app.tvlink.app.PlatformServices {
             override val clock: MonotonicClock =
@@ -130,6 +134,7 @@ fun createApp(environment: AcceptanceEnvironment): TvLinkApp =
             override val discoveryInput: DiscoveryInput = LanDiscoveryInput(environment.lan, environment.dispatcher)
             override val networkEvents: Flow<NetworkEvent> = environment.network.events
             override val dispatcher: CoroutineDispatcher = environment.dispatcher
+            override val historyStorage: HistoryStorage = historyStorage
             override val appVersion: String = environment.appVersion
             override val ports: ConnectionPorts =
                 ConnectionPorts(

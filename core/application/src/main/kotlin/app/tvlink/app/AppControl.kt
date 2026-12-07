@@ -12,6 +12,7 @@ import app.tvlink.link.RetryOutcome
 import app.tvlink.link.isIpLiteral
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,9 +24,8 @@ fun createApp(services: PlatformServices): TvLinkApp = AppControl(services)
 /**
  * Serial application turn over DeviceLink state.
  *
- * Discovery, the IDC connection lane, notices, navigation and the common close deadline
- * live here. Later slices add their domains behind the same turn; their actions stay
- * inert until their slice lands.
+ * Applies selection, discovery and history results in the same turn that publishes the
+ * snapshot, with one close deadline shared by their owners.
  */
 internal class AppControl(
     private val services: PlatformServices,
@@ -35,6 +35,15 @@ internal class AppControl(
     private val selection = DeviceSelection(services.ports, services.clock)
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
     private val noticeQueue = NoticeQueue()
+    private val history =
+        HistoryStore(
+            control = controlLoop,
+            scope = scope,
+            clock = services.clock,
+            storage = services.historyStorage,
+            onLoaded = ::applyHistoryLoad,
+            onSaveFailed = { addNotice(HISTORY_SAVE_FAILED, Severity.ERROR) },
+        )
     private val remote =
         RcController(
             scope = scope,
@@ -54,6 +63,7 @@ internal class AppControl(
 
     private var isStarted = false
     private var isClosed = false
+    private var canRestoreOnStartup = true
     private var closeDeferred: CompletableDeferred<CloseReport>? = null
     private val mdnsNoticedScanIds = mutableSetOf<Long>()
 
@@ -75,10 +85,18 @@ internal class AppControl(
                 controlLoop.turn { applyDiscovery(discovery.state.value) }
             }
         }
-        scope.launch {
+        // A network invalidation already waiting at startup must reach the turn ahead of the disk read.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             services.networkEvents.collect {
-                controlLoop.turn { discovery.invalidateNetwork() }
+                controlLoop.turn {
+                    if (isClosed) return@turn
+                    canRestoreOnStartup = false
+                    discovery.invalidateNetwork()
+                }
             }
+        }
+        controlLoop.turn {
+            if (!isClosed) history.loadOnce()
         }
     }
 
@@ -169,6 +187,7 @@ internal class AppControl(
     override fun disconnect() {
         controlLoop.turn {
             if (isClosed) return@turn
+            canRestoreOnStartup = false
             val settled = selection.disconnect()
             applySelection(settled)
             val current = mutableState.value
@@ -184,7 +203,12 @@ internal class AppControl(
     }
 
     override fun forgetHistory() {
-        // History lands in its own slice; inert until then.
+        controlLoop.turn {
+            if (isClosed) return@turn
+            canRestoreOnStartup = false
+            history.forget(selection.currentSelectionId())
+            mutableState.value = mutableState.value.copy(history = history.record)
+        }
     }
 
     override fun openTab(tab: Tab) {
@@ -318,29 +342,21 @@ internal class AppControl(
 
     override fun queryProperty(key: String) = Unit
 
-    /**
-     * Seal first (closing is visible at once), then stop discovery and the session under one
-     * shared five-second deadline taken from the injected monotonic clock. The report
-     * describes what actually stopped before the deadline, never what was merely requested.
-     * Blocking component closes run on their own threads; settlement is polled on the clock
-     * so a virtual clock in tests drives the same deadline as the real one in production.
-     */
     override suspend fun close(): CloseReport {
-        val (deferred, isFirstCaller, deadlineMillis) =
+        val report =
             controlLoop.turn {
-                val existing = closeDeferred
-                if (existing != null) {
-                    Triple(existing, false, 0L)
-                } else {
-                    isClosed = true
-                    remote.reset()
-                    mutableState.value = mutableState.value.copy(closing = true)
-                    val created = CompletableDeferred<CloseReport>()
-                    closeDeferred = created
-                    Triple(created, true, services.clock.nowMillis() + CLOSE_DEADLINE_MS)
-                }
+                closeDeferred ?: beginClose().also { closeDeferred = it }
             }
-        if (!isFirstCaller) return deferred.await()
+        return report.await()
+    }
+
+    private fun beginClose(): CompletableDeferred<CloseReport> {
+        val deadlineMillis = services.clock.nowMillis() + CLOSE_DEADLINE_MS
+        isClosed = true
+        remote.reset()
+        mutableState.value = mutableState.value.copy(closing = true)
+        val historyDone = history.beginClose(deadlineMillis)
+        val deferred = CompletableDeferred<CloseReport>()
         scope.launch {
             val discoveryDone = CompletableDeferred<CloseReport>()
             val selectionDone = CompletableDeferred<CloseReport>()
@@ -350,41 +366,40 @@ internal class AppControl(
             Thread({
                 selectionDone.complete(runBlockingClose { selection.close() })
             }, "app-close-selection").apply { isDaemon = true }.start()
+            // Put persistence first so the host can still report a failed save if other owners also fail.
+            val owners =
+                listOf(
+                    HISTORY_PERSISTENCE to historyDone,
+                    "DeviceLink" to discoveryDone,
+                    "DeviceLink" to selectionDone,
+                )
             var report: CloseReport? = null
             while (report == null) {
                 services.clock.sleep(CLOSE_POLL_MS)
-                report = settledReport(discoveryDone, selectionDone, deadlineMillis)
+                report = settledReport(owners, deadlineMillis)
             }
             deferred.complete(report)
             scope.cancel()
         }
-        return deferred.await()
+        return deferred
     }
 
     private suspend fun settledReport(
-        discoveryDone: CompletableDeferred<CloseReport>,
-        selectionDone: CompletableDeferred<CloseReport>,
+        owners: List<Pair<String, CompletableDeferred<CloseReport>>>,
         deadlineMillis: Long,
     ): CloseReport? {
-        val isDiscoveryDone = discoveryDone.isCompleted
-        val isSelectionDone = selectionDone.isCompleted
-        if (isDiscoveryDone && isSelectionDone) {
-            val failedReports = listOf(discoveryDone.await(), selectionDone.await()).filter { !it.closed }
-            return if (failedReports.isEmpty()) {
-                CloseReport(closed = true)
-            } else {
-                CloseReport(
-                    closed = false,
-                    failedOwner = failedReports.first().failedOwner,
-                    unsettled = failedReports.sumOf { it.unsettled },
-                )
+        val hasPendingOwners = owners.any { (_, done) -> !done.isCompleted }
+        if (hasPendingOwners && services.clock.nowMillis() < deadlineMillis) return null
+        val failures =
+            owners.mapNotNull { (owner, done) ->
+                if (done.isCompleted) done.await().takeUnless { it.closed } else CloseReport(false, owner, 1)
             }
-        }
-        if (services.clock.nowMillis() >= deadlineMillis) {
-            val unsettled = listOf(isDiscoveryDone, isSelectionDone).count { !it }
-            return CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = unsettled)
-        }
-        return null
+        if (failures.isEmpty()) return CloseReport(closed = true)
+        return CloseReport(
+            closed = false,
+            failedOwner = failures.first().failedOwner,
+            unsettled = failures.sumOf { it.unsettled },
+        )
     }
 
     private fun runBlockingClose(block: () -> CloseReport): CloseReport =
@@ -396,11 +411,29 @@ internal class AppControl(
 
     private fun selectTarget(target: DeviceSelection.Target) {
         controlLoop.requireTurn()
+        canRestoreOnStartup = false
         val connecting =
             selection.select(target, controlLoop) { settled ->
                 applySelection(settled)
             }
         applySelection(connecting)
+    }
+
+    private fun applyHistoryLoad(result: HistoryRead) {
+        controlLoop.requireTurn()
+        if (result is HistoryRead.Found) {
+            mutableState.value = mutableState.value.copy(history = history.record)
+            if (canRestoreOnStartup) selectTarget(result.target.toSelectionTarget())
+            return
+        }
+        if (result == HistoryRead.Empty) return
+        val message =
+            if (result == HistoryRead.Unsupported) {
+                "设备历史版本不支持，请重新选择设备"
+            } else {
+                "无法读取设备历史，请重新选择设备"
+            }
+        addNotice(message, Severity.ERROR)
     }
 
     private fun applyDiscovery(discoveryState: Discovery.State) {
@@ -431,6 +464,10 @@ internal class AppControl(
         if (isSelectionChanged) remote.reset()
         val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
         val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
+        if (hasConnectedLane && target != null) {
+            history.remember(settled.selectionId, target.toHistoryTarget())
+        }
+        val isEnteringMain = hasConnectedLane && current.screen == Screen.DevicePicker
         val remoteView =
             if (isSelectionChanged) {
                 RemoteView(ibReady = isIbConnected)
@@ -442,10 +479,11 @@ internal class AppControl(
             }
         mutableState.value =
             current.copy(
-                screen = if (hasConnectedLane) Screen.Main(Tab.REMOTE) else current.screen,
+                screen = if (isEnteringMain) Screen.Main(Tab.REMOTE) else current.screen,
                 idc = settled.toChannelView(),
                 ib = settled.toIbChannelView(),
                 remote = remoteView,
+                history = history.record,
                 settings =
                     current.settings.copy(
                         ip = target?.ip.orEmpty(),
@@ -529,6 +567,12 @@ internal class AppControl(
             mac = mac,
             projectionPort = projectionPort,
         )
+
+    private fun DeviceTarget.toSelectionTarget(): DeviceSelection.Target =
+        DeviceSelection.Target(ip, name, model, uuid, mac, projectionPort)
+
+    private fun DeviceSelection.Target.toHistoryTarget(): DeviceTarget =
+        DeviceTarget(ip, name, model, uuid, mac, projectionPort)
 
     private fun addNotice(
         text: String,

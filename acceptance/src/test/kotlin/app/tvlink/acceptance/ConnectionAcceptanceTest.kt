@@ -232,7 +232,7 @@ class ConnectionAcceptanceTest {
                 env.lan.addHost("192.168.1.20", "TV")
                 app.start()
                 app.connect("192.168.1.20")
-                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
+                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
                 app.disconnect()
 
                 // Make the history location unwritable: a regular file where the app expects a directory.
@@ -242,7 +242,7 @@ class ConnectionAcceptanceTest {
 
                 awaitCondition {
                     app.state.value.notices
-                        .any { it.text.contains("历史") }
+                        .any { it.text == "设备历史尚未保存，下次启动可能需要重新选择" }
                 }
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
             }
@@ -259,7 +259,7 @@ class ConnectionAcceptanceTest {
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
 
                 app.forgetHistory()
-                advance(100)
+                awaitCondition { env.readHistory().stringPropertyNames() == setOf("schema") }
 
                 assertNull(app.state.value.history)
                 val record = env.readHistory()

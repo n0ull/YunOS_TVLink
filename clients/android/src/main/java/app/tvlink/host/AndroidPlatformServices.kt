@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import app.tvlink.app.HistoryStorage
 import app.tvlink.app.PlatformServices
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.LanAddress
@@ -20,6 +21,7 @@ import app.tvlink.link.SocketDiscovery
 import app.tvlink.link.SystemMonotonicClock
 import app.tvlink.link.WifiIdentity
 import app.tvlink.link.WifiIdentityTracker
+import java.io.File
 import java.net.Inet4Address
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,8 @@ class AndroidPlatformServices(
     }
 
     override val clock: MonotonicClock = SystemMonotonicClock
+    override val historyStorage: HistoryStorage =
+        AndroidHistoryStorage { File(appContext.filesDir, "history.properties") }
 
     /** The build version from the installed package; the settings page shows it verbatim. */
     override val appVersion: String =

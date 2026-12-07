@@ -74,6 +74,16 @@ class IdcCodecTest {
             """{"projectionport":13521}""",
             String(response.ddhParams.getValue("mediaprojection"), Charsets.UTF_8),
         )
+        assertEquals(13521, IdcCodec.decodeProjectionPort(response.ddhParams))
+    }
+
+    @Test
+    fun aBadProjectionHintDoesNotInvalidateTheLogin() {
+        assertNull(IdcCodec.decodeProjectionPort(emptyMap()))
+        val invalidHints = listOf("broken", """{"projectionport":0}""", """{"projectionport":65536}""")
+        for (hint in invalidHints) {
+            assertNull(IdcCodec.decodeProjectionPort(mapOf("mediaprojection" to hint.toByteArray())))
+        }
     }
 
     @Test

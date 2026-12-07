@@ -218,6 +218,7 @@ class Slice1HandshakeTest {
             override val discoveryInput: DiscoveryInput = discoveryInput
             override val networkEvents = emptyFlow<app.tvlink.link.NetworkEvent>()
             override val dispatcher: CoroutineDispatcher = dispatcher
+            override val historyStorage: HistoryStorage = MemoryHistoryStorage()
             override val ports = ConnectionPorts(idc = idcPort)
         }
 

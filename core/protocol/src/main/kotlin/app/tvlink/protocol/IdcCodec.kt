@@ -117,6 +117,12 @@ object IdcCodec {
         )
     }
 
+    internal fun decodeProjectionPort(ddhParams: Map<String, ByteArray>): Int? {
+        val projection = ddhParams["mediaprojection"] ?: return null
+        val port = parseJsonObject(String(projection, Charsets.UTF_8)).text("projectionport").toIntOrNull()
+        return port?.takeIf { it in 1..65535 }
+    }
+
     /**
      * Reads one whole frame. Returns null on EOF or loss of sync (magic mismatch, total out of
      * range): after that the frame boundary is unknowable, so the caller must drop the connection.

@@ -21,6 +21,7 @@ data class IdcDeviceInfo(
     val ddhParams: Map<String, ByteArray> = emptyMap(),
     val rcsVersion: Int? = null,
     val connKey: Int = 0,
+    val projectionPort: Int? = null,
 )
 
 /**
@@ -308,6 +309,7 @@ class IdcTransport(
             ddhParams = loginResponse.ddhParams,
             rcsVersion = loginResponse.ver,
             connKey = loginResponse.connKey,
+            projectionPort = IdcCodec.decodeProjectionPort(loginResponse.ddhParams),
         )
     }
 

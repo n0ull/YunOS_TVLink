@@ -1,5 +1,6 @@
 package app.tvlink.host
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,9 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,9 +42,12 @@ import app.tvlink.app.Screen
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
 import app.tvlink.app.createApp
+import app.tvlink.app.historyFailureMessage
 import app.tvlink.link.Channel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * New-path host entry: builds the app on Android platform services, owns the
@@ -61,7 +68,12 @@ fun TvLinkHost() {
     DisposableEffect(app) {
         onDispose {
             multicastLock.release()
-            CoroutineScope(services.dispatcher).launch { app.close() }
+            CoroutineScope(services.dispatcher).launch {
+                val message = app.close().historyFailureMessage ?: return@launch
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
     val snapshot by app.state.collectAsStateWithLifecycle()
@@ -84,7 +96,10 @@ private fun ConnectedScreen(
     app: TvLinkApp,
 ) {
     val settings = snapshot.settings
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+    val mainScreen = snapshot.screen as Screen.Main
+    val isSettings = mainScreen.more == MorePage.SETTINGS
+    val modifier = Modifier.fillMaxSize().padding(16.dp)
+    Column(modifier = if (isSettings) modifier.verticalScroll(rememberScrollState()) else modifier) {
         Text(text = settings.deviceName.ifBlank { "已连接" })
         snapshot.notices.firstOrNull()?.let { notice ->
             Text(
@@ -97,8 +112,7 @@ private fun ConnectedScreen(
         }
         Text(text = "电视控制通道：${snapshot.idc.phase.statusText()}", modifier = Modifier.padding(top = 12.dp))
         Text(text = "遥控通道：${snapshot.ib.phase.statusText()}")
-        val mainScreen = snapshot.screen as Screen.Main
-        if (mainScreen.more == MorePage.SETTINGS) {
+        if (isSettings) {
             SettingsSection(
                 ip = settings.ip,
                 deviceName = settings.deviceName,
@@ -108,8 +122,21 @@ private fun ConnectedScreen(
                 mediaServerUrl = settings.mediaServerUrl,
                 appVersion = settings.appVersion,
             )
-        }
-        if (mainScreen.more != MorePage.SETTINGS) {
+            Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text("设备历史")
+                    val savedDevice = snapshot.history
+                    if (savedDevice == null) {
+                        Text("暂无历史设备")
+                    } else {
+                        val name = savedDevice.name.ifBlank { savedDevice.ip }
+                        Text(name)
+                        if (name != savedDevice.ip) Text(savedDevice.ip)
+                        TextButton(onClick = app::forgetHistory) { Text("忘记此设备") }
+                    }
+                }
+            }
+        } else {
             Button(
                 onClick = { app.openMore(MorePage.SETTINGS) },
                 modifier = Modifier.padding(top = 16.dp),

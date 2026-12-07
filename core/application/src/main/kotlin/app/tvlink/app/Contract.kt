@@ -19,6 +19,7 @@ interface PlatformServices {
     val discoveryInput: DiscoveryInput
     val networkEvents: Flow<NetworkEvent>
     val dispatcher: CoroutineDispatcher
+    val historyStorage: HistoryStorage
     val ports: ConnectionPorts
         get() = ConnectionPorts()
 
@@ -33,6 +34,32 @@ interface PlatformServices {
     val keyVibrate: () -> Unit
         get() = { }
 }
+
+/** Access to the single history file. The app serializes the calls and runs them off the UI thread. */
+interface HistoryStorage {
+    suspend fun load(): HistoryRead
+
+    /** Atomically replaces the record (a null target writes an empty record). True requires readback. */
+    suspend fun replace(target: DeviceTarget?): Boolean
+}
+
+sealed interface HistoryRead {
+    data class Found(
+        val target: DeviceTarget,
+    ) : HistoryRead
+
+    data object Empty : HistoryRead
+
+    data object Unsupported : HistoryRead
+
+    data object Corrupt : HistoryRead
+
+    data object Failed : HistoryRead
+}
+
+/** The host can show this after close while its process is still running. */
+val CloseReport.historyFailureMessage: String?
+    get() = HISTORY_SAVE_FAILED.takeIf { failedOwner == HISTORY_PERSISTENCE }
 
 enum class Tab { REMOTE, CAST, MORE }
 

@@ -12,6 +12,7 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Properties
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
@@ -60,6 +61,15 @@ class FakeHost(
     override var playbackVolume: Int = 0
     override var playbackRate: Int = 1
     override val modules: MutableSet<String> = mutableSetOf()
+
+    @Volatile
+    var uuid: String = ""
+
+    @Volatile
+    var projectionPort: Int? = null
+
+    @Volatile
+    var idcLoginGate: CountDownLatch? = null
 
     private val messages = mutableListOf<TvMessage>()
     private val screenshots = ArrayDeque<ByteArray>()
@@ -134,6 +144,7 @@ class FakeHost(
         if (!idcAvailable) return
         val reader = IdcCodec.FrameReader(socket.getInputStream())
         reader.readFrame() ?: return
+        idcLoginGate?.await()
         socket.getOutputStream().write(loginResponseFrame())
         socket.getOutputStream().flush()
         while (true) {
@@ -259,16 +270,20 @@ class FakeHost(
     }
 
     private fun loginResponseFrame(): ByteArray {
+        val projection = projectionPort?.let { """{"projectionport":$it}""".toByteArray(Charsets.UTF_8) }
+        val keys = if (projection == null) "[]" else """["mediaprojection"]"""
         val json =
-            """{"dev_name":${jsonString(name)},"dev_model":${jsonString(model)},"dev_uuid":"",""" +
-                """"dev_os":"","dev_os_ver":"","dev_ddhparamkeys":[]}"""
+            """{"dev_name":${jsonString(name)},"dev_model":${jsonString(model)},"dev_uuid":${jsonString(uuid)},""" +
+                """"dev_os":"","dev_os_ver":"","dev_ddhparamkeys":$keys}"""
         val jsonBytes = json.toByteArray(Charsets.UTF_8)
-        val body = ByteBuffer.allocate(12 + 4 + jsonBytes.size)
+        val projectionSize = if (projection == null) 0 else 4 + projection.size
+        val body = ByteBuffer.allocate(12 + 4 + jsonBytes.size + projectionSize)
         body.putInt((rcsVersion ?: 1L).toInt())
         body.putInt(ACCEPTANCE_CONN_KEY)
         body.putInt(0)
         body.putInt(jsonBytes.size)
         body.put(jsonBytes)
+        if (projection != null) body.putInt(projection.size).put(projection)
         return IdcCodec.encodeFrame(IdcConst.ID_LOGIN_RESP, ACCEPTANCE_CONN_KEY, body.array())
     }
 
@@ -315,7 +330,7 @@ class FakeLan : Lan {
     override fun addHost(
         ip: String,
         name: String,
-    ): Host = hostsByIp.getOrPut(ip) { FakeHost(ip, name) }
+    ): FakeHost = hostsByIp.getOrPut(ip) { FakeHost(ip, name) }
 
     override fun idcPortFor(ip: String): Int? = hostsByIp[ip]?.idcPort
 
@@ -371,11 +386,8 @@ class TestEnvironment(
     }
 }
 
-/**
- * Runs [block] against a fresh app, then closes it. The app does not exist yet,
- * so every test stops at [createApp] with NotImplementedError.
- */
-suspend fun TestScope.withAcceptanceApp(block: suspend TestScope.(AcceptanceEnvironment, TvLinkApp) -> Unit) {
+/** Runs [block] against a fresh app, then closes it. */
+suspend fun TestScope.withAcceptanceApp(block: suspend TestScope.(TestEnvironment, TvLinkApp) -> Unit) {
     TestEnvironment(this).use { environment ->
         val app = createApp(environment)
         try {

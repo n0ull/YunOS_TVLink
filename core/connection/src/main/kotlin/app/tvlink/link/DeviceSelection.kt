@@ -487,6 +487,7 @@ class DeviceSelection(
                                     name = info.name.ifBlank { session.target.name },
                                     model = info.model.ifBlank { session.target.model },
                                     uuid = info.uuid.ifBlank { session.target.uuid },
+                                    projectionPort = info.projectionPort ?: session.target.projectionPort,
                                 )
                             state =
                                 state.copy(
