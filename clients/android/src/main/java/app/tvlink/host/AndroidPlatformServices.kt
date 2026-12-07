@@ -13,14 +13,10 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.PlatformServices
-import app.tvlink.link.DiscoveryInput
-import app.tvlink.link.LanAddress
 import app.tvlink.link.MonotonicClock
-import app.tvlink.link.NetworkEvent
-import app.tvlink.link.SocketDiscovery
 import app.tvlink.link.SystemMonotonicClock
 import app.tvlink.link.WifiIdentity
-import app.tvlink.link.WifiIdentityTracker
+import app.tvlink.link.WifiObservation
 import java.io.File
 import java.net.Inet4Address
 import kotlinx.coroutines.CoroutineDispatcher
@@ -30,8 +26,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 
 /**
- * Android platform boundary: real socket discovery over the actual Wi-Fi subnet,
- * system clock, and connectivity callbacks reduced to true route changes.
+ * Android platform boundary: system clock, history file, and raw Wi-Fi network
+ * observations. DeviceLink owns the one valid Wi-Fi identity and assembles production
+ * discovery from it; this host only reports what the system observes, tagged with the
+ * system identity of each network so handovers stay detectable when the SSID is missing.
  */
 class AndroidPlatformServices(
     context: Context,
@@ -39,17 +37,9 @@ class AndroidPlatformServices(
     private val appContext = context.applicationContext
     private val connectivity =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    private val wifiTracker = WifiIdentityTracker()
-    private val wifiNetworks = mutableSetOf<Network>()
 
-    @Volatile
-    private var wifiIdentity: WifiIdentity? = initialWifiIdentity()
-
-    init {
-        // Seed the tracker with the already-active network so the first callback for the
-        // same network is not mistaken for a route change.
-        wifiIdentity?.let { wifiTracker.onAvailable(it) }
-    }
+    /** The Wi-Fi network active at construction, replayed first so a handover before collection is not lost. */
+    private val initialObservation: WifiObservation.Available? = initialWifiObservation()
 
     override val clock: MonotonicClock = SystemMonotonicClock
     override val historyStorage: HistoryStorage =
@@ -91,36 +81,22 @@ class AndroidPlatformServices(
         }
     }
 
-    override val discoveryInput: DiscoveryInput =
-        SocketDiscovery(
-            localAddress = {
-                val identityAddress = wifiIdentity?.address
-                if (identityAddress != null) {
-                    runCatching { Inet4Address.getByName(identityAddress) as? Inet4Address }.getOrNull()
-                        ?: LanAddress.local()
-                } else {
-                    LanAddress.local()
-                }
-            },
-            // Null while the Wi-Fi link properties are unknown: discovery then runs mDNS only
-            // instead of guessing a /24 sweep on whatever interface happens to be first.
-            prefixLength = { wifiIdentity?.prefixLength },
-        )
-
     @Suppress("InjectDispatcher") // The host is the composition root; the IO dispatcher is chosen here.
     override val dispatcher: CoroutineDispatcher = Dispatchers.IO
 
-    override val networkEvents: Flow<NetworkEvent> =
+    override val wifiObservations: Flow<WifiObservation> =
         callbackFlow {
+            initialObservation?.let { trySend(it) }
             val callback =
                 object : ConnectivityManager.NetworkCallback() {
                     // SSID is deliberately not read here: it needs location permission and may be
-                    // unavailable; route identity here is local address + prefix + network loss.
-                    override fun onLost(network: Network) {
-                        if (!wifiNetworks.remove(network)) return
-                        val event = wifiTracker.onLost()
-                        wifiIdentity = null
-                        if (event != null) trySend(event)
+                    // unavailable. The system network handle plus local address and prefix are
+                    // the identity DeviceLink merges, so a repeated address/prefix with a
+                    // missing SSID still counts as a different network when the handle changes.
+                    override fun onAvailable(network: Network) {
+                        if (isWifi(network)) {
+                            trySend(availableObservation(network, connectivity.getLinkProperties(network)))
+                        }
                     }
 
                     override fun onCapabilitiesChanged(
@@ -128,8 +104,7 @@ class AndroidPlatformServices(
                         capabilities: NetworkCapabilities,
                     ) {
                         if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                            wifiNetworks += network
-                            publishIdentity(connectivity.getLinkProperties(network)) { trySend(it) }
+                            trySend(availableObservation(network, connectivity.getLinkProperties(network)))
                         }
                     }
 
@@ -137,14 +112,13 @@ class AndroidPlatformServices(
                         network: Network,
                         linkProperties: LinkProperties,
                     ) {
-                        val isWifi =
-                            connectivity
-                                .getNetworkCapabilities(network)
-                                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-                        if (isWifi) {
-                            wifiNetworks += network
-                            publishIdentity(linkProperties) { trySend(it) }
+                        if (isWifi(network)) {
+                            trySend(availableObservation(network, linkProperties))
                         }
+                    }
+
+                    override fun onLost(network: Network) {
+                        trySend(WifiObservation.Lost(networkId(network)))
                     }
                 }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -160,26 +134,22 @@ class AndroidPlatformServices(
             awaitClose { connectivity.unregisterNetworkCallback(callback) }
         }
 
-    private fun publishIdentity(
+    private fun availableObservation(
+        network: Network,
         linkProperties: LinkProperties?,
-        send: (NetworkEvent) -> Unit,
-    ) {
-        val identity = identityFrom(linkProperties)
-        val event = wifiTracker.onAvailable(identity)
-        wifiIdentity = wifiTracker.current()
-        if (event != null) send(event)
-    }
+    ): WifiObservation.Available = WifiObservation.Available(networkId(network), identityFrom(linkProperties))
 
-    private fun initialWifiIdentity(): WifiIdentity? {
+    private fun isWifi(network: Network): Boolean =
+        connectivity
+            .getNetworkCapabilities(network)
+            ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+
+    private fun networkId(network: Network): String = network.networkHandle.toString()
+
+    private fun initialWifiObservation(): WifiObservation.Available? {
         val activeNetwork = connectivity.activeNetwork ?: return null
-        val isWifi =
-            connectivity
-                .getNetworkCapabilities(activeNetwork)
-                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        if (!isWifi) return null
-        wifiNetworks += activeNetwork
-        val identity = identityFrom(connectivity.getLinkProperties(activeNetwork))
-        return identity.takeIf { it.address != null }
+        if (!isWifi(activeNetwork)) return null
+        return availableObservation(activeNetwork, connectivity.getLinkProperties(activeNetwork))
     }
 
     private fun identityFrom(linkProperties: LinkProperties?): WifiIdentity {

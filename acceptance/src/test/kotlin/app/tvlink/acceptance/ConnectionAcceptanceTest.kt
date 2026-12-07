@@ -5,8 +5,6 @@ import app.tvlink.app.Screen.DevicePicker
 import app.tvlink.app.Screen.Main
 import app.tvlink.app.createApp as createProductApp
 import app.tvlink.link.ConnectionPorts
-import app.tvlink.link.NetworkEvent.WifiChanged
-import app.tvlink.link.NetworkEvent.WifiLost
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -23,8 +21,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
 /**
- * S1 发现设备 / S2 手动 IP 连接 / S3 历史与冷启动 / S4 连接与通道状态 /
- * S5 掉线与重连 / S6 Wi-Fi 变化。
+ * S1 发现设备 / S2 手动 IP 连接 / S3 历史与冷启动 / S4 连接与通道状态 / S5 掉线与重连。
+ * S6 Wi-Fi 变化见 [WifiAcceptanceTest]。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ConnectionAcceptanceTest {
@@ -596,7 +594,7 @@ class ConnectionAcceptanceTest {
                     object : PlatformServices {
                         override val clock = env.clock
                         override val discoveryInput = LanDiscoveryInput(env.lan, env.dispatcher)
-                        override val networkEvents = env.network.events
+                        override val wifiObservations = env.network.events
                         override val dispatcher = env.dispatcher
                         override val historyStorage = FileHistoryStorage(env.historyFile())
                         override val ports = ConnectionPorts(idc = tv.idcPort, ib = tv.ibPort)
@@ -686,49 +684,4 @@ class ConnectionAcceptanceTest {
             LockSupport.parkNanos(1_000_000)
         }
     }
-
-    // ------------------------------------------------------------------ S6
-
-    /** S6 Wi-Fi 变化：断开、回设备页、提示并自动重扫，历史保留。 */
-    @Test
-    fun `S6 a Wi-Fi loss disconnects rescans and keeps history`() =
-        runTest {
-            withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
-                app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-
-                env.sendNetwork(WifiLost)
-                runCurrent()
-
-                assertEquals(DevicePicker, app.state.value.screen)
-                assertTrue(app.state.value.searching)
-                assertEquals(
-                    "192.168.1.20",
-                    app.state.value.history
-                        ?.ip,
-                )
-                assertTrue(
-                    app.state.value.notices
-                        .any { it.text.contains("Wi-Fi") },
-                )
-            }
-        }
-
-    /** S6 Wi-Fi 变化：启动前的变化取消本轮历史恢复。 */
-    @Test
-    fun `S6 a Wi-Fi change before start cancels the history restore`() =
-        runTest {
-            withAcceptanceApp { env, app ->
-                env.writeHistory("192.168.1.20")
-                val host = env.lan.addHost("192.168.1.20", "TV")
-                env.sendNetwork(WifiChanged("another-network"))
-
-                app.start()
-                advance(5_000)
-
-                assertTrue(host.received.none { it is TvMessage.ConnectionAttempt })
-            }
-        }
 }

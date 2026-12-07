@@ -9,7 +9,10 @@ import app.tvlink.link.Discovery
 import app.tvlink.link.LaneFailure
 import app.tvlink.link.LanePhase
 import app.tvlink.link.RetryOutcome
+import app.tvlink.link.WifiIdentityTracker
+import app.tvlink.link.WifiObservation
 import app.tvlink.link.isIpLiteral
+import app.tvlink.link.productionDiscoveryInput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -31,7 +34,9 @@ internal class AppControl(
     private val services: PlatformServices,
 ) : TvLinkApp {
     private val controlLoop = ControlLoop()
-    private val discovery = Discovery(services.discoveryInput)
+    private val wifiTracker = WifiIdentityTracker()
+    private val discovery =
+        Discovery(services.discoveryInput ?: productionDiscoveryInput(wifiTracker, services.ports))
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
     private val selection = DeviceSelection(services.ports, services.clock, retryScope = scope)
     private val noticeQueue = NoticeQueue()
@@ -85,14 +90,10 @@ internal class AppControl(
                 controlLoop.turn { applyDiscovery(discovery.state.value) }
             }
         }
-        // A network invalidation already waiting at startup must reach the turn ahead of the disk read.
+        // A Wi-Fi invalidation already waiting at startup must reach the turn ahead of the disk read.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            services.networkEvents.collect {
-                controlLoop.turn {
-                    if (isClosed) return@turn
-                    canRestoreOnStartup = false
-                    discovery.invalidateNetwork()
-                }
+            services.wifiObservations.collect { observation ->
+                controlLoop.turn { applyWifiObservation(observation) }
             }
         }
         controlLoop.turn {
@@ -188,17 +189,7 @@ internal class AppControl(
         controlLoop.turn {
             if (isClosed) return@turn
             canRestoreOnStartup = false
-            val settled = selection.disconnect()
-            applySelection(settled)
-            val current = mutableState.value
-            mutableState.value =
-                current.copy(
-                    screen = Screen.DevicePicker,
-                    idc = ChannelView(selectionId = settled.selectionId),
-                    ib = ChannelView(selectionId = settled.selectionId),
-                    remote = RemoteView(),
-                    settings = SettingsView(appVersion = current.settings.appVersion),
-                )
+            applyDisconnected(selection.disconnect())
         }
     }
 
@@ -436,6 +427,44 @@ internal class AppControl(
                 "无法读取设备历史，请重新选择设备"
             }
         addNotice(message, Severity.ERROR)
+    }
+
+    private fun applyDisconnected(settled: DeviceSelection.State) {
+        controlLoop.requireTurn()
+        applySelection(settled)
+        val current = mutableState.value
+        mutableState.value =
+            current.copy(
+                screen = Screen.DevicePicker,
+                idc = ChannelView(selectionId = settled.selectionId),
+                ib = ChannelView(selectionId = settled.selectionId),
+                remote = RemoteView(),
+                settings = SettingsView(appVersion = current.settings.appVersion),
+            )
+    }
+
+    /**
+     * One merged Wi-Fi route invalidation, applied in this turn: DeviceLink has already
+     * discarded duplicate and late old-network observations. The published snapshot
+     * decides whether a selection was live: only then disconnect, prompt and rescan.
+     * History is retained and startup restore is permanently cancelled either way.
+     */
+    private fun applyWifiObservation(observation: WifiObservation) {
+        controlLoop.requireTurn()
+        if (isClosed) return
+        if (!wifiTracker.onObservation(observation)) return
+        canRestoreOnStartup = false
+        discovery.invalidateNetwork()
+        val current = mutableState.value
+        val hasPublishedSelection = current.settings.ip.isNotBlank()
+        if (!hasPublishedSelection) {
+            mutableState.value = current.copy(searching = false, devices = emptyList())
+            return
+        }
+        applyDisconnected(selection.disconnect())
+        addNotice("Wi-Fi 已变化，已断开当前设备，请重新搜索")
+        discovery.start()
+        mutableState.value = mutableState.value.copy(searching = true, devices = emptyList())
     }
 
     private fun applyDiscovery(discoveryState: Discovery.State) {

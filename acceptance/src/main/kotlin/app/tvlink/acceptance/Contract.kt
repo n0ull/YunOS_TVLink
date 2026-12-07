@@ -29,11 +29,13 @@ interface Clock {
     suspend fun sleep(millis: Long)
 }
 
-typealias NetworkEvent = app.tvlink.link.NetworkEvent
+typealias WifiObservation = app.tvlink.link.WifiObservation
 
-/** Android connectivity callbacks reduced to the events the app reacts to. */
+typealias WifiIdentity = app.tvlink.link.WifiIdentity
+
+/** Raw platform Wi-Fi observations; DeviceLink merges them into its one valid identity. */
 interface NetworkMonitor {
-    val events: Flow<NetworkEvent>
+    val events: Flow<WifiObservation>
 }
 
 /** The local network as seen by discovery and connection. */
@@ -132,7 +134,7 @@ fun createApp(
                     override suspend fun sleep(millis: Long) = environment.clock.sleep(millis)
                 }
             override val discoveryInput: DiscoveryInput = LanDiscoveryInput(environment.lan, environment.dispatcher)
-            override val networkEvents: Flow<NetworkEvent> = environment.network.events
+            override val wifiObservations: Flow<WifiObservation> = environment.network.events
             override val dispatcher: CoroutineDispatcher = environment.dispatcher
             override val historyStorage: HistoryStorage = historyStorage
             override val appVersion: String = environment.appVersion

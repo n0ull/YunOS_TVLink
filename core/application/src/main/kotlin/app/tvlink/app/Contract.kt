@@ -5,7 +5,7 @@ import app.tvlink.link.CloseReport
 import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.MonotonicClock
-import app.tvlink.link.NetworkEvent
+import app.tvlink.link.WifiObservation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,8 +16,20 @@ import kotlinx.coroutines.flow.StateFlow
 /** Environment the app needs, supplied by the Android host or by a test double. */
 interface PlatformServices {
     val clock: MonotonicClock
-    val discoveryInput: DiscoveryInput
-    val networkEvents: Flow<NetworkEvent>
+
+    /**
+     * Scripted discovery input for test doubles. Null (the default) means DeviceLink
+     * assembles production socket discovery from its current Wi-Fi identity; the Host
+     * never constructs it.
+     */
+    val discoveryInput: DiscoveryInput?
+        get() = null
+
+    /**
+     * Raw Wi-Fi observations from the platform. DeviceLink merges them into its one
+     * valid Wi-Fi identity and publishes each route invalidation once to the app turn.
+     */
+    val wifiObservations: Flow<WifiObservation>
     val dispatcher: CoroutineDispatcher
     val historyStorage: HistoryStorage
     val ports: ConnectionPorts

@@ -10,6 +10,7 @@ import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.MonotonicClock
 import app.tvlink.link.RawCandidate
 import app.tvlink.link.SystemMonotonicClock
+import app.tvlink.link.WifiObservation
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
 import java.net.ServerSocket
@@ -289,7 +290,7 @@ class Slice1HandshakeTest {
         object : PlatformServices {
             override val clock = clock
             override val discoveryInput: DiscoveryInput = discoveryInput
-            override val networkEvents = emptyFlow<app.tvlink.link.NetworkEvent>()
+            override val wifiObservations = emptyFlow<WifiObservation>()
             override val dispatcher: CoroutineDispatcher = dispatcher
             override val historyStorage: HistoryStorage = MemoryHistoryStorage()
             override val ports = ConnectionPorts(idc = idcPort)

@@ -4,8 +4,8 @@ import app.tvlink.link.Channel
 import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryHandle
 import app.tvlink.link.DiscoveryInput
-import app.tvlink.link.NetworkEvent
 import app.tvlink.link.SystemMonotonicClock
+import app.tvlink.link.WifiObservation
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
 import java.net.ServerSocket
@@ -100,7 +100,7 @@ class Slice2ConnectionTest {
                         onFinished: () -> Unit,
                     ): DiscoveryHandle = DiscoveryHandle { }
                 }
-            override val networkEvents = emptyFlow<NetworkEvent>()
+            override val wifiObservations = emptyFlow<WifiObservation>()
             override val dispatcher = Dispatchers.IO
             override val historyStorage: HistoryStorage = MemoryHistoryStorage()
             override val ports = ConnectionPorts(idc = idcPort)

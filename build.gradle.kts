@@ -144,9 +144,17 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
         val forbiddenImport = Regex("^\\s*import\\s+(${oldPackagePrefixes.joinToString("|")})(\\.|\\s|$)")
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
+            val isHostSource = path.startsWith("clients/android/src/main/java/app/tvlink/host/")
             for (line in source.readLines()) {
                 if (forbiddenImport.containsMatchIn(line)) {
                     violations.add("$path: new code must not reference old code: ${line.trim()}")
+                }
+                // Slice 4c: production discovery and Wi-Fi identity are owned by DeviceLink.
+                if (isHostSource && (line.contains("SocketDiscovery") || line.contains("WifiIdentityTracker"))) {
+                    violations.add(
+                        "$path: Host must not construct SocketDiscovery or own WifiIdentityTracker; " +
+                            "DeviceLink assembles production discovery and owns Wi-Fi identity: ${line.trim()}",
+                    )
                 }
             }
         }

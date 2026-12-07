@@ -35,16 +35,16 @@ class VirtualClock(
     override suspend fun sleep(millis: Long) = delay(millis)
 }
 
-/** Buffers events sent before the app starts collecting, like a real callback queue. */
+/** Buffers observations sent before the app starts collecting, like a real callback queue. */
 class FakeNetworkMonitor : NetworkMonitor {
     private val channel =
-        kotlinx.coroutines.channels.Channel<NetworkEvent>(
+        kotlinx.coroutines.channels.Channel<WifiObservation>(
             kotlinx.coroutines.channels.Channel.UNLIMITED,
         )
-    override val events: Flow<NetworkEvent> = channel.receiveAsFlow()
+    override val events: Flow<WifiObservation> = channel.receiveAsFlow()
 
-    fun emit(event: NetworkEvent) {
-        check(channel.trySend(event).isSuccess) { "network event channel is closed" }
+    fun emit(observation: WifiObservation) {
+        check(channel.trySend(observation).isSuccess) { "network observation channel is closed" }
     }
 }
 
@@ -462,8 +462,8 @@ fun TestScope.awaitCondition(
     }
 }
 
-fun AcceptanceEnvironment.sendNetwork(event: NetworkEvent) {
-    (network as FakeNetworkMonitor).emit(event)
+fun AcceptanceEnvironment.sendWifi(observation: WifiObservation) {
+    (network as FakeNetworkMonitor).emit(observation)
 }
 
 fun Host.attempts(channel: Channel): Int = received.count { it == TvMessage.ConnectionAttempt(channel) }
