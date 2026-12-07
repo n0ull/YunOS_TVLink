@@ -74,6 +74,7 @@
 - **模块**由 Protocol 编码 IB 输入报文体，DeviceLink 经 `DeviceSelection` 交付类型化写出结算。Remote 迁移现有按键和新的 `InputSession`，Host 提供三个面板。
 - **隐藏知识**：四种模式映射到两种 IB 模式值（`DEFAULT=32`、`JOYSTICK=1`）；`desiredMode` 与已发布模式分离；`modeEpoch` 手势代际；40ms 节流从写入完成起算；按类合并与边沿封段；64 容量按段计；`QUEUE_FULL` 的采样/点击/松手差异；`hasNonNeutralAxes` 只反映最后成功写出的手柄帧；轴映射 0/1/2/5、中心 128、死区 0.10；先排空、再回中、再 `CHANGETYPE`。
 - **完成标准**包括 S8 的 6 项与 S7 回归。覆盖按下零帧撤销、申请接纳后写入失败、松手早于按下结算，以及部分写出导致通道关闭。同一选台换会话后丢弃旧结算。已发按键、摇杆状态和节流以实际写出结算为依据。
+- **状态** [x] 完成。S8 的 6 项、S7 的 5 项通过，S1/S2/S3/S4/S5/S6/S14/S15/S16 回归通过（定向验收 64 项；全量 88 项中 24 项为 S9–S13 后续切片的既有失败）。Remote 新增 `InputSession`（40ms 节流从写出完成起算、按类合并与边沿封段、64 容量按段计、`QUEUE_FULL` 对采样/点击/松手的差异处理、`hasNonNeutralAxes` 只反映最后成功写出的手柄帧），按键在按下结算写出后才计为已发送、松手早于结算时延迟补发抬起、零帧撤销不发抬起；模式切换串行排空、回中、`CHANGETYPE`，`desiredMode` 与已发布模式分离，`modeEpoch` 隔离旧手势与旧结算。DeviceLink 的 IB 写入句柄带会话标识，同一选台换会话后旧结算被丢弃且手柄意图在新会话上重应用。Protocol 的 `IbCodec` 新增鼠标移动与手柄轴（0/1/2/5、中心 128、死区 0.10）类型化工厂。Host 提供触控板（无 IB 禁用鼠标区并提示、方向键保留）、Xbox 手柄与方向盘面板及模式切换入口。受影响模块单测（Protocol、DeviceLink、AppControl、Android）、5 模块 ktlint/detekt、`checkTargetArchitecture` 与 APK 组装通过。
 - **前置**：切片 3。
 
 ### 切片 6：S9 文本指令 + S13 系统属性

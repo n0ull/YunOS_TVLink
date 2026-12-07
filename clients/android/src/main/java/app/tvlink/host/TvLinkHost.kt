@@ -4,17 +4,22 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -29,19 +34,25 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
 import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
+import app.tvlink.app.GamepadAxes
 import app.tvlink.app.MorePage
 import app.tvlink.app.RemoteKey
+import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
@@ -151,7 +162,13 @@ private fun ConnectedScreen(
             }
         }
         if (mainScreen.tab == Tab.REMOTE && mainScreen.more == null) {
-            KeypadPanel(app)
+            RemoteModeSwitcher(mode = snapshot.remote.mode, app = app)
+            when (snapshot.remote.mode) {
+                RemoteMode.KEYPAD -> KeypadPanel(app)
+                RemoteMode.TOUCHPAD -> TouchpadPanel(app = app, pointerEnabled = snapshot.remote.pointerEnabled)
+                RemoteMode.JOYSTICK -> JoystickPanel(app)
+                RemoteMode.WHEEL -> WheelPanel(app = app, pointerEnabled = snapshot.remote.pointerEnabled)
+            }
         }
         if (snapshot.remote.pendingPowerConfirmation) {
             AlertDialog(
@@ -189,6 +206,301 @@ private fun ConnectedScreen(
             Text("断开当前设备")
         }
     }
+}
+
+/** Mode entry row: switching is owned by the app; joystick and wheel need the IB channel. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun RemoteModeSwitcher(
+    mode: RemoteMode,
+    app: TvLinkApp,
+) {
+    Row(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
+        ModeButton(label = "按键", target = RemoteMode.KEYPAD, current = mode, app = app, modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.width(8.dp))
+        ModeButton(
+            label = "触控板",
+            target = RemoteMode.TOUCHPAD,
+            current = mode,
+            app = app,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        ModeButton(
+            label = "手柄",
+            target = RemoteMode.JOYSTICK,
+            current = mode,
+            app = app,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        ModeButton(label = "方向盘", target = RemoteMode.WHEEL, current = mode, app = app, modifier = Modifier.weight(1f))
+    }
+}
+
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun ModeButton(
+    label: String,
+    target: RemoteMode,
+    current: RemoteMode,
+    app: TvLinkApp,
+    modifier: Modifier = Modifier,
+) {
+    Button(
+        onClick = { app.setRemoteMode(target) },
+        enabled = target != current,
+        modifier = modifier,
+    ) {
+        Text(label)
+    }
+}
+
+/**
+ * Touchpad surface: drags become relative pointer moves and taps become left clicks.
+ * Without IB the mouse area is disabled with an explanation, while the direction cluster
+ * below keeps working through the normal key routing.
+ */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun TouchpadPanel(
+    app: TvLinkApp,
+    pointerEnabled: Boolean,
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .height(170.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
+                    .pointerInput(pointerEnabled) {
+                        if (pointerEnabled) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                app.touchpadMove(dragAmount.x.toInt(), dragAmount.y.toInt())
+                            }
+                        }
+                    }.pointerInput(pointerEnabled) {
+                        if (pointerEnabled) {
+                            detectTapGestures(onTap = { app.touchpadClick() })
+                        }
+                    },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (pointerEnabled) "触控板" else "鼠标区域需要 IB 通道")
+        }
+        DPadCluster(app)
+    }
+}
+
+/** Steering-wheel surface: the app reverses the drag into opposite mouse movement. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun WheelPanel(
+    app: TvLinkApp,
+    pointerEnabled: Boolean,
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .height(170.dp)
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
+                    .pointerInput(pointerEnabled) {
+                        if (pointerEnabled) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                app.wheelMove(dragAmount.x.toInt(), dragAmount.y.toInt())
+                            }
+                        }
+                    }.pointerInput(pointerEnabled) {
+                        if (pointerEnabled) {
+                            detectTapGestures(onTap = { app.wheelClick() })
+                        }
+                    },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (pointerEnabled) "方向盘" else "方向盘需要 IB 通道")
+        }
+        DPadCluster(app)
+    }
+}
+
+/** Direction cluster shared by the pointer panels so keys remain usable without IB. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun DPadCluster(app: TvLinkApp) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.fillMaxWidth())
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(label = "◀", key = RemoteKey.LEFT, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "OK", key = RemoteKey.OK, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "▶", key = RemoteKey.RIGHT, app = app, modifier = Modifier.weight(1f))
+        }
+        KeyButton(label = "▼", key = RemoteKey.DOWN, app = app, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+/**
+ * Xbox-layout gamepad surface. Stick drags report normalized offsets clamped to the stick
+ * radius; releasing one stick zeroes only that stick and sends a release frame, leaving
+ * the other stick's value untouched.
+ */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming", "LongMethod") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun JoystickPanel(app: TvLinkApp) {
+    var leftX by remember { mutableStateOf(0f) }
+    var leftY by remember { mutableStateOf(0f) }
+    var rightX by remember { mutableStateOf(0f) }
+    var rightY by remember { mutableStateOf(0f) }
+
+    fun emitAxes(release: Boolean) {
+        app.joystick(
+            GamepadAxes(leftX = leftX, leftY = leftY, rightX = rightX, rightY = rightY),
+            release = release,
+        )
+    }
+
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(label = "SELECT", key = RemoteKey.SELECT, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "START", key = RemoteKey.START, app = app, modifier = Modifier.weight(1f))
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            KeyButton(label = "LB", key = RemoteKey.LB, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "LT", key = RemoteKey.LT, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "RB", key = RemoteKey.RB, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "RT", key = RemoteKey.RT, app = app, modifier = Modifier.weight(1f))
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+            StickArea(
+                label = "左摇杆",
+                onValue = { x, y ->
+                    leftX = x
+                    leftY = y
+                    emitAxes(release = false)
+                },
+                onRelease = {
+                    leftX = 0f
+                    leftY = 0f
+                    emitAxes(release = true)
+                },
+            )
+            Spacer(modifier = Modifier.width(16.dp))
+            StickArea(
+                label = "右摇杆",
+                onValue = { x, y ->
+                    rightX = x
+                    rightY = y
+                    emitAxes(release = false)
+                },
+                onRelease = {
+                    rightX = 0f
+                    rightY = 0f
+                    emitAxes(release = true)
+                },
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+            KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "▼", key = RemoteKey.DOWN, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "◀", key = RemoteKey.LEFT, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "▶", key = RemoteKey.RIGHT, app = app, modifier = Modifier.weight(1f))
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            Spacer(modifier = Modifier.weight(1f))
+            KeyButton(label = "Y", key = RemoteKey.Y, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.weight(2f))
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            KeyButton(label = "X", key = RemoteKey.X, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.weight(1f))
+            KeyButton(label = "B", key = RemoteKey.B, app = app, modifier = Modifier.weight(1f))
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Spacer(modifier = Modifier.weight(1f))
+            KeyButton(label = "A", key = RemoteKey.A, app = app, modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.weight(2f))
+        }
+    }
+}
+
+/** One draggable stick: accumulated drag clamped to its radius, reported normalized -1..1. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun StickArea(
+    label: String,
+    onValue: (x: Float, y: Float) -> Unit,
+    onRelease: () -> Unit,
+) {
+    var offset by remember(label) { mutableStateOf(Offset.Zero) }
+    val currentOffset by rememberUpdatedState(offset)
+    val currentOnValue by rememberUpdatedState(onValue)
+    val currentOnRelease by rememberUpdatedState(onRelease)
+    BoxWithConstraints(modifier = Modifier.size(150.dp)) {
+        val radiusPx = with(LocalDensity.current) { maxWidth.toPx() } / 2f
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
+                    .pointerInput(label, radiusPx) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                offset = Offset.Zero
+                                currentOnRelease()
+                            },
+                            onDragCancel = {
+                                offset = Offset.Zero
+                                currentOnRelease()
+                            },
+                        ) { change, dragAmount ->
+                            change.consume()
+                            val candidate = currentOffset + dragAmount
+                            val clamped = clampToRadius(candidate, radiusPx)
+                            offset = clamped
+                            currentOnValue(
+                                (clamped.x / radiusPx).coerceIn(-1f, 1f),
+                                (clamped.y / radiusPx).coerceIn(-1f, 1f),
+                            )
+                        }
+                    },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier =
+                    Modifier
+                        .offset { IntOffset(offset.x.toInt(), offset.y.toInt()) }
+                        .size(56.dp)
+                        .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label)
+            }
+        }
+    }
+}
+
+private fun clampToRadius(
+    offset: Offset,
+    radiusPx: Float,
+): Offset {
+    if (radiusPx <= 0f) return Offset.Zero
+    val length = kotlin.math.sqrt(offset.x * offset.x + offset.y * offset.y)
+    if (length <= radiusPx) return offset
+    val scale = radiusPx / length
+    return Offset(offset.x * scale, offset.y * scale)
 }
 
 /** Keypad surface: press and release reach the app so it can own long-press repetition. */

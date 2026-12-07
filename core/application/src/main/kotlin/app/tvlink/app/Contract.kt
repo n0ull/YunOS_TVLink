@@ -79,7 +79,30 @@ enum class MorePage { SCREENSHOT, APPS, SETTINGS }
 
 enum class RemoteMode { KEYPAD, TOUCHPAD, JOYSTICK, WHEEL }
 
-enum class RemoteKey { POWER, MAGIC, UP, DOWN, LEFT, RIGHT, OK, BACK, HOME, MENU, VOLUME_DOWN, VOLUME_UP }
+enum class RemoteKey {
+    POWER,
+    MAGIC,
+    UP,
+    DOWN,
+    LEFT,
+    RIGHT,
+    OK,
+    BACK,
+    HOME,
+    MENU,
+    VOLUME_DOWN,
+    VOLUME_UP,
+    A,
+    B,
+    X,
+    Y,
+    LB,
+    RB,
+    LT,
+    RT,
+    SELECT,
+    START,
+}
 
 enum class MediaKind { IMAGE, VIDEO, AUDIO }
 

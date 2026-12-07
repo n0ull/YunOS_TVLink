@@ -25,11 +25,14 @@ sealed interface IbWriteAdmission {
 /**
  * One admitted IB batch. [revoke] blocks frames that have not been written yet (a batch
  * already half-written is closed by the transport); [release] returns the writer slot and
- * is idempotent, so the settle path may call both.
+ * is idempotent, so the settle path may call both. [sessionId] stamps the IB session the
+ * batch was admitted on, so a settlement belonging to a replaced session under the same
+ * selection can be recognized and discarded by the caller.
  */
 class IbWriterHandle internal constructor(
     val result: Deferred<IbTransport.WriteResult>,
     private val revoked: AtomicBoolean,
+    val sessionId: Long,
     private val onRelease: () -> Unit,
 ) {
     private val released = AtomicBoolean()

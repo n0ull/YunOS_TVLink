@@ -55,10 +55,13 @@ internal class AppControl(
             control = controlLoop,
             requireTurn = { controlLoop.requireTurn() },
             laneContext = { selectionId -> selection.laneContext(selectionId) },
-            writeIb = { selectionId, commands -> selection.writeIb(selectionId, commands) },
+            writeIbBatch = { selectionId, commands ->
+                adaptIbAdmission(selection.writeIb(selectionId, commands))
+            },
             writeIdcKey = { selectionId, keyCode -> selection.writeIdcKey(selectionId, keyCode) },
             vibrateKeyPress = services.keyVibrate,
             notify = { text -> addNotice(text) },
+            onStateChanged = { syncRemoteView() },
         )
 
     private val mutableState =
@@ -234,13 +237,19 @@ internal class AppControl(
         }
     }
 
-    override fun setRemoteMode(mode: RemoteMode) = Unit
+    override fun setRemoteMode(mode: RemoteMode) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.setMode(mode, mutableState.value.idc.selectionId)
+            syncRemoteView()
+        }
+    }
 
     override fun keyDown(key: RemoteKey) {
         controlLoop.turn {
             if (isClosed) return@turn
             remote.keyDown(key, mutableState.value.idc.selectionId)
-            syncPowerConfirmation()
+            syncRemoteView()
         }
     }
 
@@ -248,7 +257,7 @@ internal class AppControl(
         controlLoop.turn {
             if (isClosed) return@turn
             remote.keyUp(key)
-            syncPowerConfirmation()
+            syncRemoteView()
         }
     }
 
@@ -256,7 +265,7 @@ internal class AppControl(
         controlLoop.turn {
             if (isClosed) return@turn
             remote.confirmPower(mutableState.value.idc.selectionId)
-            syncPowerConfirmation()
+            syncRemoteView()
         }
     }
 
@@ -264,40 +273,70 @@ internal class AppControl(
         controlLoop.turn {
             if (isClosed) return@turn
             remote.dismissPower()
-            syncPowerConfirmation()
+            syncRemoteView()
         }
     }
 
-    private fun syncPowerConfirmation() {
+    /** Publishes Remote-owned mode/readiness state into the snapshot; runs only in the turn. */
+    private fun syncRemoteView() {
         controlLoop.requireTurn()
-        val current = mutableState.value
-        val isPendingChanged = current.remote.pendingPowerConfirmation != remote.powerConfirmationPending
-        if (isPendingChanged) {
-            mutableState.value =
-                current.copy(
-                    remote = current.remote.copy(pendingPowerConfirmation = remote.powerConfirmationPending),
-                )
+        val remoteView = buildRemoteView()
+        if (mutableState.value.remote != remoteView) {
+            mutableState.value = mutableState.value.copy(remote = remoteView)
         }
     }
+
+    private fun buildRemoteView(): RemoteView =
+        RemoteView(
+            mode = remote.publishedMode,
+            ibReady = remote.ibReady,
+            pointerEnabled = remote.pointerEnabled,
+            pendingPowerConfirmation = remote.powerConfirmationPending,
+        )
 
     override fun touchpadMove(
         dx: Int,
         dy: Int,
-    ) = Unit
+    ) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.touchpadMove(dx, dy, mutableState.value.idc.selectionId)
+        }
+    }
 
-    override fun touchpadClick() = Unit
+    override fun touchpadClick() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.touchpadClick(mutableState.value.idc.selectionId)
+        }
+    }
 
     override fun joystick(
         axes: GamepadAxes,
         release: Boolean,
-    ) = Unit
+    ) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.joystick(axes, release, mutableState.value.idc.selectionId)
+        }
+    }
 
     override fun wheelMove(
         dx: Int,
         dy: Int,
-    ) = Unit
+    ) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.wheelMove(dx, dy, mutableState.value.idc.selectionId)
+        }
+    }
 
-    override fun wheelClick() = Unit
+    override fun wheelClick() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.wheelClick(mutableState.value.idc.selectionId)
+        }
+    }
 
     override fun textCommand(text: String) = Unit
 
@@ -438,7 +477,7 @@ internal class AppControl(
                 screen = Screen.DevicePicker,
                 idc = ChannelView(selectionId = settled.selectionId),
                 ib = ChannelView(selectionId = settled.selectionId),
-                remote = RemoteView(),
+                remote = buildRemoteView(),
                 settings = SettingsView(appVersion = current.settings.appVersion),
             )
     }
@@ -491,7 +530,11 @@ internal class AppControl(
                 .ifBlank { target?.name.orEmpty() }
                 .ifBlank { target?.ip.orEmpty() }
         val isSelectionChanged = settled.selectionId != current.idc.selectionId
-        if (isSelectionChanged) remote.reset()
+        remote.onSelectionState(
+            selectionId = settled.selectionId,
+            ibSessionId = settled.ibSessionId,
+            ibConnected = settled.ibPhase == LanePhase.CONNECTED,
+        )
         notifyExhaustedLanes(settled, current, isSelectionChanged)
         val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
         val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
@@ -499,15 +542,7 @@ internal class AppControl(
             history.remember(settled.selectionId, target.toHistoryTarget())
         }
         val isEnteringMain = hasConnectedLane && current.screen == Screen.DevicePicker
-        val remoteView =
-            if (isSelectionChanged) {
-                RemoteView(ibReady = isIbConnected)
-            } else {
-                current.remote.copy(
-                    ibReady = isIbConnected,
-                    pendingPowerConfirmation = remote.powerConfirmationPending,
-                )
-            }
+        val remoteView = buildRemoteView()
         mutableState.value =
             current.copy(
                 screen = if (isEnteringMain) Screen.Main(Tab.REMOTE) else current.screen,

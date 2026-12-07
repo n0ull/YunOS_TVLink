@@ -158,6 +158,42 @@ class IbLaneSlice3Test {
     }
 
     @Test
+    fun ibSessionIdentityChangesAcrossReconnectUnderTheSameSelection() {
+        LoopbackTv().use { tv ->
+            val clock = RetryClock()
+            val selection = DeviceSelection(tv.ports, clock, CoroutineScope(SupervisorJob()))
+            try {
+                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                awaitCondition {
+                    selection.state.phase == LanePhase.CONNECTED &&
+                        selection.state.ibPhase == LanePhase.CONNECTED
+                }
+                val selectionId = selection.state.selectionId
+                val firstContext = selection.laneContext(selectionId)
+                assertTrue(firstContext.ibSessionId > 0)
+                assertEquals(firstContext.ibSessionId, selection.state.ibSessionId)
+
+                val admission = selection.writeIb(selectionId, listOf(IbCodec.keyDownCommand(103)))
+                val accepted = admission as IbWriteAdmission.Accepted
+                assertEquals(firstContext.ibSessionId, accepted.handle.sessionId)
+                accepted.handle.release()
+
+                tv.dropIbConnections()
+                awaitCondition {
+                    selection.state.ibPhase == LanePhase.RETRYING && selection.state.ibRetryAtMillis == 5_000L
+                }
+                clock.runRetry()
+                awaitCondition {
+                    selection.state.ibPhase == LanePhase.CONNECTED &&
+                        selection.laneContext(selectionId).ibSessionId > firstContext.ibSessionId
+                }
+            } finally {
+                selection.close()
+            }
+        }
+    }
+
+    @Test
     fun establishedIbDropSchedulesRetryWithoutFailureKind() {
         LoopbackTv().use { tv ->
             val selection = tv.newSelection()

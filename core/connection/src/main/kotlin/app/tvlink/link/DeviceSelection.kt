@@ -66,6 +66,8 @@ class DeviceSelection internal constructor(
         val ibFailure: LaneFailure? = null,
         val ibVersionCode: Int? = null,
         val ibVersionText: String? = null,
+        /** Identity of the current IB session attempt; increases on every new IB session. */
+        val ibSessionId: Long = 0,
         val deviceName: String = "",
         val deviceModel: String = "",
         val deviceUuid: String = "",
@@ -78,6 +80,8 @@ class DeviceSelection internal constructor(
         val idcReady: Boolean = false,
         val ibReady: Boolean = false,
         val ibVersionCode: Int? = null,
+        /** Identity of the IB session currently admitted for writes; 0 when there is none. */
+        val ibSessionId: Long = 0,
     )
 
     private enum class AttemptKind { FIRST_CONNECTION, RESTART_RECOVERY, FIRST_RETRY, SECOND_RETRY }
@@ -105,6 +109,7 @@ class DeviceSelection internal constructor(
 
         class Ib(
             attempt: Attempt,
+            val sessionId: Long,
         ) : Session(attempt) {
             lateinit var transport: IbTransport
         }
@@ -139,6 +144,7 @@ class DeviceSelection internal constructor(
     }
 
     private val lock = Any()
+    private var ibSessionCounter = 0L
     private val idcHandshakeLock = Any()
     private val inboundQuota = InboundQuota()
     private val idc = Lane(Channel.IDC)
@@ -248,6 +254,7 @@ class DeviceSelection internal constructor(
                     idcReady = state.phase == LanePhase.CONNECTED && idc.current?.isOpen() == true,
                     ibReady = state.ibPhase == LanePhase.CONNECTED && ib.current?.isOpen() == true,
                     ibVersionCode = state.ibVersionCode,
+                    ibSessionId = (ib.current as? Session.Ib)?.sessionId ?: 0L,
                 )
             }
         }
@@ -278,7 +285,7 @@ class DeviceSelection internal constructor(
                 }
             lateinit var handle: IbWriterHandle
             handle =
-                IbWriterHandle(deferred, revoked) {
+                IbWriterHandle(deferred, revoked, session.sessionId) {
                     synchronized(lock) { activeIbWriters.remove(handle) }
                 }
             activeIbWriters += handle
@@ -394,7 +401,9 @@ class DeviceSelection internal constructor(
             return
         }
 
-        val session = createSession(lane, attempt, checkNotNull(state.target))
+        val ibSessionId = if (lane === ib) ++ibSessionCounter else 0L
+        val session = createSession(lane, attempt, checkNotNull(state.target), ibSessionId)
+        if (lane === ib) state = state.copy(ibSessionId = ibSessionId)
         lane.pending = null
         lane.current = session
         lane.slots += session
@@ -406,6 +415,7 @@ class DeviceSelection internal constructor(
         lane: Lane,
         attempt: Attempt,
         target: Target,
+        ibSessionId: Long,
     ): Session =
         when (lane.channel) {
             Channel.IDC -> {
@@ -424,7 +434,7 @@ class DeviceSelection internal constructor(
 
             Channel.IB -> {
                 val (host, port) = ports.sessionEndpoint(target.ip, ports.ib)
-                Session.Ib(attempt).also { session ->
+                Session.Ib(attempt, ibSessionId).also { session ->
                     session.transport =
                         IbTransport(
                             host,

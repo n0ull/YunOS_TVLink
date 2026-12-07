@@ -3,6 +3,8 @@ package app.tvlink.protocol
 import java.io.DataInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -21,6 +23,10 @@ object IbConst {
     const val REQ_CHANGETYPE = 280
     const val PROTO_JOYSTICK = 296
     const val CHANGETYPE_DEFAULT = 32
+    const val CHANGETYPE_JOYSTICK = 1
+    const val EV_KEY = 1
+    const val EV_REL = 2
+    const val BTN_LEFT = 272
     const val RSP_MASK = 0x10000000
 }
 
@@ -48,6 +54,8 @@ data class IbCommand internal constructor(
  * so validating them would make every real IB channel look corrupt.
  */
 object IbCodec {
+    const val AXIS_CENTER = 128
+    const val AXIS_DEADBAND = 0.10f
     const val HEADER_SIZE = 20
     const val MAX_PROBE_BODY_SIZE = 1024
     const val MAX_FRAME_BODY_SIZE = 1024 * 1024
@@ -69,6 +77,47 @@ object IbCodec {
 
     /** Typed factory for one CHANGETYPE body (`[<mode>]`). */
     fun changeTypeCommand(mode: Int): IbCommand = IbCommand(IbConst.REQ_CHANGETYPE, "[$mode]")
+
+    /** Typed factory for one relative mouse-move body (`[2,0,<dx>,<dy>,0]`); no normalization. */
+    fun mouseMoveCommand(
+        dx: Int,
+        dy: Int,
+    ): IbCommand = IbCommand(IbConst.PROTO_MOUSE, "[${IbConst.EV_REL},0,$dx,$dy,0]")
+
+    /**
+     * Typed factory for one joystick axes frame.
+     *
+     * Axis numbers are the wire domains (left X/Y = 0/1, right X/Y = 2/5). Each normalized
+     * value in -1..1 maps onto 0..255 around the 128 centre; magnitudes inside the 0.10
+     * deadband collapse to the centre exactly as the original client did.
+     */
+    fun joystickCommand(
+        leftX: Float,
+        leftY: Float,
+        rightX: Float,
+        rightY: Float,
+    ): IbCommand {
+        val axes =
+            listOf(
+                0 to axisToWire(leftX),
+                1 to axisToWire(leftY),
+                2 to axisToWire(rightX),
+                5 to axisToWire(rightY),
+            )
+        val body = axes.joinToString(",", "[", "]") { (axis, value) -> """{"axis":$axis,"value":$value}""" }
+        return IbCommand(IbConst.PROTO_JOYSTICK, body)
+    }
+
+    /** True when every axis lands on the wire centre, i.e. the TV would see a neutral stick. */
+    fun areAxesNeutral(
+        leftX: Float,
+        leftY: Float,
+        rightX: Float,
+        rightY: Float,
+    ): Boolean = listOf(leftX, leftY, rightX, rightY).all { axisToWire(it) == AXIS_CENTER }
+
+    private fun axisToWire(value: Float): Int =
+        if (abs(value) < AXIS_DEADBAND) AXIS_CENTER else ((value + 1) * 255 / 2).roundToInt()
 
     /**
      * Encodes one upstream frame. The checksum folds the signed session id in as-is: a negative

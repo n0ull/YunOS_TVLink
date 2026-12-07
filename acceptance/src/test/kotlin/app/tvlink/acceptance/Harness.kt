@@ -250,19 +250,35 @@ class FakeHost(
     }
 
     private fun recordIbFrame(frame: IbCodec.Frame) {
-        if (frame.type == IbConst.PROTO_MOUSE) {
-            parseIbKeyFrame(frame.body)?.let { record(it) }
-        } else if (frame.type == IbConst.REQ_CHANGETYPE) {
-            bracketInts(frame.body).firstOrNull()?.let { record(TvMessage.ChangeType(it)) }
+        when (frame.type) {
+            IbConst.PROTO_MOUSE -> recordIbMouseFrame(frame.body)
+            IbConst.PROTO_JOYSTICK -> parseIbJoystickFrame(frame.body)?.let { record(it) }
+            IbConst.REQ_CHANGETYPE -> bracketInts(frame.body).firstOrNull()?.let { record(TvMessage.ChangeType(it)) }
         }
         // Keepalive, module-info and other link frames are consumed silently.
     }
 
-    private fun parseIbKeyFrame(body: ByteArray): TvMessage.Key? {
+    private fun recordIbMouseFrame(body: ByteArray) {
         val values = bracketInts(body)
-        val isKeyEvent = values.size >= 5 && values[0] == 1
-        if (!isKeyEvent) return null
-        return TvMessage.Key(Channel.IB, code = values[1], pressed = values[4] == 1)
+        if (values.size < 5) return
+        when (values[0]) {
+            1 -> record(TvMessage.Key(Channel.IB, code = values[1], pressed = values[4] == 1))
+            2 -> record(TvMessage.MouseMove(dx = values[2], dy = values[3]))
+        }
+    }
+
+    /** Decodes one joystick frame into wire axis values in axis order 0, 1, 2, 5. */
+    private fun parseIbJoystickFrame(body: ByteArray): TvMessage.Joystick? {
+        val valuesByAxis =
+            Regex(""""axis":(\d+),"value":(-?\d+)""")
+                .findAll(String(body, Charsets.UTF_8))
+                .mapNotNull { match ->
+                    val axis = match.groupValues[1].toIntOrNull()
+                    val value = match.groupValues[2].toIntOrNull()
+                    if (axis == null || value == null) null else axis to value
+                }.toMap()
+        if (valuesByAxis.isEmpty() || !valuesByAxis.keys.containsAll(JOYSTICK_AXES)) return null
+        return TvMessage.Joystick(JOYSTICK_AXES.map { axis -> checkNotNull(valuesByAxis[axis]) })
     }
 
     private fun bracketInts(body: ByteArray): List<Int> =
@@ -332,6 +348,7 @@ class FakeHost(
 
     private companion object {
         const val ACCEPTANCE_CONN_KEY = 777
+        val JOYSTICK_AXES = listOf(0, 1, 2, 5)
     }
 }
 
@@ -432,6 +449,10 @@ fun TestScope.advance(millis: Long) {
     while (quietRounds < 2 && rounds < 50) {
         LockSupport.parkNanos(1_000_000)
         rounds++
+        // IO threads complete write settlements asynchronously; running the scheduler each
+        // round lets those settlements admit follow-up frames (deferred key releases,
+        // neutral frames, CHANGETYPE) whose recording then resets the quiet count.
+        runCurrent()
         val currentRecordedCount = recordedMessageCount.get()
         if (currentRecordedCount == lastRecordedCount) {
             quietRounds++

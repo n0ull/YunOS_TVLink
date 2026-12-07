@@ -9,6 +9,7 @@ import app.tvlink.link.IdcWriterHandle
 import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbCommand
+import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IbTransport
 import app.tvlink.protocol.IdcTransport
 import kotlinx.coroutines.CancellationException
@@ -18,9 +19,28 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Adapts DeviceLink's IB admission to the batch port the remote input stream consumes. */
+internal fun adaptIbAdmission(admission: IbWriteAdmission): IbBatchAdmission =
+    when (admission) {
+        is IbWriteAdmission.Accepted -> IbBatchAdmission.Accepted(DeviceIbBatchHandle(admission.handle))
+        IbWriteAdmission.Busy -> IbBatchAdmission.Busy
+        IbWriteAdmission.Unavailable -> IbBatchAdmission.Unavailable
+    }
+
+private class DeviceIbBatchHandle(
+    private val handle: IbWriterHandle,
+) : IbBatchHandle {
+    override val sessionId: Long get() = handle.sessionId
+    override val result get() = handle.result
+
+    override fun revoke() = handle.revoke()
+
+    override fun release() = handle.release()
+}
+
 /**
  * Wire codes for one contract key: the IB code, the Android code used by the IDC fallback
- * (0 when the key has none), and whether IB use requires version 3.13 or newer.
+ * (0 when the key has none, meaning IB-only), and whether IB use requires version 3.13+.
  */
 private enum class KeySpec(
     val ibCode: Int,
@@ -39,37 +59,45 @@ private enum class KeySpec(
     MENU(139, 82, needsIb313 = true),
     VOLUME_DOWN(114, 25, needsIb313 = true),
     VOLUME_UP(115, 24, needsIb313 = true),
+    A(306, 0),
+    B(305, 0),
+    X(307, 0),
+    Y(304, 0),
+    LB(308, 0),
+    LT(310, 0),
+    RB(309, 0),
+    RT(311, 0),
+    SELECT(296, 0),
+    START(312, 0),
     ;
 
     companion object {
-        fun of(key: RemoteKey): KeySpec =
-            when (key) {
-                RemoteKey.POWER -> POWER
-                RemoteKey.MAGIC -> MAGIC
-                RemoteKey.UP -> UP
-                RemoteKey.DOWN -> DOWN
-                RemoteKey.LEFT -> LEFT
-                RemoteKey.RIGHT -> RIGHT
-                RemoteKey.OK -> OK
-                RemoteKey.BACK -> BACK
-                RemoteKey.HOME -> HOME
-                RemoteKey.MENU -> MENU
-                RemoteKey.VOLUME_DOWN -> VOLUME_DOWN
-                RemoteKey.VOLUME_UP -> VOLUME_UP
-            }
+        // Entry names mirror RemoteKey names one-to-one, so the lookup stays name-based.
+        private val byKeyName: Map<String, KeySpec> = entries.associateBy { it.name }
+
+        fun of(key: RemoteKey): KeySpec = checkNotNull(byKeyName[key.name]) { "No wire spec for $key" }
     }
 }
 
+/** The IB mode value a remote mode maps to; only joystick differs from the default. */
+private fun RemoteMode.ibModeValue(): Int =
+    if (this == RemoteMode.JOYSTICK) IbConst.CHANGETYPE_JOYSTICK else IbConst.CHANGETYPE_DEFAULT
+
 /**
- * Owns key routing inside AppControl's serial turn.
+ * Owns remote keys and continuous input inside AppControl's serial turn.
  *
- * A physical press is tracked from down to up: the initial down goes out immediately, a
- * held direction or volume key repeats after 500 ms and then every 100 ms, and the up is
- * sent on release when an IB down actually left. Power never sends on press; it only opens
- * the confirmation the caller publishes, and confirming sends one atomic down+up batch.
- * Selection changes reset any held key, so a release belonging to an old selection can never
- * land on the new session. All entry points run inside the caller's turn; asynchronous
- * write settlements re-enter through [control] only to publish a busy notice.
+ * A physical press is tracked from down to up: the initial down is admitted immediately,
+ * a held direction or volume key repeats after 500 ms and then every 100 ms, and the up is
+ * sent on release — but only after a down batch has actually been written. If the release
+ * arrives before the down settlement, the up is deferred until that settlement, and a
+ * zero-frame revocation of the down suppresses the up entirely. Power never sends on
+ * press; confirming sends one atomic down+up batch. Selection or IB-session changes cancel
+ * the held key, so a release belonging to an old session can never land on a new one.
+ *
+ * Modes split intent from publication: [desiredMode] is what the user asked for, while the
+ * published mode follows only when the drain, any required neutral frame and the CHANGETYPE
+ * batch ahead of it have actually been written. A reconnected IB session re-applies a
+ * joystick intent because the handshake itself resets the TV to the default type.
  */
 internal class RcController(
     private val scope: CoroutineScope,
@@ -77,23 +105,56 @@ internal class RcController(
     private val control: ControlAccess,
     private val requireTurn: () -> Unit,
     private val laneContext: (selectionId: Long) -> DeviceSelection.LaneContext,
-    private val writeIb: (selectionId: Long, commands: List<IbCommand>) -> IbWriteAdmission,
+    private val writeIbBatch: (selectionId: Long, commands: List<IbCommand>) -> IbBatchAdmission,
     private val writeIdcKey: (selectionId: Long, keyCode: Int) -> IdcWriteAdmission,
     private val vibrateKeyPress: () -> Unit,
     private val notify: (text: String) -> Unit,
+    private val onStateChanged: () -> Unit = {},
 ) {
     private class HeldKey(
         val key: RemoteKey,
         val selectionId: Long,
+        val sessionId: Long,
     ) {
-        var ibDownSent: Boolean = false
+        var downSequence = 0
+        var ibDownSent = false
+        var upRequested = false
+        var upSent = false
+        var cancelled = false
     }
+
+    private class Transition(
+        val mode: RemoteMode,
+        val selectionId: Long,
+        val sessionId: Long,
+        val deadlineMillis: Long,
+    )
 
     private var heldKey: HeldKey? = null
     private var repeatJob: Job? = null
+    private var stream: InputSession? = null
+    private var transition: Transition? = null
+    private var currentSelectionId = 0L
+    private var currentIbSessionId = 0L
+    private var modeEpoch = 0L
 
     var powerConfirmationPending: Boolean = false
         private set
+
+    /** Mode the UI shows; flips only after the TV-side mode change was written. */
+    var publishedMode: RemoteMode = RemoteMode.KEYPAD
+        private set
+
+    /** User intent (or the restored published mode after a failed transition). */
+    var desiredMode: RemoteMode = RemoteMode.KEYPAD
+        private set
+
+    var ibReady: Boolean = false
+        private set
+
+    /** Mouse-area enablement for touchpad/wheel panels; direction keys stay usable regardless. */
+    val pointerEnabled: Boolean
+        get() = ibReady && (publishedMode == RemoteMode.TOUCHPAD || publishedMode == RemoteMode.WHEEL)
 
     fun keyDown(
         key: RemoteKey,
@@ -106,7 +167,8 @@ internal class RcController(
             return
         }
         if (heldKey != null) return
-        val held = HeldKey(key, selectionId)
+        val sessionId = laneContext(selectionId).ibSessionId
+        val held = HeldKey(key, selectionId, sessionId)
         heldKey = held
         vibrateKeyPress()
         dispatchKeyEvent(held)
@@ -120,12 +182,22 @@ internal class RcController(
         heldKey = null
         repeatJob?.cancel()
         repeatJob = null
-        if (!held.ibDownSent) return
-        val spec = KeySpec.of(key)
-        when (val admission = writeIb(held.selectionId, listOf(keyCommand(spec, pressed = false)))) {
-            is IbWriteAdmission.Accepted -> settleIbWrite(admission.handle)
-            IbWriteAdmission.Busy -> notify(BUSY_TEXT)
-            IbWriteAdmission.Unavailable -> Unit // The session is already gone; nothing is held.
+        if (held.cancelled || held.upSent) return
+        when {
+            held.ibDownSent -> {
+                held.upSent = true
+                sendKeyUp(held)
+            }
+
+            held.downSequence > 0 -> {
+                // A down batch is admitted but not yet settled as written; its settlement
+                // sends the up if the frame actually reached the TV.
+                held.upRequested = true
+            }
+
+            else -> {
+                Unit
+            }
         }
     }
 
@@ -138,10 +210,10 @@ internal class RcController(
         if (isIbUsable(spec, context)) {
             vibrateKeyPress()
             val click = listOf(keyCommand(spec, pressed = true), keyCommand(spec, pressed = false))
-            when (val admission = writeIb(selectionId, click)) {
-                is IbWriteAdmission.Accepted -> settleIbWrite(admission.handle)
-                IbWriteAdmission.Busy -> notify(BUSY_TEXT)
-                IbWriteAdmission.Unavailable -> notify(UNAVAILABLE_TEXT)
+            when (val admission = writeIbBatch(selectionId, click)) {
+                is IbBatchAdmission.Accepted -> settleIbWrite(admission.handle)
+                IbBatchAdmission.Busy -> notify(BUSY_TEXT)
+                IbBatchAdmission.Unavailable -> notify(UNAVAILABLE_TEXT)
             }
             return
         }
@@ -159,14 +231,356 @@ internal class RcController(
         powerConfirmationPending = false
     }
 
-    /** Drops any held key and pending confirmation; used on selection change, disconnect and close. */
+    /** Drops held keys, continuous streams and pending transitions; used on selection change and close. */
     fun reset() {
         requireTurn()
-        heldKey = null
-        repeatJob?.cancel()
-        repeatJob = null
-        powerConfirmationPending = false
+        resetInternal()
+        onStateChanged()
     }
+
+    /**
+     * Reconciles mode intent with a published selection state. A new IB session under the
+     * same selection bumps the gesture epoch, discards the previous stream and its pending
+     * settlements, and re-applies a joystick intent after the handshake reset the TV type.
+     */
+    fun onSelectionState(
+        selectionId: Long,
+        ibSessionId: Long,
+        ibConnected: Boolean,
+    ) {
+        requireTurn()
+        if (selectionId != currentSelectionId) {
+            currentSelectionId = selectionId
+            resetInternal()
+            currentIbSessionId = ibSessionId
+            ibReady = ibConnected
+            onStateChanged()
+            return
+        }
+        val isSessionChanged = ibSessionId != currentIbSessionId
+        if (isSessionChanged) {
+            currentIbSessionId = ibSessionId
+            modeEpoch++
+            transition = null
+            cancelHeldKey()
+            val previousStream = stream
+            stream = null
+            previousStream?.abort()
+        }
+        ibReady = ibConnected
+        if (ibConnected && isSessionChanged) {
+            if (desiredMode == RemoteMode.JOYSTICK) {
+                startTransition(desiredMode, selectionId, ibSessionId)
+            } else {
+                publishedMode = desiredMode
+            }
+        }
+        onStateChanged()
+    }
+
+    // ------------------------------------------------------------ mode switching
+
+    fun setMode(
+        mode: RemoteMode,
+        selectionId: Long,
+    ) {
+        requireTurn()
+        if (selectionId != currentSelectionId) return
+        if (mode == desiredMode) return
+        if (transition != null) {
+            notify(BUSY_TEXT)
+            return
+        }
+        val context = laneContext(selectionId)
+        if (!context.ibReady) {
+            if (mode == RemoteMode.JOYSTICK || mode == RemoteMode.WHEEL) {
+                notify(IB_REQUIRED_TEXTS.getValue(mode))
+                return
+            }
+            // Keypad and touchpad are local intents that need no IB session yet.
+            desiredMode = mode
+            publishedMode = mode
+            modeEpoch++
+            val previousStream = stream
+            stream = null
+            previousStream?.abort()
+            onStateChanged()
+            return
+        }
+        desiredMode = mode
+        startTransition(mode, selectionId, context.ibSessionId)
+    }
+
+    private fun startTransition(
+        mode: RemoteMode,
+        selectionId: Long,
+        sessionId: Long,
+    ) {
+        modeEpoch++
+        val operation =
+            Transition(
+                mode = mode,
+                selectionId = selectionId,
+                sessionId = sessionId,
+                deadlineMillis = clock.nowMillis() + TRANSITION_TIMEOUT_MS,
+            )
+        transition = operation
+        val activeStream = stream
+        if (activeStream != null) {
+            activeStream.finish(operation.deadlineMillis)
+        } else {
+            continueTransition(operation, drained = null)
+        }
+    }
+
+    private fun settleStream(
+        completed: InputSession,
+        settlement: InputSettlement,
+    ) {
+        requireTurn()
+        if (stream === completed) stream = null
+        val isCurrentSession =
+            completed.selectionId == currentSelectionId && completed.sessionId == currentIbSessionId
+        // A settlement from a replaced session or selection never advances the new stream.
+        if (!isCurrentSession) return
+        val operation = transition ?: return
+        if (settlement.failure == InputFailureReason.UNCONFIRMED || settlement.end == InputEnd.REVOKED) {
+            settleTransition(operation, settlement.failure, sessionLost = true)
+            return
+        }
+        if (!settlement.hasNonNeutralAxes) {
+            continueTransition(operation, settlement)
+        } else {
+            writeRequiredNeutral(operation, settlement)
+        }
+    }
+
+    private fun writeRequiredNeutral(
+        operation: Transition,
+        drained: InputSettlement,
+    ) {
+        val timeLeftMillis = operation.deadlineMillis - clock.nowMillis()
+        if (timeLeftMillis <= 0) {
+            settleTransition(operation, InputFailureReason.UNCONFIRMED, sessionLost = true)
+            return
+        }
+        val neutral = IbCodec.joystickCommand(0f, 0f, 0f, 0f)
+        writeTransitionBatch(operation, listOf(neutral), timeLeftMillis) { outcome ->
+            when (outcome) {
+                is IbTransport.WriteResult.Written -> {
+                    continueTransition(operation, drained)
+                }
+
+                is IbTransport.WriteResult.NotWritten -> {
+                    when (outcome.noWrite) {
+                        IbTransport.WriteResult.NoWrite.QUEUE_FULL -> {
+                            // The TV may still hold non-neutral axes; do not claim the mode changed.
+                            settleTransition(operation, InputFailureReason.UNCONFIRMED, sessionLost = true)
+                        }
+
+                        else -> {
+                            settleTransition(operation, InputFailureReason.NOT_SENT, sessionLost = true)
+                        }
+                    }
+                }
+
+                is IbTransport.WriteResult.Failed -> {
+                    settleTransition(operation, InputFailureReason.UNCONFIRMED, sessionLost = true)
+                }
+            }
+        }
+    }
+
+    private fun continueTransition(
+        operation: Transition,
+        drained: InputSettlement?,
+    ) {
+        requireTurn()
+        if (transition !== operation) return
+        val isConfigurable = drained == null || drained.end == InputEnd.DRAINED
+        if (!isConfigurable) {
+            settleTransition(operation, drained?.failure, sessionLost = false)
+            return
+        }
+        val timeLeftMillis = operation.deadlineMillis - clock.nowMillis()
+        if (timeLeftMillis <= 0) {
+            settleTransition(operation, InputFailureReason.NOT_SENT, sessionLost = false)
+            return
+        }
+        val command = IbCodec.changeTypeCommand(operation.mode.ibModeValue())
+        writeTransitionBatch(operation, listOf(command), timeLeftMillis) { outcome ->
+            when (outcome) {
+                is IbTransport.WriteResult.Written -> {
+                    settleTransition(operation, drained?.failure, configuredMode = operation.mode)
+                }
+
+                is IbTransport.WriteResult.NotWritten -> {
+                    when (outcome.noWrite) {
+                        IbTransport.WriteResult.NoWrite.QUEUE_FULL -> {
+                            settleTransition(operation, InputFailureReason.BUSY)
+                        }
+
+                        else -> {
+                            settleTransition(operation, InputFailureReason.NOT_SENT, sessionLost = true)
+                        }
+                    }
+                }
+
+                is IbTransport.WriteResult.Failed -> {
+                    settleTransition(operation, InputFailureReason.UNCONFIRMED, sessionLost = true)
+                }
+            }
+        }
+    }
+
+    private fun settleTransition(
+        operation: Transition,
+        failure: InputFailureReason?,
+        sessionLost: Boolean = false,
+        configuredMode: RemoteMode? = null,
+    ) {
+        requireTurn()
+        if (transition !== operation) return
+        transition = null
+        if (configuredMode != null) {
+            publishedMode = configuredMode
+        } else if (!sessionLost) {
+            // The TV never changed type; fall back to publishing the old mode as the intent.
+            desiredMode = publishedMode
+        }
+        if (sessionLost) {
+            ibReady = false
+            val activeStream = stream
+            stream = null
+            activeStream?.abort()
+        }
+        if (failure == InputFailureReason.BUSY) notify(BUSY_TEXT)
+        onStateChanged()
+    }
+
+    /** Admits one transition batch and delivers its typed settlement back inside the turn. */
+    private fun writeTransitionBatch(
+        operation: Transition,
+        commands: List<IbCommand>,
+        timeoutMillis: Long,
+        settle: (IbTransport.WriteResult) -> Unit,
+    ) {
+        requireTurn()
+        when (val admission = writeIbBatch(operation.selectionId, commands)) {
+            IbBatchAdmission.Busy -> {
+                settle(IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL))
+            }
+
+            IbBatchAdmission.Unavailable -> {
+                settle(IbTransport.WriteResult.NotWritten("Unavailable", IbTransport.WriteResult.NoWrite.UNUSABLE))
+            }
+
+            is IbBatchAdmission.Accepted -> {
+                val handle = admission.handle
+                scope.launch {
+                    val outcome = awaitOutcome(handle, timeoutMillis)
+                    handle.release()
+                    control.turn {
+                        if (transition === operation && handle.sessionId == currentIbSessionId) {
+                            settle(outcome)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ continuous input
+
+    fun touchpadMove(
+        dx: Int,
+        dy: Int,
+        selectionId: Long,
+    ) {
+        requireTurn()
+        if (desiredMode != RemoteMode.TOUCHPAD) return
+        streamForContinuous(selectionId)?.submit(ContinuousSample.Pointer(dx, dy))
+    }
+
+    fun touchpadClick(selectionId: Long) {
+        requireTurn()
+        if (desiredMode != RemoteMode.TOUCHPAD) return
+        submitMouseClick(selectionId)
+    }
+
+    fun wheelMove(
+        dx: Int,
+        dy: Int,
+        selectionId: Long,
+    ) {
+        requireTurn()
+        if (desiredMode != RemoteMode.WHEEL) return
+        // The steering wheel drags the cursor opposite to the finger motion.
+        streamForContinuous(selectionId)?.submit(ContinuousSample.Pointer(-dx, -dy))
+    }
+
+    fun wheelClick(selectionId: Long) {
+        requireTurn()
+        if (desiredMode != RemoteMode.WHEEL) return
+        submitMouseClick(selectionId)
+    }
+
+    fun joystick(
+        axes: GamepadAxes,
+        release: Boolean,
+        selectionId: Long,
+    ) {
+        requireTurn()
+        if (desiredMode != RemoteMode.JOYSTICK) return
+        val activeStream = streamForContinuous(selectionId) ?: return
+        if (release) {
+            if (activeStream.release(axes) == InputAdmission.BUSY) notify(BUSY_TEXT)
+        } else {
+            activeStream.submit(ContinuousSample.Gamepad(axes))
+        }
+    }
+
+    private fun submitMouseClick(selectionId: Long) {
+        val activeStream = stream
+        if (activeStream != null) {
+            if (activeStream.click(MOUSE_LEFT_DOWN, MOUSE_LEFT_UP) == InputAdmission.BUSY) {
+                notify(BUSY_TEXT)
+            }
+            return
+        }
+        if (selectionId != currentSelectionId || !laneContext(selectionId).ibReady) return
+        when (val admission = writeIbBatch(selectionId, listOf(MOUSE_LEFT_DOWN, MOUSE_LEFT_UP))) {
+            is IbBatchAdmission.Accepted -> settleIbWrite(admission.handle)
+            IbBatchAdmission.Busy -> notify(BUSY_TEXT)
+            IbBatchAdmission.Unavailable -> Unit
+        }
+    }
+
+    private fun streamForContinuous(selectionId: Long): InputSession? {
+        requireTurn()
+        stream?.let { return it }
+        if (selectionId != currentSelectionId) return null
+        val context = laneContext(selectionId)
+        if (!context.ibReady) return null
+        val created =
+            InputSession(
+                scope = scope,
+                clock = clock,
+                control = control,
+                requireTurn = requireTurn,
+                selectionId = selectionId,
+                sessionId = context.ibSessionId,
+                writeIb = writeIbBatch,
+                isSessionCurrent = {
+                    selectionId == currentSelectionId && context.ibSessionId == currentIbSessionId
+                },
+                onStopped = { completed, settlement -> settleStream(completed, settlement) },
+            )
+        stream = created
+        return created
+    }
+
+    // ------------------------------------------------------------ keys
 
     private fun startRepeatJob(held: HeldKey) {
         // Anchor the first tick at press time: a coroutine launched on a queued dispatcher
@@ -200,19 +614,11 @@ internal class RcController(
         val spec = KeySpec.of(held.key)
         val context = laneContext(held.selectionId)
         if (isIbUsable(spec, context)) {
-            when (val admission = writeIb(held.selectionId, listOf(keyCommand(spec, pressed = true)))) {
-                is IbWriteAdmission.Accepted -> {
-                    held.ibDownSent = true
-                    settleIbWrite(admission.handle)
-                }
-
-                IbWriteAdmission.Busy -> {
-                    notify(BUSY_TEXT)
-                }
-
-                IbWriteAdmission.Unavailable -> {
-                    notify(UNAVAILABLE_TEXT)
-                }
+            held.downSequence++
+            when (val admission = writeIbBatch(held.selectionId, listOf(keyCommand(spec, pressed = true)))) {
+                is IbBatchAdmission.Accepted -> settleKeyDown(held, admission.handle)
+                IbBatchAdmission.Busy -> notify(BUSY_TEXT)
+                IbBatchAdmission.Unavailable -> notify(UNAVAILABLE_TEXT)
             }
             return
         }
@@ -242,22 +648,69 @@ internal class RcController(
         }
     }
 
-    private fun settleIbWrite(handle: IbWriterHandle) {
+    /** Sends the release half of a held IB key once a written down is known to have landed. */
+    private fun sendKeyUp(held: HeldKey) {
+        val spec = KeySpec.of(held.key)
+        when (val admission = writeIbBatch(held.selectionId, listOf(keyCommand(spec, pressed = false)))) {
+            is IbBatchAdmission.Accepted -> settleIbWrite(admission.handle)
+            IbBatchAdmission.Busy -> notify(BUSY_TEXT)
+            IbBatchAdmission.Unavailable -> Unit
+        }
+    }
+
+    /** Advances held-key state from the actual write outcome of one down batch. */
+    private fun settleKeyDown(
+        held: HeldKey,
+        handle: IbBatchHandle,
+    ) {
         scope.launch {
-            try {
-                val outcome = withTimeoutOrNull(WRITE_TIMEOUT_MS) { handle.result.await() }
-                if (outcome == null) {
-                    handle.revoke()
-                } else if (outcome is IbTransport.WriteResult.NotWritten &&
-                    outcome.noWrite == IbTransport.WriteResult.NoWrite.QUEUE_FULL
-                ) {
-                    control.turn { notify(BUSY_TEXT) }
+            val outcome = awaitOutcome(handle, WRITE_TIMEOUT_MS)
+            handle.release()
+            control.turn {
+                requireTurn()
+                if (held.cancelled) return@turn
+                when (outcome) {
+                    is IbTransport.WriteResult.Written -> {
+                        when {
+                            held.upSent -> {
+                                Unit
+                            }
+
+                            // This down preceded the up on the wire (FIFO).
+                            held.upRequested -> {
+                                held.upRequested = false
+                                held.upSent = true
+                                sendKeyUp(held)
+                            }
+
+                            else -> {
+                                held.ibDownSent = true
+                            }
+                        }
+                    }
+
+                    is IbTransport.WriteResult.NotWritten -> {
+                        if (outcome.noWrite == IbTransport.WriteResult.NoWrite.QUEUE_FULL) {
+                            notify(BUSY_TEXT)
+                        }
+                    }
+
+                    is IbTransport.WriteResult.Failed -> {
+                        Unit
+                    }
                 }
-            } catch (error: CancellationException) {
-                handle.revoke()
-                throw error
-            } finally {
-                handle.release()
+            }
+        }
+    }
+
+    private fun settleIbWrite(handle: IbBatchHandle) {
+        scope.launch {
+            val outcome = awaitOutcome(handle, WRITE_TIMEOUT_MS)
+            handle.release()
+            if (outcome is IbTransport.WriteResult.NotWritten &&
+                outcome.noWrite == IbTransport.WriteResult.NoWrite.QUEUE_FULL
+            ) {
+                control.turn { notify(BUSY_TEXT) }
             }
         }
     }
@@ -280,6 +733,41 @@ internal class RcController(
         }
     }
 
+    /** Awaits one batch with a bounded wait; a timeout revokes the batch and reports it unwritten. */
+    private suspend fun awaitOutcome(
+        handle: IbBatchHandle,
+        timeoutMillis: Long,
+    ): IbTransport.WriteResult =
+        try {
+            withTimeoutOrNull(timeoutMillis) { handle.result.await() } ?: run {
+                handle.revoke()
+                IbTransport.WriteResult.NotWritten("Timeout", IbTransport.WriteResult.NoWrite.UNUSABLE)
+            }
+        } catch (error: CancellationException) {
+            handle.revoke()
+            throw error
+        }
+
+    private fun cancelHeldKey() {
+        heldKey?.cancelled = true
+        heldKey = null
+        repeatJob?.cancel()
+        repeatJob = null
+    }
+
+    private fun resetInternal() {
+        cancelHeldKey()
+        powerConfirmationPending = false
+        desiredMode = RemoteMode.KEYPAD
+        publishedMode = RemoteMode.KEYPAD
+        ibReady = false
+        modeEpoch++
+        transition = null
+        val previousStream = stream
+        stream = null
+        previousStream?.abort()
+    }
+
     private fun keyCommand(
         spec: KeySpec,
         pressed: Boolean,
@@ -294,7 +782,8 @@ internal class RcController(
         const val IB_VERSION_GATE = 313
         const val LONG_PRESS_DELAY_MS = 500L
         const val REPEAT_INTERVAL_MS = 100L
-        const val WRITE_TIMEOUT_MS = 3000L
+        const val WRITE_TIMEOUT_MS = 3_000L
+        const val TRANSITION_TIMEOUT_MS = 3_000L
         const val UNAVAILABLE_TEXT = "未连接电视，按键未发送"
         const val BUSY_TEXT = "输入正忙，请稍后重试"
 
@@ -306,6 +795,12 @@ internal class RcController(
                 RemoteKey.RIGHT,
                 RemoteKey.VOLUME_DOWN,
                 RemoteKey.VOLUME_UP,
+            )
+
+        val IB_REQUIRED_TEXTS =
+            mapOf(
+                RemoteMode.JOYSTICK to "手柄需要 IB 通道",
+                RemoteMode.WHEEL to "方向盘需要 IB 通道",
             )
     }
 }
