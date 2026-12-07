@@ -156,22 +156,46 @@ class FakeHost(
         val reader = IdcCodec.FrameReader(socket.getInputStream())
         reader.readFrame() ?: return
         idcLoginGate?.await()
-        socket.getOutputStream().write(loginResponseFrame())
-        socket.getOutputStream().flush()
+        val output = socket.getOutputStream()
+        output.write(loginResponseFrame())
+        // Broadcast the scripted modules like a TV does right after login; ids are assigned
+        // in insertion order so VConn payloads can be attributed back to module names.
+        val moduleIds =
+            modules.toList().mapIndexed { index, moduleName -> moduleName to index + 1 }.toMap()
+        for ((moduleName, moduleId) in moduleIds) {
+            val json =
+                """{"m_name":${jsonString(moduleName)},"m_ver":1,"m_extprop":"","m_id":$moduleId,"isOnline":true}"""
+            output.write(
+                IdcCodec.encodeFrame(IdcConst.ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
+            )
+        }
+        output.flush()
         while (true) {
             val frame = reader.readFrame() ?: break
             if (frame.packetId == IdcConst.ID_HEARTBEAT) {
-                val output = socket.getOutputStream()
                 output.write(IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, frame.key, frame.body))
                 output.flush()
             } else {
-                recordIdcFrame(frame)
+                recordIdcFrame(frame, moduleIds, output)
             }
         }
     }
 
-    private fun recordIdcFrame(frame: IdcCodec.Frame) {
-        if (frame.packetId != IdcConst.ID_OPCMD_KEY || frame.body.size < 8) return
+    private fun recordIdcFrame(
+        frame: IdcCodec.Frame,
+        moduleIds: Map<String, Int>,
+        output: java.io.OutputStream,
+    ) {
+        when (frame.packetId) {
+            IdcConst.ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
+            IdcConst.ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds)
+            IdcConst.ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
+            else -> Unit
+        }
+    }
+
+    private fun recordIdcKeyFrame(frame: IdcCodec.Frame) {
+        if (frame.body.size < 8) return
         val body = ByteBuffer.wrap(frame.body)
         val keyCode = body.int
         val keyOp = body.int
@@ -183,6 +207,106 @@ class FakeHost(
                 else -> return
             }
         record(TvMessage.Key(Channel.IDC, keyCode, pressed))
+    }
+
+    private fun recordVConnDataFrame(
+        frame: IdcCodec.Frame,
+        moduleIds: Map<String, Int>,
+    ) {
+        val buffer = ByteBuffer.wrap(frame.body)
+        if (buffer.remaining() < 4) return
+        val headLength = buffer.int
+        if (headLength <= 0 || buffer.remaining() < headLength) return
+        val head = ByteArray(headLength)
+        buffer.get(head)
+        val headText = String(head, Charsets.UTF_8)
+        val moduleId =
+            Regex(""""mid":(\d+)""")
+                .find(headText)
+                ?.groupValues
+                ?.get(1)
+                ?.toIntOrNull()
+        val moduleName =
+            moduleIds.entries
+                .firstOrNull { it.value == moduleId }
+                ?.key ?: return
+        val payload = ByteArray(buffer.remaining())
+        buffer.get(payload)
+        record(TvMessage.ModulePayload(moduleName, String(payload, Charsets.UTF_8)))
+    }
+
+    private fun recordSysPropRequestFrame(
+        frame: IdcCodec.Frame,
+        output: java.io.OutputStream,
+    ) {
+        val requestIds = readLpStrings(frame.body)
+        if (requestIds.size < 2) return
+        val cmdReqId =
+            Regex(""""cmdReqID":(-?\d+)""")
+                .find(requestIds[0])
+                ?.groupValues
+                ?.get(1)
+                ?.toIntOrNull() ?: return
+        val keyMatch =
+            Regex(""""prop_key":"((?:\\.|[^"\\])*)"""")
+                .find(requestIds[1])
+        val key =
+            keyMatch
+                ?.groupValues
+                ?.get(1)
+                ?.let { unescapeJson(it) } ?: return
+        record(TvMessage.PropertyRequest(key))
+        if (!properties.containsKey(key)) return
+        val value = properties.remove(key) ?: return
+        val params = """{"prop_key":${jsonString(key)},"prop_val":${jsonString(value)}}"""
+        val body =
+            ByteBuffer.allocate(lpStringBody("""{"cmdReqID":$cmdReqId}""").size + lpStringBody(params).size)
+        body.put(lpStringBody("""{"cmdReqID":$cmdReqId}"""))
+        body.put(lpStringBody(params))
+        output.write(IdcCodec.encodeFrame(IdcConst.ID_CMD_SYSPROP_RESP, ACCEPTANCE_CONN_KEY, body.array()))
+        output.flush()
+    }
+
+    private fun lpStringBody(value: String): ByteArray {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        val body = ByteBuffer.allocate(4 + bytes.size)
+        body.putInt(bytes.size)
+        body.put(bytes)
+        return body.array()
+    }
+
+    private fun readLpStrings(body: ByteArray): List<String> {
+        val buffer = ByteBuffer.wrap(body)
+        val values = mutableListOf<String>()
+        while (buffer.remaining() >= 4) {
+            val length = buffer.int
+            if (length <= 0 || buffer.remaining() < length) break
+            val bytes = ByteArray(length)
+            buffer.get(bytes)
+            values += String(bytes, Charsets.UTF_8)
+        }
+        return values
+    }
+
+    private fun unescapeJson(value: String): String {
+        val result = StringBuilder()
+        var index = 0
+        while (index < value.length) {
+            val char = value[index]
+            if (char == '\\' && index + 1 < value.length) {
+                when (val escaped = value[index + 1]) {
+                    'n' -> result.append('\n')
+                    'r' -> result.append('\r')
+                    't' -> result.append('\t')
+                    else -> result.append(escaped)
+                }
+                index += 2
+            } else {
+                result.append(char)
+                index++
+            }
+        }
+        return result.toString()
     }
 
     // --- Scripted IB server on loopback --------------------------------------

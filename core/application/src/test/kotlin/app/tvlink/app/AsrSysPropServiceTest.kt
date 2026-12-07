@@ -1,0 +1,619 @@
+package app.tvlink.app
+
+import app.tvlink.link.ControlAccess
+import app.tvlink.link.IdcInboundEvent
+import app.tvlink.link.IdcInboundObserver
+import app.tvlink.link.IdcModuleRef
+import app.tvlink.link.MonotonicClock
+import app.tvlink.protocol.IdcConst
+import app.tvlink.protocol.IdcTransport
+import java.nio.ByteBuffer
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+
+/**
+ * ASR text sessions and system-property queries: full frame sequence and gaps, escaped
+ * 64 KiB bound, single flight, timeout compensation, reply matching by session and
+ * `cmdReqID`, and stale-result discard (依据 spec S9/S13 与 inventory 3.6).
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class AsrSysPropServiceTest {
+    private class FakeHandle : PendingIdcWrite {
+        val outcome = CompletableDeferred<IdcTransport.WriteResult>()
+        override val result = outcome
+        var revoked = false
+        var released = false
+
+        override fun revoke() {
+            revoked = true
+        }
+
+        override fun release() {
+            released = true
+        }
+
+        fun completeWritten() {
+            outcome.complete(IdcTransport.WriteResult.Written(0))
+        }
+
+        fun completeNotWritten(reason: String = "QueueFull") {
+            outcome.complete(IdcTransport.WriteResult.NotWritten(reason))
+        }
+    }
+
+    private class FakeModuleWriter {
+        var autoComplete = true
+        val payloads = mutableListOf<String>()
+        val calls = mutableListOf<Triple<Long, Long, IdcModuleRef>>()
+        val handles = mutableListOf<FakeHandle>()
+
+        fun write(
+            selectionId: Long,
+            idcSessionId: Long,
+            module: IdcModuleRef,
+            payload: ByteArray,
+        ): PendingIdcAdmission {
+            calls += Triple(selectionId, idcSessionId, module)
+            payloads += String(payload, Charsets.UTF_8)
+            val handle = FakeHandle()
+            if (autoComplete) handle.completeWritten()
+            handles += handle
+            return PendingIdcAdmission.Accepted(handle)
+        }
+    }
+
+    private class FakeCommandWriter {
+        var autoOutcome: IdcTransport.WriteResult? = IdcTransport.WriteResult.Written(0)
+        val packetIds = mutableListOf<Int>()
+        val calls = mutableListOf<Pair<Long, Long>>()
+        val bodies = mutableListOf<ByteArray>()
+        val handles = mutableListOf<FakeHandle>()
+
+        fun write(
+            selectionId: Long,
+            idcSessionId: Long,
+            packetId: Int,
+            body: ByteArray,
+        ): PendingIdcAdmission {
+            calls += selectionId to idcSessionId
+            packetIds += packetId
+            bodies += body.copyOf()
+            val handle = FakeHandle()
+            autoOutcome?.let { handle.outcome.complete(it) }
+            handles += handle
+            return PendingIdcAdmission.Accepted(handle)
+        }
+    }
+
+    private class TestClock(
+        private val scope: TestScope,
+    ) : MonotonicClock {
+        override fun nowMillis(): Long = scope.testScheduler.currentTime
+
+        override suspend fun sleep(millis: Long) = delay(millis)
+    }
+
+    private class Fixture(
+        scope: TestScope,
+    ) {
+        val moduleWriter = FakeModuleWriter()
+        val commandWriter = FakeCommandWriter()
+        val notices = mutableListOf<String>()
+        val observers = mutableListOf<IdcInboundObserver>()
+
+        private val immediateControl =
+            object : ControlAccess {
+                override fun <T> turn(block: () -> T): T = block()
+            }
+
+        private val observeInbound: (IdcInboundObserver) -> AutoCloseable = { observer ->
+            observers += observer
+            AutoCloseable { observers.remove(observer) }
+        }
+
+        val asr =
+            AsrTextService(
+                scope = scope.backgroundScope,
+                clock = TestClock(scope),
+                control = immediateControl,
+                requireTurn = {},
+                observeInbound = observeInbound,
+                writeModule = moduleWriter::write,
+                notify = { notices += it },
+            )
+        val sysProp =
+            SysPropService(
+                scope = scope.backgroundScope,
+                clock = TestClock(scope),
+                control = immediateControl,
+                requireTurn = {},
+                observeInbound = observeInbound,
+                writeFrame = commandWriter::write,
+                notify = { notices += it },
+            )
+
+        fun connected(
+            selectionId: Long = SELECTION_ID,
+            idcSessionId: Long = IDC_SESSION_ID,
+        ) {
+            asr.onSelectionState(selectionId, idcSessionId, connected = true)
+            sysProp.onSelectionState(selectionId, idcSessionId, connected = true)
+        }
+
+        fun emit(event: IdcInboundEvent) {
+            observers.toList().forEach { it.onEvent(event) }
+        }
+
+        fun onlineModule(ref: IdcModuleRef = MODULE_REF) {
+            emit(IdcInboundEvent.ModuleOnline(ref))
+        }
+    }
+
+    // ------------------------------------------------------------------ ASR frames
+
+    @Test
+    fun streamingJsonMatchesTheDecompiledPacket() {
+        assertEquals(
+            """{"asr_name":"com.yunos.tv.asr:etao","asr_data":{"pk_type":"asr_streaming",""" +
+                """"pk_content":{"result_code":0,"device":"TVLink","question":"打开优酷","finish":"true"}}}""",
+            AsrTextService.streamingJson("打开优酷"),
+        )
+        assertEquals(
+            """{"asr_name":"com.yunos.tv.asr:etao","asr_data":{"pk_type":"record_start","pk_content":{}}}""",
+            AsrTextService.simpleJson("record_start"),
+        )
+        assertTrue(AsrTextService.streamingJson("say \"hi\"").contains(""""question":"say \"hi\"""""))
+    }
+
+    @Test
+    fun fullSessionIsSentWith150msGapsAndReportedWritten() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            assertEquals(1, fixture.moduleWriter.payloads.size)
+            advanceTimeBy(149)
+            runCurrent()
+            assertEquals(1, fixture.moduleWriter.payloads.size)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(2, fixture.moduleWriter.payloads.size)
+            advanceTimeBy(149)
+            runCurrent()
+            assertEquals(2, fixture.moduleWriter.payloads.size)
+            advanceTimeBy(1)
+            runCurrent()
+
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[0].contains("\"pk_type\":\"record_start\""))
+            assertTrue(fixture.moduleWriter.payloads[1].contains("\"pk_type\":\"asr_streaming\""))
+            assertTrue(fixture.moduleWriter.payloads[1].contains("\"question\":\"打开优酷\""))
+            assertTrue(fixture.moduleWriter.payloads[1].contains("\"finish\":\"true\""))
+            assertTrue(fixture.moduleWriter.payloads[1].contains("\"result_code\":0"))
+            assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
+            assertEquals(listOf("语音指令已写出，电视执行未确认"), fixture.notices)
+        }
+
+    @Test
+    fun blankAndEscapedOversizedTextAreRejectedWithoutWriting() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("   ", SELECTION_ID)
+            fixture.asr.send("\u0000".repeat(16_384), SELECTION_ID)
+            runCurrent()
+
+            assertEquals(listOf("语音指令为空或过长", "语音指令为空或过长"), fixture.notices)
+            assertTrue(fixture.moduleWriter.payloads.isEmpty())
+        }
+
+    @Test
+    fun escapedFrameExactlyAtTheLimitIsSentAndOneByteOverIsRejected() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.onlineModule()
+            val overhead = AsrTextService.streamingJson("").toByteArray(Charsets.UTF_8).size
+            val atLimit = "a".repeat(IdcConst.MAX_VCONN_PAYLOAD_BYTES - overhead)
+
+            fixture.asr.send(atLimit, SELECTION_ID)
+            runCurrent()
+            advanceTimeBy(300)
+            runCurrent()
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+
+            fixture.asr.send(atLimit + "a", SELECTION_ID)
+            runCurrent()
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertEquals("语音指令为空或过长", fixture.notices.last())
+        }
+
+    @Test
+    fun offlineModuleIsReportedUnavailableAndStaleModuleEventsAreIgnored() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.onlineModule(MODULE_REF.copy(idcSessionId = 999L))
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+
+            assertEquals(
+                listOf("当前电视的语音模块不可用", "当前电视的语音模块不可用"),
+                fixture.notices,
+            )
+            assertTrue(fixture.moduleWriter.payloads.isEmpty())
+        }
+
+    @Test
+    fun secondCommandWhileSendingIsBusy() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("第一条", SELECTION_ID)
+            runCurrent()
+            fixture.asr.send("第二条", SELECTION_ID)
+            runCurrent()
+
+            assertEquals(listOf("上一条语音指令仍在发送"), fixture.notices)
+            assertEquals(1, fixture.moduleWriter.payloads.size)
+
+            fixture.moduleWriter.handles.forEach { it.completeWritten() }
+            advanceTimeBy(300)
+            runCurrent()
+        }
+
+    @Test
+    fun timeoutDuringStreamingCompensatesWithOneRecordStop() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            fixture.moduleWriter.handles[0].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            assertEquals(2, fixture.moduleWriter.payloads.size)
+
+            advanceTimeBy(5_000)
+            runCurrent()
+
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
+            assertTrue(fixture.moduleWriter.handles[1].revoked)
+            fixture.moduleWriter.handles[2].completeWritten()
+            runCurrent()
+            assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+        }
+
+    @Test
+    fun deadlineCrossedDuringTheLastGapStillCompensatesWithRecordStop() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            fixture.moduleWriter.handles[0].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            advanceTimeBy(4_750)
+            fixture.moduleWriter.handles[1].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
+            fixture.moduleWriter.handles[2].completeWritten()
+            runCurrent()
+            assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+        }
+
+    @Test
+    fun stopWithheldUntilTimeoutTriggersOneBoundedCompensatingRecordStop() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            fixture.moduleWriter.handles[0].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            fixture.moduleWriter.handles[1].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
+
+            // Withhold the final stop past the 5s session deadline: it is revoked
+            // without ever completing, and exactly one compensating stop follows.
+            advanceTimeBy(4_700)
+            runCurrent()
+            assertTrue(fixture.moduleWriter.handles[2].revoked)
+            assertEquals(4, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[3].contains("\"pk_type\":\"record_stop\""))
+
+            // Withhold the compensation too: its 1s bound ends the operation
+            // unconfirmed instead of pinning single-flight, with no further stop.
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertEquals(4, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.handles[3].revoked)
+            assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            assertEquals(5, fixture.moduleWriter.payloads.size)
+            assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+        }
+
+    @Test
+    fun moduleGoingOfflineMidSendSuppressesTheReport() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            fixture.moduleWriter.handles[0].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+
+            fixture.emit(IdcInboundEvent.ModuleOffline(MODULE_REF))
+            runCurrent()
+
+            assertTrue(fixture.moduleWriter.handles[1].revoked)
+            assertTrue(fixture.notices.isEmpty(), "offline operation must not report: ${fixture.notices}")
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            assertEquals(listOf("当前电视的语音模块不可用"), fixture.notices)
+        }
+
+    @Test
+    fun downstreamModulePayloadsAreDiscarded() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.emit(IdcInboundEvent.ModulePayload(MODULE_REF, """{"asr_language":"mandarin"}""".toByteArray()))
+
+            assertTrue(fixture.notices.isEmpty())
+            assertTrue(fixture.moduleWriter.payloads.isEmpty())
+        }
+
+    // ------------------------------------------------------------------ SysProp
+
+    @Test
+    fun propertyQueryReturnsTheTVValueUnderTheRequestedKey() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+
+            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            runCurrent()
+
+            assertEquals(listOf(IdcConst.ID_CMD_SYSPROP_REQ), fixture.commandWriter.packetIds)
+            val request = lpStringsOf(fixture.commandWriter.bodies.single())
+            assertEquals("""{"cmdReqID":1}""", request[0])
+            assertTrue(request[1].contains("\"prop_key\":\"ro.product.model\""), request[1])
+            assertNull(fixture.sysProp.result)
+
+            fixture.emit(sysPropResponseEvent(cmdReqId = 999, key = "ro.product.model", value = "WRONG"))
+            runCurrent()
+            assertNull(fixture.sysProp.result)
+
+            // The echoed key is not trusted; the value is published under the requested key.
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "some.other.key", value = "M638_ALI"))
+            runCurrent()
+            assertEquals(PropertyResult.Value("ro.product.model", "M638_ALI"), fixture.sysProp.result)
+        }
+
+    @Test
+    fun emptyPropertyValueIsPublishedAsEmpty() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+
+            fixture.sysProp.query("ro.empty", SELECTION_ID)
+            runCurrent()
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.empty", value = ""))
+            runCurrent()
+
+            assertEquals(PropertyResult.Value("ro.empty", ""), fixture.sysProp.result)
+        }
+
+    @Test
+    fun propertyQueryTimesOutAsUnconfirmedAndRevokesTheWrite() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+
+            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            runCurrent()
+            advanceTimeBy(5_000)
+            runCurrent()
+
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+            val writeHandle = fixture.commandWriter.handles.single()
+            assertTrue(writeHandle.revoked)
+        }
+
+    @Test
+    fun invalidPropertyKeysAreRejectedLocally() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val invalidKeys = listOf("", " ", "a".repeat(1_025), "a\u0000b", "é".repeat(513))
+
+            invalidKeys.forEach { fixture.sysProp.query(it, SELECTION_ID) }
+            runCurrent()
+
+            assertEquals(List(invalidKeys.size) { "属性键无效" }, fixture.notices)
+            assertTrue(fixture.commandWriter.bodies.isEmpty())
+            assertNull(fixture.sysProp.result)
+        }
+
+    @Test
+    fun secondPropertyQueryWhilePendingIsBusyAndIdsIncreaseMonotonically() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.commandWriter.autoOutcome = null
+            fixture.connected()
+
+            fixture.sysProp.query("ro.one", SELECTION_ID)
+            runCurrent()
+            fixture.sysProp.query("ro.two", SELECTION_ID)
+            runCurrent()
+            assertEquals(listOf("上一次属性查询仍在进行"), fixture.notices)
+            assertEquals(1, fixture.commandWriter.bodies.size)
+
+            fixture.commandWriter.handles[0].completeWritten()
+            runCurrent()
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.one", value = "one"))
+            runCurrent()
+            assertEquals(PropertyResult.Value("ro.one", "one"), fixture.sysProp.result)
+
+            fixture.sysProp.query("ro.two", SELECTION_ID)
+            runCurrent()
+            assertEquals(2, fixture.commandWriter.bodies.size)
+            assertEquals("""{"cmdReqID":2}""", lpStringsOf(fixture.commandWriter.bodies[1])[0])
+        }
+
+    @Test
+    fun staleSessionRepliesAreDiscardedAfterAReconnect() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+
+            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            runCurrent()
+            fixture.emit(
+                sysPropResponseEvent(cmdReqId = 1, key = "ro.product.model", value = "STALE", idcSessionId = 999L),
+            )
+            runCurrent()
+            assertNull(fixture.sysProp.result)
+
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+        }
+
+    @Test
+    fun sessionChangeCancelsThePendingQueryAndClearsTheResult() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+
+            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            runCurrent()
+            fixture.sysProp.onSelectionState(SELECTION_ID, IDC_SESSION_ID + 1, connected = true)
+            runCurrent()
+
+            assertNull(fixture.sysProp.result)
+            val writeHandle = fixture.commandWriter.handles.single()
+            assertTrue(writeHandle.revoked)
+
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.product.model", value = "LATE"))
+            runCurrent()
+            assertNull(fixture.sysProp.result)
+        }
+
+    @Test
+    fun failedPropertyWriteIsPublishedUnconfirmed() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.commandWriter.autoOutcome = IdcTransport.WriteResult.NotWritten("QueueFull")
+            fixture.connected()
+
+            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            runCurrent()
+
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+        }
+
+    private fun sysPropResponseEvent(
+        cmdReqId: Int,
+        key: String,
+        value: String,
+        idcSessionId: Long = IDC_SESSION_ID,
+    ): IdcInboundEvent.Command {
+        val params = """{"prop_key":"$key","prop_val":"$value"}"""
+        val body =
+            ByteBuffer.allocate(lpStringBody("""{"cmdReqID":$cmdReqId}""").size + lpStringBody(params).size)
+        body.put(lpStringBody("""{"cmdReqID":$cmdReqId}"""))
+        body.put(lpStringBody(params))
+        return IdcInboundEvent.Command(
+            selectionId = SELECTION_ID,
+            idcSessionId = idcSessionId,
+            packetId = IdcConst.ID_CMD_SYSPROP_RESP,
+            body = body.array(),
+        )
+    }
+
+    private companion object {
+        const val SELECTION_ID = 1L
+        const val IDC_SESSION_ID = 10L
+        val MODULE_REF =
+            IdcModuleRef(
+                selectionId = SELECTION_ID,
+                idcSessionId = IDC_SESSION_ID,
+                moduleId = 7,
+                instanceId = 1L,
+                name = AsrTextService.MODULE_NAME,
+            )
+    }
+}
+
+private fun lpStringBody(value: String): ByteArray {
+    val bytes = value.toByteArray(Charsets.UTF_8)
+    val body = ByteBuffer.allocate(4 + bytes.size)
+    body.putInt(bytes.size)
+    body.put(bytes)
+    return body.array()
+}
+
+private fun lpStringsOf(body: ByteArray): List<String> {
+    val buffer = ByteBuffer.wrap(body)
+    val values = mutableListOf<String>()
+    while (buffer.hasRemaining()) {
+        val length = buffer.int
+        val bytes = ByteArray(length)
+        buffer.get(bytes)
+        values += String(bytes, Charsets.UTF_8)
+    }
+    return values
+}

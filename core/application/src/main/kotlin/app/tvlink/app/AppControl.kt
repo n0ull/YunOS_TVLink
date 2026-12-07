@@ -6,6 +6,8 @@ import app.tvlink.link.DeviceSelection
 import app.tvlink.link.DiscoveredDevice
 import app.tvlink.link.DiscoveredSource
 import app.tvlink.link.Discovery
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.LaneFailure
 import app.tvlink.link.LanePhase
 import app.tvlink.link.RetryOutcome
@@ -22,12 +24,30 @@ import kotlinx.coroutines.launch
 
 fun createApp(services: PlatformServices): TvLinkApp = AppControl(services)
 
+/** Adapts DeviceLink's IDC frame admission to the pending-write port the services consume. */
+private class DevicePendingIdcWrite(
+    private val handle: IdcFrameWriterHandle,
+) : PendingIdcWrite {
+    override val result get() = handle.result
+
+    override fun revoke() = handle.revoke()
+
+    override fun release() = handle.release()
+}
+
+private fun adaptIdcAdmission(admission: IdcFrameAdmission): PendingIdcAdmission =
+    when (admission) {
+        is IdcFrameAdmission.Accepted -> PendingIdcAdmission.Accepted(DevicePendingIdcWrite(admission.handle))
+        IdcFrameAdmission.Unavailable -> PendingIdcAdmission.Unavailable
+    }
+
 /**
  * Serial application turn over DeviceLink state.
  *
  * Applies selection, discovery and history results in the same turn that publishes the
  * snapshot, with one close deadline shared by their owners.
  */
+@Suppress("LargeClass") // 串行回合是全部领域所有者的装配与生命周期协调点，按架构归属集中于此。
 internal class AppControl(
     private val services: PlatformServices,
 ) : TvLinkApp {
@@ -39,6 +59,31 @@ internal class AppControl(
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
     private val selection = DeviceSelection(services.ports, services.clock, retryScope = scope)
     private val noticeQueue = NoticeQueue()
+    private val asrText =
+        AsrTextService(
+            scope = scope,
+            clock = services.clock,
+            control = controlLoop,
+            requireTurn = { controlLoop.requireTurn() },
+            observeInbound = selection::observeIdcInbound,
+            writeModule = { selectionId, idcSessionId, module, payload ->
+                adaptIdcAdmission(selection.writeIdcModule(selectionId, idcSessionId, module, payload))
+            },
+            notify = { text -> addNotice(text) },
+        )
+    private val sysProp =
+        SysPropService(
+            scope = scope,
+            clock = services.clock,
+            control = controlLoop,
+            requireTurn = { controlLoop.requireTurn() },
+            observeInbound = selection::observeIdcInbound,
+            writeFrame = { selectionId, idcSessionId, packetId, body ->
+                adaptIdcAdmission(selection.writeIdcFrame(selectionId, idcSessionId, packetId, body))
+            },
+            notify = { text -> addNotice(text) },
+            onStateChanged = { syncPropertyView() },
+        )
     private val history =
         HistoryStore(
             control = controlLoop,
@@ -338,7 +383,12 @@ internal class AppControl(
         }
     }
 
-    override fun textCommand(text: String) = Unit
+    override fun textCommand(text: String) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            asrText.send(text, mutableState.value.idc.selectionId)
+        }
+    }
 
     override fun pickMedia(kind: MediaKind) = Unit
 
@@ -369,7 +419,22 @@ internal class AppControl(
 
     override fun dismissInstallDialog() = Unit
 
-    override fun queryProperty(key: String) = Unit
+    override fun queryProperty(key: String) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            sysProp.query(key, mutableState.value.idc.selectionId)
+            syncPropertyView()
+        }
+    }
+
+    /** Publishes the system-property result owned by SysPropService; runs only in the turn. */
+    private fun syncPropertyView() {
+        controlLoop.requireTurn()
+        val property = sysProp.result
+        if (mutableState.value.property != property) {
+            mutableState.value = mutableState.value.copy(property = property)
+        }
+    }
 
     override suspend fun close(): CloseReport {
         val report =
@@ -384,6 +449,8 @@ internal class AppControl(
         isClosed = true
         selection.beginClose(deadlineMillis)
         remote.reset()
+        asrText.reset()
+        sysProp.reset()
         mutableState.value = mutableState.value.copy(closing = true)
         val historyDone = history.beginClose(deadlineMillis)
         val deferred = CompletableDeferred<CloseReport>()
@@ -478,6 +545,7 @@ internal class AppControl(
                 idc = ChannelView(selectionId = settled.selectionId),
                 ib = ChannelView(selectionId = settled.selectionId),
                 remote = buildRemoteView(),
+                property = sysProp.result,
                 settings = SettingsView(appVersion = current.settings.appVersion),
             )
     }
@@ -535,6 +603,16 @@ internal class AppControl(
             ibSessionId = settled.ibSessionId,
             ibConnected = settled.ibPhase == LanePhase.CONNECTED,
         )
+        asrText.onSelectionState(
+            selectionId = settled.selectionId,
+            idcSessionId = settled.idcSessionId,
+            connected = settled.phase == LanePhase.CONNECTED,
+        )
+        sysProp.onSelectionState(
+            selectionId = settled.selectionId,
+            idcSessionId = settled.idcSessionId,
+            connected = settled.phase == LanePhase.CONNECTED,
+        )
         notifyExhaustedLanes(settled, current, isSelectionChanged)
         val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
         val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
@@ -549,6 +627,7 @@ internal class AppControl(
                 idc = settled.phase.toChannelView(settled.retryAtMillis, settled.failure, settled.selectionId),
                 ib = settled.ibPhase.toChannelView(settled.ibRetryAtMillis, settled.ibFailure, settled.selectionId),
                 remote = remoteView,
+                property = sysProp.result,
                 history = history.record,
                 notices = noticeQueue.snapshot(),
                 settings =

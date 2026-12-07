@@ -3,6 +3,7 @@ package app.tvlink.protocol
 import java.io.DataInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -22,6 +23,15 @@ object IdcConst {
     const val ID_LOGIN_RESP = 10100
     const val ID_HEARTBEAT = 10200
     const val ID_OPCMD_KEY = 10500
+    const val ID_MODULE_AVAILABILITY = 20000
+    const val ID_VCONN_DATA = 20100
+    const val ID_VCONN_SYN = 20200
+    const val ID_VCONN_FIN = 20300
+    const val ID_CMD_SYSPROP_REQ = 21100
+    const val ID_CMD_SYSPROP_RESP = 21200
+
+    /** Largest payload one VConn data frame may carry; larger payloads are never written. */
+    const val MAX_VCONN_PAYLOAD_BYTES = 65_536
 
     /** OpCmd_Key operations: the fallback path only ever sends click, never down/up pairs. */
     const val KEY_OP_CLICK = 0
@@ -31,6 +41,32 @@ object IdcConst {
 
 /** Login type ordinal goes on the wire; NORMAL and DETECT are the only values this client sends. */
 enum class IdcLoginType { UNKNOWN, NORMAL, DETECT, QRCODE }
+
+/**
+ * One module broadcast. [name] and [category] are already split when the wire `m_name`
+ * was a complete `{"name","category"}` object; a bare name (colon included) stays whole.
+ */
+data class ModuleAvailability(
+    val moduleId: Int,
+    val name: String,
+    val category: String = "",
+    val version: Int = 0,
+    val extProp: String = "",
+    val online: Boolean,
+)
+
+/** One decoded VConn data payload for [moduleId]; packet framing has already been removed. */
+class VConnData(
+    val moduleId: Int,
+    val payload: ByteArray,
+)
+
+/** Decoded system-property response; [cmdReqId] is null when the reply carries no positive id. */
+data class SysPropResponse(
+    val cmdReqId: Int?,
+    val propKey: String,
+    val propValue: String,
+)
 
 data class LoginResponse(
     val ver: Int = 0,
@@ -96,6 +132,83 @@ object IdcCodec {
         body.putInt(keyCode)
         body.putInt(keyOp)
         return body.array()
+    }
+
+    /** VConnSyn body: a single LPString `{"mid":N}` naming the module to open. */
+    fun encodeVConnSynBody(moduleId: Int): ByteArray = encodeVConnModuleBody(moduleId)
+
+    /** VConnData body: LPString `{"mid":N}` followed by the raw module payload. */
+    fun encodeVConnDataBody(
+        moduleId: Int,
+        payload: ByteArray,
+    ): ByteArray {
+        val head = encodeVConnModuleBody(moduleId)
+        return head + payload
+    }
+
+    /** Module id of a VConnSyn/VConnFin body, or null when the body does not carry one. */
+    fun decodeVConnModuleIdBody(body: ByteArray): Int? {
+        val buf = ByteBuffer.wrap(body)
+        if (!buf.hasRemaining()) return null
+        return parseJsonObject(buf.getLPString()).intOrNull("mid")
+    }
+
+    /** VConnData body decoded into its target module and payload; truncated bodies throw. */
+    fun decodeVConnDataBody(body: ByteArray): VConnData {
+        val buf = ByteBuffer.wrap(body)
+        val moduleId = parseJsonObject(buf.getLPString()).int("mid")
+        val payload = ByteArray(buf.remaining())
+        buf.get(payload)
+        return VConnData(moduleId, payload)
+    }
+
+    /**
+     * ModuleAvailability body: one LPString JSON object. `m_name` is split into name and
+     * category only when it is a complete JSON object with both string fields; a bare
+     * name containing a colon is never split.
+     */
+    fun decodeModuleAvailability(body: ByteArray): ModuleAvailability {
+        val buf = ByteBuffer.wrap(body)
+        val fields = parseJsonObject(buf.getLPString())
+        val rawName = fields.text("m_name")
+        val split = splitModuleName(rawName)
+        return ModuleAvailability(
+            moduleId = fields.int("m_id"),
+            name = split.first,
+            category = split.second,
+            version = fields.int("m_ver"),
+            extProp = fields.text("m_extprop"),
+            online = fields.bool("isOnline"),
+        )
+    }
+
+    /**
+     * Cmd_SysProp request body (CmdReqBase): LPString `{"cmdReqID":N}` then LPString
+     * `{"is_get_prop":true,"prop_key":K,"prop_val":""}`. This codec only ever reads.
+     */
+    fun encodeSysPropRequestBody(
+        propKey: String,
+        cmdReqId: Int,
+    ): ByteArray {
+        val request = """{"cmdReqID":$cmdReqId}"""
+        val params =
+            """{"is_get_prop":true,"prop_key":"${jsonEscape(propKey)}","prop_val":""}"""
+        val body = ByteBuffer.allocate(lpStringSize(request) + lpStringSize(params))
+        body.putLPString(request)
+        body.putLPString(params)
+        return body.array()
+    }
+
+    /** Cmd_SysProp response body: LPString `{"cmdReqID":N}` then LPString properties; no dummy segment. */
+    fun decodeSysPropResponseBody(body: ByteArray): SysPropResponse {
+        val buf = ByteBuffer.wrap(body)
+        val cmdReqId = parseJsonObject(buf.getLPString()).int("cmdReqID").takeIf { it > 0 }
+        val fields = parseJsonObject(buf.getLPString())
+        return SysPropResponse(
+            cmdReqId = cmdReqId,
+            propKey = fields.text("prop_key"),
+            propValue = fields.text("prop_val"),
+        )
     }
 
     fun decodeLoginResponse(body: ByteArray): LoginResponse {
@@ -183,6 +296,13 @@ object IdcCodec {
         return bytes
     }
 
+    private fun encodeVConnModuleBody(moduleId: Int): ByteArray {
+        val head = """{"mid":$moduleId}"""
+        val body = ByteBuffer.allocate(lpStringSize(head))
+        body.putLPString(head)
+        return body.array()
+    }
+
     private fun lpStringSize(value: String): Int = 4 + value.toByteArray(Charsets.UTF_8).size
 
     private val json = Json { isLenient = true }
@@ -195,7 +315,45 @@ object IdcCodec {
             JsonObject(emptyMap())
         }
 
+    private fun splitModuleName(rawName: String): Pair<String, String> {
+        val fields =
+            try {
+                json.parseToJsonElement(rawName) as? JsonObject
+            } catch (_: Exception) {
+                null
+            } ?: return rawName to ""
+        val name = fields["name"] as? JsonPrimitive
+        val category = fields["category"] as? JsonPrimitive
+        val isCompleteKey = name?.isString == true && category?.isString == true
+        return if (isCompleteKey) {
+            checkNotNull(name).contentOrNull.orEmpty() to checkNotNull(category).contentOrNull.orEmpty()
+        } else {
+            rawName to ""
+        }
+    }
+
+    private fun jsonEscape(value: String): String =
+        buildString(value.length + 8) {
+            for (char in value) {
+                when (char) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (char < ' ') append("\\u%04x".format(Locale.ROOT, char.code)) else append(char)
+                }
+            }
+        }
+
     private fun JsonObject.text(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+    private fun JsonObject.int(key: String): Int = intOrNull(key) ?: 0
+
+    private fun JsonObject.intOrNull(key: String): Int? = (this[key] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+
+    private fun JsonObject.bool(key: String): Boolean =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.toBoolean() ?: false
 
     private fun JsonObject.stringArray(key: String): List<String> {
         val array = this[key] as? kotlinx.serialization.json.JsonArray ?: return emptyList()

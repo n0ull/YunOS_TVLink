@@ -83,6 +83,7 @@
 - **模块**包括经 `DeviceSelection` 使用 IDC 的 TextCommand 和 SystemProperties，以及 Host 的文本指令弹窗与设置页属性卡。
 - **隐藏知识**：ASR 模块全名 `com.yunos.tv.asr:etao`；完整会话帧与 150ms；`finish="true"`、`result_code=0`；转义后 64 KiB 上限；超时补发 `record_stop`；SysProp 键校验；单飞 5 秒；`cmdReqID` 与会话匹配。
 - **完成标准**：S9、S13 的全部测试通过。只需 IDC 的用例显式使用 `ib = false`；需要双通道的用例注明前置切片 3。
+- **状态** [x] 完成。S9 的 4 项、S13 的 3 项通过，S1–S8/S14/S15/S16 回归通过（定向验收 69 项；全量 88 项中 18 项为 S10–S12 后续切片的既有失败）。Protocol 补齐 ModuleAvailability、VConn 与 SysProp 请求/应答编解码，Transport 新增多帧 FIFO 任务；DeviceLink 引入 IDC 会话标识、模块实例注册（重复广播复用同实例、替换先离线后上线、`VConnFin` 与离线移除、目录 64 与元数据 2048 上限故障会话）和入站观察者分发（回合内同步投递、4 帧全局额度处理或丢弃后归还、耗尽故障会话），模块首写在同一 FIFO 任务内先 SYN 再 DATA 且 SYN 只写一次（被撤销而未写出时不消费 SYN 声明）。TextCommand 落地完整会话（150ms 间隔、`finish="true"`、`result_code=0`、转义后 64 KiB 上限、单飞、未写出 `record_stop` 时（含末帧自身超时）有界补发一次 `record_stop`、下行 payload 立即丢弃），SystemProperties 落地键校验（空白/字符/UTF-8/NUL）、单飞 5 秒与跨会话单调 `cmdReqID`（按选台＋会话＋ID 匹配应答、不信回显键，结果发布到快照）。Host 提供文本指令弹窗与设置页属性卡（空值 `(空)`、未确认提示）。验收回环电视补模块广播、VConn 记录与属性应答，S9 首帧与 S13 成功两处改为确定性等待真实 I/O 结果。受影响模块单测、5 模块 ktlint/detekt、`checkTargetArchitecture` 与 APK 组装通过。
 - **前置**：切片 2。
 
 ### 切片 7：S11 截屏

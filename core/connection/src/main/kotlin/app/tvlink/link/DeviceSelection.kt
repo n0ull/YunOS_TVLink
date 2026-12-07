@@ -6,8 +6,10 @@ import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
 import app.tvlink.protocol.IdcLoginType
 import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.ModuleAvailability
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -35,6 +37,7 @@ enum class RetryOutcome { STARTED, BUSY, STALE, ALREADY_CONNECTED }
  * A first connection failure waits for a manual retry. An established session that drops
  * gets two recovery attempts with the same schedule on either lane.
  */
+@Suppress("LargeClass") // 双通道选台、连接槽、模块实例与入站分发同属 DeviceLink 的这一所有者。
 class DeviceSelection internal constructor(
     private val ports: ConnectionPorts,
     private val clock: MonotonicClock,
@@ -68,6 +71,8 @@ class DeviceSelection internal constructor(
         val ibVersionText: String? = null,
         /** Identity of the current IB session attempt; increases on every new IB session. */
         val ibSessionId: Long = 0,
+        /** Identity of the current IDC session attempt; increases on every new IDC session. */
+        val idcSessionId: Long = 0,
         val deviceName: String = "",
         val deviceModel: String = "",
         val deviceUuid: String = "",
@@ -82,6 +87,8 @@ class DeviceSelection internal constructor(
         val ibVersionCode: Int? = null,
         /** Identity of the IB session currently admitted for writes; 0 when there is none. */
         val ibSessionId: Long = 0,
+        /** Identity of the IDC session currently admitted for writes; 0 when there is none. */
+        val idcSessionId: Long = 0,
     )
 
     private enum class AttemptKind { FIRST_CONNECTION, RESTART_RECOVERY, FIRST_RETRY, SECOND_RETRY }
@@ -103,8 +110,10 @@ class DeviceSelection internal constructor(
 
         class Idc(
             attempt: Attempt,
+            val sessionId: Long,
         ) : Session(attempt) {
             lateinit var transport: IdcTransport
+            val modules = mutableMapOf<Int, ModuleInstance>()
         }
 
         class Ib(
@@ -143,8 +152,32 @@ class DeviceSelection internal constructor(
         var report: CloseReport? = null
     }
 
+    /** One live module instance on an IDC session; [isSynWritten] flips only after the SYN lands. */
+    private class ModuleInstance(
+        val ref: IdcModuleRef,
+    ) {
+        @Volatile
+        var isRevoked: Boolean = false
+
+        var isSynWritten: Boolean = false
+        var synClaimToken: Any? = null
+    }
+
+    private sealed interface InboundBuild {
+        data object Discard : InboundBuild
+
+        data object Fault : InboundBuild
+
+        data class Events(
+            val events: List<IdcInboundEvent>,
+        ) : InboundBuild
+    }
+
     private val lock = Any()
     private var ibSessionCounter = 0L
+    private var idcSessionCounter = 0L
+    private var moduleInstanceCounter = 0L
+    private val idcObservers = mutableListOf<IdcInboundObserver>()
     private val idcHandshakeLock = Any()
     private val inboundQuota = InboundQuota()
     private val idc = Lane(Channel.IDC)
@@ -255,6 +288,7 @@ class DeviceSelection internal constructor(
                     ibReady = state.ibPhase == LanePhase.CONNECTED && ib.current?.isOpen() == true,
                     ibVersionCode = state.ibVersionCode,
                     ibSessionId = (ib.current as? Session.Ib)?.sessionId ?: 0L,
+                    idcSessionId = (idc.current as? Session.Idc)?.sessionId ?: 0L,
                 )
             }
         }
@@ -313,6 +347,164 @@ class DeviceSelection internal constructor(
             IdcWriteAdmission.Accepted(IdcWriterHandle(deferred, revoked))
         }
 
+    /** The live IDC session and transport for one write, or null when the caller's lease is stale. */
+    private fun writableIdcSessionLocked(
+        selectionId: Long,
+        idcSessionId: Long,
+    ): Pair<Session.Idc, IdcTransport>? {
+        val session = (idc.current as? Session.Idc)?.takeIf { it.sessionId == idcSessionId }
+        val transport = session?.transport?.takeIf { it.isOpen && state.phase == LanePhase.CONNECTED }
+        val isSelectionCurrent = !isClosed && selectionCounter == selectionId && state.target != null
+        return if (isSelectionCurrent && session != null && transport != null) session to transport else null
+    }
+
+    /**
+     * Admits one raw IDC command frame on the current IDC session. The body is encoded by
+     * Protocol at the caller; permission is re-evaluated at write time like every other lane.
+     */
+    fun writeIdcFrame(
+        selectionId: Long,
+        idcSessionId: Long,
+        packetId: Int,
+        body: ByteArray,
+    ): IdcFrameAdmission =
+        synchronized(lock) {
+            val (session, transport) =
+                writableIdcSessionLocked(selectionId, idcSessionId)
+                    ?: return@synchronized IdcFrameAdmission.Unavailable
+            val revoked = AtomicBoolean()
+            val deferred =
+                transport.enqueue(packetId, body) {
+                    !revoked.get() && !session.isRetiring && transport.isOpen
+                }
+            IdcFrameAdmission.Accepted(
+                IdcFrameWriterHandle(deferred, revoked, selectionId, session.sessionId) { },
+            )
+        }
+
+    /**
+     * Admits one module payload on the exact module instance the caller observed. The first
+     * payload of an instance is preceded, in the same FIFO task, by its one VConnSyn; the
+     * SYN claim is held until the SYN is actually written, so a write revoked before the
+     * SYN lands does not consume it. A replaced or offline instance refuses the write.
+     */
+    fun writeIdcModule(
+        selectionId: Long,
+        idcSessionId: Long,
+        module: IdcModuleRef,
+        payload: ByteArray,
+    ): IdcFrameAdmission =
+        synchronized(lock) {
+            val (session, transport) =
+                writableIdcSessionLocked(selectionId, idcSessionId)
+                    ?: return@synchronized IdcFrameAdmission.Unavailable
+            val instance =
+                session.modules[module.moduleId]?.takeIf { it.ref == module && !it.isRevoked }
+                    ?: return@synchronized IdcFrameAdmission.Unavailable
+            if (payload.size > IdcConst.MAX_VCONN_PAYLOAD_BYTES) {
+                return@synchronized IdcFrameAdmission.Accepted(
+                    oversizedModuleHandle(selectionId, session.sessionId),
+                )
+            }
+            val plan = moduleWritePlanLocked(instance, module.moduleId, payload)
+            val revoked = AtomicBoolean()
+            lateinit var handle: IdcFrameWriterHandle
+            val deferred =
+                transport.enqueueFrames(
+                    plan.frames,
+                    permission = moduleWritePermission(revoked, session, instance, transport),
+                    onFrameWritten = { index ->
+                        if (index == plan.synIndex) completeSynClaim(instance, plan.claimToken)
+                    },
+                )
+            handle =
+                IdcFrameWriterHandle(deferred, revoked, selectionId, session.sessionId) {
+                    releaseSynClaim(instance, plan.claimToken)
+                }
+            deferred.invokeOnCompletion { handle.release() }
+            IdcFrameAdmission.Accepted(handle)
+        }
+
+    /** One module write's frames plus the SYN claim token that owns the optional SYN frame. */
+    private class ModuleWritePlan(
+        val frames: List<IdcTransport.PendingFrame>,
+        val synIndex: Int,
+        val claimToken: Any,
+    )
+
+    private fun oversizedModuleHandle(
+        selectionId: Long,
+        idcSessionId: Long,
+    ): IdcFrameWriterHandle {
+        val deferred =
+            CompletableDeferred<IdcTransport.WriteResult>().apply {
+                complete(IdcTransport.WriteResult.NotWritten("PayloadTooLarge"))
+            }
+        return IdcFrameWriterHandle(deferred, AtomicBoolean(true), selectionId, idcSessionId) { }
+    }
+
+    private fun moduleWritePlanLocked(
+        instance: ModuleInstance,
+        moduleId: Int,
+        payload: ByteArray,
+    ): ModuleWritePlan {
+        val claimToken = Any()
+        val includeSyn = !instance.isSynWritten && instance.synClaimToken == null
+        if (includeSyn) instance.synClaimToken = claimToken
+        val frames = mutableListOf<IdcTransport.PendingFrame>()
+        if (includeSyn) {
+            frames += IdcTransport.PendingFrame(IdcConst.ID_VCONN_SYN, IdcCodec.encodeVConnSynBody(moduleId))
+        }
+        frames += IdcTransport.PendingFrame(IdcConst.ID_VCONN_DATA, IdcCodec.encodeVConnDataBody(moduleId, payload))
+        return ModuleWritePlan(frames, if (includeSyn) 0 else -1, claimToken)
+    }
+
+    private fun moduleWritePermission(
+        revoked: AtomicBoolean,
+        session: Session.Idc,
+        instance: ModuleInstance,
+        transport: IdcTransport,
+    ): () -> Boolean =
+        {
+            !revoked.get() && !session.isRetiring && !instance.isRevoked && transport.isOpen
+        }
+
+    private fun completeSynClaim(
+        instance: ModuleInstance,
+        claimToken: Any,
+    ) {
+        synchronized(lock) {
+            instance.isSynWritten = true
+            if (instance.synClaimToken === claimToken) instance.synClaimToken = null
+        }
+    }
+
+    private fun releaseSynClaim(
+        instance: ModuleInstance,
+        claimToken: Any,
+    ) {
+        synchronized(lock) {
+            if (!instance.isSynWritten && instance.synClaimToken === claimToken) {
+                instance.synClaimToken = null
+            }
+        }
+    }
+
+    /**
+     * Subscribes to inbound IDC events (module lifetimes, module payloads and command
+     * frames) for the current and future sessions. Events are delivered synchronously
+     * inside the control turn while the frame holds one global inbound quota slot.
+     */
+    fun observeIdcInbound(observer: IdcInboundObserver): AutoCloseable {
+        synchronized(lock) {
+            check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
+            idcObservers += observer
+        }
+        return AutoCloseable {
+            synchronized(lock) { idcObservers.remove(observer) }
+        }
+    }
+
     /** Revokes the selection in its turn. Socket teardown runs on the retiring slot's worker. */
     fun disconnect(): State = synchronized(lock) { clearSelectionLocked() }
 
@@ -325,6 +517,7 @@ class DeviceSelection internal constructor(
             val waitMillis = (deadline - startedAt).coerceIn(0, CLOSE_JOIN_MS)
             val request = Closing(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis))
             closing = request
+            idcObservers.clear()
             clearSelectionLocked()
             if (unsettledSlotsLocked() == 0) finishCloseLocked(request, CloseReport(closed = true))
         }
@@ -401,9 +594,17 @@ class DeviceSelection internal constructor(
             return
         }
 
-        val ibSessionId = if (lane === ib) ++ibSessionCounter else 0L
-        val session = createSession(lane, attempt, checkNotNull(state.target), ibSessionId)
-        if (lane === ib) state = state.copy(ibSessionId = ibSessionId)
+        val newSessionId =
+            when (lane.channel) {
+                Channel.IB -> ++ibSessionCounter
+                Channel.IDC -> ++idcSessionCounter
+            }
+        val session = createSession(lane, attempt, checkNotNull(state.target), newSessionId)
+        state =
+            when (lane.channel) {
+                Channel.IB -> state.copy(ibSessionId = newSessionId)
+                Channel.IDC -> state.copy(idcSessionId = newSessionId)
+            }
         lane.pending = null
         lane.current = session
         lane.slots += session
@@ -415,17 +616,17 @@ class DeviceSelection internal constructor(
         lane: Lane,
         attempt: Attempt,
         target: Target,
-        ibSessionId: Long,
+        sessionId: Long,
     ): Session =
         when (lane.channel) {
             Channel.IDC -> {
                 val (host, port) = ports.sessionEndpoint(target.ip, ports.idc)
-                Session.Idc(attempt).also { session ->
+                Session.Idc(attempt, sessionId).also { session ->
                     session.transport =
                         IdcTransport(
                             host,
                             port,
-                            onFrame = { onInboundFrame(session) },
+                            onFrame = { frame -> onInboundFrame(session, frame) },
                             onStopped = { sessionStopped(lane, session) },
                             monotonicMillis = clock::nowMillis,
                         )
@@ -434,7 +635,7 @@ class DeviceSelection internal constructor(
 
             Channel.IB -> {
                 val (host, port) = ports.sessionEndpoint(target.ip, ports.ib)
-                Session.Ib(attempt, ibSessionId).also { session ->
+                Session.Ib(attempt, sessionId).also { session ->
                     session.transport =
                         IbTransport(
                             host,
@@ -602,6 +803,13 @@ class DeviceSelection internal constructor(
         // This revokes dial and write admission even if the closing worker has yet to run.
         session.isRetiring = true
         lane.current = null
+        if (session is Session.Idc) {
+            session.modules.values.forEach { instance ->
+                instance.isRevoked = true
+                instance.synClaimToken = null
+            }
+            session.modules.clear()
+        }
         if (lane === ib) {
             activeIbWriters.forEach { it.revoke() }
             activeIbWriters.clear()
@@ -646,10 +854,19 @@ class DeviceSelection internal constructor(
             }
         if (!hasPendingAttempt) return
         session.attempt.control.turn {
-            synchronized(lock) {
-                val waiting = lane.pending ?: return@synchronized
-                if (!isClosed && waiting.selectionId == selectionCounter) startAttemptLocked(lane, waiting)
-            }
+            val started =
+                synchronized(lock) {
+                    val waiting = lane.pending
+                    if (isClosed || waiting == null || waiting.selectionId != selectionCounter) {
+                        null
+                    } else {
+                        startAttemptLocked(lane, waiting)
+                        waiting to state
+                    }
+                }
+            // Publish after releasing the lock (still in the turn): the new session ids
+            // must reach the application before any frame of the started session does.
+            started?.let { (waiting, startedState) -> waiting.onChange(startedState) }
         }
     }
 
@@ -668,19 +885,167 @@ class DeviceSelection internal constructor(
             }
     }
 
-    private fun onInboundFrame(session: Session.Idc) {
+    /**
+     * Fans one inbound frame out to the registered observers. The frame holds one global
+     * quota slot from receipt until the delivery turn has processed or discarded it; when
+     * no slot is free the session is faulted instead of silently dropping the frame.
+     * Frames of a retired session are discarded (and their slot returned) without delivery.
+     */
+    private fun onInboundFrame(
+        session: Session.Idc,
+        frame: IdcCodec.Frame,
+    ) {
         if (!inboundQuota.tryAcquire()) {
             // Global inbound budget exhausted: fault this session instead of dropping silently.
             session.transport.close()
             return
         }
         try {
-            // No retained consumers exist in this slice. The frame is accounted against the
-            // global quota while delivered and released with it; module observers that keep
-            // frames alive arrive with the slices that consume them.
+            session.attempt.control.turn {
+                val build =
+                    synchronized(lock) {
+                        if (isClosed || session.isRetiring || idc.current !== session) {
+                            InboundBuild.Discard
+                        } else {
+                            buildInboundLocked(session, frame)
+                        }
+                    }
+                when (build) {
+                    InboundBuild.Discard -> {}
+
+                    InboundBuild.Fault -> {
+                        session.transport.close()
+                    }
+
+                    is InboundBuild.Events -> {
+                        val observers =
+                            synchronized(lock) { idcObservers.toList() }
+                        for (event in build.events) {
+                            for (observer in observers) {
+                                observer.onEvent(event)
+                            }
+                        }
+                    }
+                }
+            }
         } finally {
             inboundQuota.release()
         }
+    }
+
+    /** Decodes one frame into observer events; a body that fails to decode is skipped, never fatal. */
+    private fun buildInboundLocked(
+        session: Session.Idc,
+        frame: IdcCodec.Frame,
+    ): InboundBuild =
+        when (frame.packetId) {
+            IdcConst.ID_MODULE_AVAILABILITY -> {
+                val availability =
+                    try {
+                        IdcCodec.decodeModuleAvailability(frame.body)
+                    } catch (_: Exception) {
+                        return InboundBuild.Discard
+                    }
+                if (availability.online) {
+                    moduleOnlineLocked(session, availability)
+                } else {
+                    moduleOfflineLocked(session, availability.moduleId)
+                }
+            }
+
+            IdcConst.ID_VCONN_FIN -> {
+                val moduleId =
+                    try {
+                        IdcCodec.decodeVConnModuleIdBody(frame.body)
+                    } catch (_: Exception) {
+                        null
+                    }
+                if (moduleId == null) InboundBuild.Discard else moduleOfflineLocked(session, moduleId)
+            }
+
+            IdcConst.ID_VCONN_DATA -> {
+                val data =
+                    try {
+                        IdcCodec.decodeVConnDataBody(frame.body)
+                    } catch (_: Exception) {
+                        return InboundBuild.Discard
+                    }
+                val instance = session.modules[data.moduleId]?.takeIf { !it.isRevoked }
+                if (instance == null) {
+                    InboundBuild.Discard
+                } else {
+                    InboundBuild.Events(listOf(IdcInboundEvent.ModulePayload(instance.ref, data.payload)))
+                }
+            }
+
+            IdcConst.ID_VCONN_SYN -> {
+                InboundBuild.Discard
+            }
+
+            else -> {
+                InboundBuild.Events(
+                    listOf(
+                        IdcInboundEvent.Command(
+                            selectionId = session.attempt.selectionId,
+                            idcSessionId = session.sessionId,
+                            packetId = frame.packetId,
+                            body = frame.body.copyOf(),
+                        ),
+                    ),
+                )
+            }
+        }
+
+    private fun moduleOnlineLocked(
+        session: Session.Idc,
+        availability: ModuleAvailability,
+    ): InboundBuild {
+        val normalizedName =
+            if (availability.category.isEmpty()) {
+                availability.name
+            } else {
+                "${availability.name}:${availability.category}"
+            }
+        val metadataSize = availability.name.length + availability.category.length + availability.extProp.length
+        val existing = session.modules[availability.moduleId]
+        val isNewModule = existing == null || existing.ref.name != normalizedName
+        if (metadataSize > MAX_MODULE_METADATA_CHARS) return InboundBuild.Fault
+        if (isNewModule && existing == null && session.modules.size >= MAX_MODULES_PER_SESSION) {
+            return InboundBuild.Fault
+        }
+        if (existing != null && !existing.isRevoked && existing.ref.name == normalizedName) {
+            // A repeated broadcast of the same instance keeps its SYN state and identity.
+            return InboundBuild.Discard
+        }
+        val events = mutableListOf<IdcInboundEvent>()
+        if (existing != null) {
+            existing.isRevoked = true
+            existing.synClaimToken = null
+            events += IdcInboundEvent.ModuleOffline(existing.ref)
+        }
+        val instance =
+            ModuleInstance(
+                IdcModuleRef(
+                    selectionId = session.attempt.selectionId,
+                    idcSessionId = session.sessionId,
+                    moduleId = availability.moduleId,
+                    instanceId = ++moduleInstanceCounter,
+                    name = normalizedName,
+                ),
+            )
+        session.modules[availability.moduleId] = instance
+        events += IdcInboundEvent.ModuleOnline(instance.ref)
+        return InboundBuild.Events(events)
+    }
+
+    private fun moduleOfflineLocked(
+        session: Session.Idc,
+        moduleId: Int,
+    ): InboundBuild {
+        val instance = session.modules.remove(moduleId) ?: return InboundBuild.Discard
+        instance.isRevoked = true
+        instance.synClaimToken = null
+        return InboundBuild.Events(listOf(IdcInboundEvent.ModuleOffline(instance.ref)))
     }
 
     private companion object {
@@ -691,5 +1056,8 @@ class DeviceSelection internal constructor(
         const val CLOSE_JOIN_MS = 5000L
         const val MAX_RETAINED_TRANSPORTS = 2
         const val MAX_IB_WRITERS = 8
+        const val MAX_IDC_OBSERVERS = 16
+        const val MAX_MODULES_PER_SESSION = 64
+        const val MAX_MODULE_METADATA_CHARS = 2_048
     }
 }

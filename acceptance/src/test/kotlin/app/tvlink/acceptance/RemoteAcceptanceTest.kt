@@ -239,10 +239,12 @@ class RemoteAcceptanceTest {
     fun `S9 a text command sends the full session with gaps`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += asrModule }
+                val host = connect(app, env, ib = false) { modules += asrModule }
 
                 app.textCommand("打开优酷")
-                runCurrent()
+                // The first frame lands on real socket threads; advance(0) waits for the
+                // loopback recording instead of asserting straight after runCurrent().
+                advance(0)
                 assertEquals(1, host.modulePayloads(asrModule).size)
                 advance(149)
                 assertEquals(1, host.modulePayloads(asrModule).size)
@@ -265,7 +267,7 @@ class RemoteAcceptanceTest {
     fun `S9 empty text is rejected`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += asrModule }
+                val host = connect(app, env, ib = false) { modules += asrModule }
 
                 app.textCommand("   ")
 
@@ -282,7 +284,7 @@ class RemoteAcceptanceTest {
     fun `S9 an escaped payload over 64 KiB is rejected`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += asrModule }
+                val host = connect(app, env, ib = false) { modules += asrModule }
 
                 app.textCommand("\u0000".repeat(16_384))
 
@@ -299,7 +301,7 @@ class RemoteAcceptanceTest {
     fun `S9 an offline ASR module is reported as unavailable`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
 
                 app.textCommand("打开优酷")
 

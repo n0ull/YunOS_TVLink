@@ -26,6 +26,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,6 +52,7 @@ import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
 import app.tvlink.app.GamepadAxes
 import app.tvlink.app.MorePage
+import app.tvlink.app.PropertyResult
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
@@ -115,6 +117,7 @@ private fun ConnectedScreen(
     val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
     val isSettings = mainScreen.more == MorePage.SETTINGS
+    var isTextCommandShown by remember { mutableStateOf(false) }
     val modifier = Modifier.fillMaxSize().padding(16.dp)
     Column(modifier = if (isSettings) modifier.verticalScroll(rememberScrollState()) else modifier) {
         Text(text = settings.deviceName.ifBlank { "已连接" })
@@ -153,6 +156,7 @@ private fun ConnectedScreen(
                     }
                 }
             }
+            SystemPropertyCard(app = app, property = snapshot.property)
         } else {
             Button(
                 onClick = { app.openMore(MorePage.SETTINGS) },
@@ -168,6 +172,18 @@ private fun ConnectedScreen(
                 RemoteMode.TOUCHPAD -> TouchpadPanel(app = app, pointerEnabled = snapshot.remote.pointerEnabled)
                 RemoteMode.JOYSTICK -> JoystickPanel(app)
                 RemoteMode.WHEEL -> WheelPanel(app = app, pointerEnabled = snapshot.remote.pointerEnabled)
+            }
+            Button(
+                onClick = { isTextCommandShown = true },
+                modifier = Modifier.padding(top = 16.dp),
+            ) {
+                Text("文本指令")
+            }
+            if (isTextCommandShown) {
+                TextCommandDialog(
+                    app = app,
+                    onDismiss = { isTextCommandShown = false },
+                )
             }
         }
         if (snapshot.remote.pendingPowerConfirmation) {
@@ -576,6 +592,85 @@ private fun KeyButton(
         contentAlignment = Alignment.Center,
     ) {
         Text(text = label)
+    }
+}
+
+/**
+ * Text-command dialog: the entered text is forwarded to the TV's ASR module as-is;
+ * no recording or local speech recognition happens on the phone.
+ */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun TextCommandDialog(
+    app: TvLinkApp,
+    onDismiss: () -> Unit,
+) {
+    var text by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("文本指令") },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = { Text("输入指令文本，如“打开优酷”") },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    app.textCommand(text)
+                    text = ""
+                    onDismiss()
+                },
+            ) { Text("发送") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+/** Settings-page system-property card: one read-only query at a time, result shown inline. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun SystemPropertyCard(
+    app: TvLinkApp,
+    property: PropertyResult?,
+) {
+    var key by remember { mutableStateOf("") }
+    Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text("系统属性")
+            Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                OutlinedTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    label = { Text("属性键，如 ro.product.model") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(onClick = { app.queryProperty(key) }) {
+                    Text("查询")
+                }
+            }
+            when (property) {
+                is PropertyResult.Value -> {
+                    Text(
+                        text = "${property.key} = ${property.value.ifEmpty { "(空)" }}",
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+
+                PropertyResult.Unconfirmed -> {
+                    Text(text = "查询结果未确认", modifier = Modifier.padding(top = 8.dp))
+                }
+
+                null -> {}
+            }
+        }
     }
 }
 

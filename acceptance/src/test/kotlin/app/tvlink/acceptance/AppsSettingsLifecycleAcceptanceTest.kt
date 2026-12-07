@@ -154,13 +154,14 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S13 a property query returns the TV value`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 host.queueProperty("ro.product.model", "M638_ALI")
 
                 app.queryProperty("ro.product.model")
-                advance(100)
 
-                assertEquals(Value("ro.product.model", "M638_ALI"), app.state.value.property)
+                // The reply arrives on real socket threads; wait for it deterministically
+                // instead of assuming a fixed virtual advance covers the round trip.
+                awaitCondition { app.state.value.property == Value("ro.product.model", "M638_ALI") }
             }
         }
 
@@ -169,7 +170,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S13 a property query times out as unconfirmed`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 host.queueProperty("ro.product.model", null)
 
                 app.queryProperty("ro.product.model")
@@ -184,7 +185,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S13 invalid property keys are rejected locally`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
 
                 app.queryProperty(" ")
                 app.queryProperty("a".repeat(1_025))

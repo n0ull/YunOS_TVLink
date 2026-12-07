@@ -184,6 +184,12 @@ class IdcTransport internal constructor(
     /** Sends one probe with separate write and echo budgets. A false result leaves closing to the holder. */
     suspend fun ping(timeoutMillis: Long = 3_000): Boolean = isOpen && heartbeat.ping(timeoutMillis)
 
+    /** One frame of a multi-frame write; the frames of one call share a single FIFO task. */
+    data class PendingFrame(
+        val packetId: Int,
+        val body: ByteArray,
+    )
+
     /**
      * Queues one frame for the single writer thread. [management] writes draw on the small
      * reserved quota instead of the ordinary one. [permission] is checked at write time.
@@ -193,8 +199,25 @@ class IdcTransport internal constructor(
         body: ByteArray,
         management: Boolean = false,
         permission: () -> Boolean = { true },
+    ): CompletableDeferred<WriteResult> = enqueueFrames(listOf(PendingFrame(packetId, body)), management, permission)
+
+    /**
+     * Queues several frames as one FIFO task so a module SYN and its first data frame stay
+     * adjacent. [permission] is re-checked before every frame; [onFrameWritten] runs on the
+     * writer thread after the frame at that index was actually written. One ordinary quota
+     * slot covers the whole task, released when the task settles or is discarded.
+     */
+    fun enqueueFrames(
+        frames: List<PendingFrame>,
+        management: Boolean = false,
+        permission: () -> Boolean = { true },
+        onFrameWritten: (index: Int) -> Unit = {},
     ): CompletableDeferred<WriteResult> {
         val result = CompletableDeferred<WriteResult>()
+        if (frames.isEmpty()) {
+            result.complete(WriteResult.NotWritten("EmptyWrite"))
+            return result
+        }
         val slots = if (management) managementWrites else ordinaryWrites
         val sendExecutor =
             synchronized(lifecycleLock) {
@@ -207,16 +230,23 @@ class IdcTransport internal constructor(
             result.complete(WriteResult.NotWritten("QueueFull"))
             return result
         }
-        val payload = body.copyOf()
+        val payloads = frames.map { it.packetId to it.body.copyOf() }
         val task =
             WriteTask(result, { slots.release() }) {
-                val isPermitted = !result.isCancelled && permission()
-                val outcome =
-                    if (!isPermitted) {
-                        WriteResult.NotWritten("Revoked")
-                    } else {
-                        writeFrame(packetId, payload)
-                    }
+                var outcome: WriteResult = WriteResult.Written(monotonicMillis())
+                var index = 0
+                while (index < payloads.size && outcome is WriteResult.Written) {
+                    val frame = payloads[index]
+                    outcome =
+                        if (result.isCancelled || !permission()) {
+                            WriteResult.NotWritten("Revoked")
+                        } else {
+                            writeFrame(frame.first, frame.second).also { written ->
+                                if (written is WriteResult.Written) onFrameWritten(index)
+                            }
+                        }
+                    index++
+                }
                 outcome
             }
         try {
