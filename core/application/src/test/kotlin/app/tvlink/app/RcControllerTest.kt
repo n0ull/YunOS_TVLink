@@ -301,13 +301,118 @@ class RcControllerTest {
             assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
 
             // The same selection gets a fresh IB session; the handshake reset the TV to 32,
-            // so the joystick intent is re-applied with a new CHANGETYPE 1.
-            fixture.connected(sessionId = SESSION_ID + 1)
+            // so the joystick intent is re-applied with a new CHANGETYPE 1. Production
+            // publishes the new session id first with ibConnected = false (CONNECTING),
+            // and only later with ibConnected = true once the handshake completes.
+            val newSessionId = SESSION_ID + 1
+            fixture.writer.sessionId = newSessionId
+            fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
+            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = false)
+            assertEquals(1, fixture.writer.batches.size)
+
+            fixture.laneContext = fixture.laneContext.copy(ibReady = true)
+            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = true)
             assertEquals(2, fixture.writer.batches.size)
             assertEquals("[1]", fixture.writer.bodies()[1])
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
             assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+        }
+
+    @Test
+    fun reconnectPublishesConnectingFirstAndGatesSticksUntilChangeTypeWritten() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val rc = fixture.controller
+
+            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.writer.handles[0].completeWritten(atMillis = 0)
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+
+            // Real production order on IB reconnect: the new session id is published
+            // while still connecting, then published again once the handshake lands.
+            val newSessionId = SESSION_ID + 1
+            fixture.writer.sessionId = newSessionId
+            fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
+            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = false)
+            assertEquals(1, fixture.writer.batches.size)
+            assertFalse(rc.ibReady)
+
+            fixture.laneContext = fixture.laneContext.copy(ibReady = true)
+            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = true)
+            assertEquals(2, fixture.writer.batches.size)
+            assertEquals("[1]", fixture.writer.bodies()[1])
+
+            // Until that CHANGETYPE [1] is confirmed written, stick input (samples and
+            // releases alike) must not reach the TV as 296 frames in the default type.
+            rc.joystick(GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f), release = false, SELECTION_ID)
+            rc.joystick(GamepadAxes(leftX = 0f, leftY = 0f, rightX = 0f, rightY = 0f), release = true, SELECTION_ID)
+            assertEquals(2, fixture.writer.batches.size)
+            assertTrue(fixture.writer.types().none { it == 296 })
+
+            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+
+            rc.joystick(GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f), release = false, SELECTION_ID)
+            assertEquals(3, fixture.writer.batches.size)
+            assertEquals(
+                """[{"axis":0,"value":255},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                fixture.writer.bodies()[2],
+            )
+        }
+
+    @Test
+    fun failedJoystickReapplicationCanBeRetriedBySelectingJoystickAgain() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val rc = fixture.controller
+
+            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.writer.handles[0].completeWritten(atMillis = 0)
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+
+            val newSessionId = SESSION_ID + 1
+            fixture.writer.sessionId = newSessionId
+            fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
+            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = false)
+            fixture.laneContext = fixture.laneContext.copy(ibReady = true)
+            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = true)
+            assertEquals("[1]", fixture.writer.bodies()[1])
+
+            // The re-application is refused (queue full): the intent stays joystick and
+            // the published mode is restored to it, but this session is unconfigured.
+            fixture.writer.handles[1].outcome.complete(
+                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+            )
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.desiredMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertTrue(fixture.notices.contains("输入正忙，请稍后重试"))
+
+            rc.joystick(GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f), release = false, SELECTION_ID)
+            assertEquals(2, fixture.writer.batches.size)
+
+            // Selecting the already-desired joystick mode re-drives the configuration
+            // instead of returning early on mode == desiredMode.
+            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            assertEquals(3, fixture.writer.batches.size)
+            assertEquals("[1]", fixture.writer.bodies()[2])
+
+            fixture.writer.handles[2].completeWritten(atMillis = testScheduler.currentTime)
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+
+            rc.joystick(GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f), release = false, SELECTION_ID)
+            assertEquals(4, fixture.writer.batches.size)
+            assertEquals(
+                """[{"axis":0,"value":255},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                fixture.writer.bodies()[3],
+            )
         }
 
     @Test

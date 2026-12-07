@@ -370,11 +370,14 @@ class InputSessionTest {
                 listOf(InputSettlement(InputEnd.FAILED, InputFailureReason.NOT_SENT, false)),
                 settlements,
             )
+            // Expiry revokes the in-flight batch synchronously, before any late settlement.
+            assertTrue(writer.handles[0].revoked)
 
             // A late settlement of the expired write changes nothing.
             writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
             assertEquals(1, settlements.size)
+            assertTrue(writer.handles[0].released)
         }
 
     @Test

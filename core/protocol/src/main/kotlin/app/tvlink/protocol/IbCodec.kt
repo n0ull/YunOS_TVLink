@@ -116,8 +116,11 @@ object IbCodec {
         rightY: Float,
     ): Boolean = listOf(leftX, leftY, rightX, rightY).all { axisToWire(it) == AXIS_CENTER }
 
-    private fun axisToWire(value: Float): Int =
-        if (abs(value) < AXIS_DEADBAND) AXIS_CENTER else ((value + 1) * 255 / 2).roundToInt()
+    private fun axisToWire(value: Float): Int {
+        require(!value.isNaN()) { "Joystick axis must not be NaN" }
+        val clamped = value.coerceIn(-1f, 1f)
+        return if (abs(clamped) < AXIS_DEADBAND) AXIS_CENTER else ((clamped + 1) * 255 / 2).roundToInt()
+    }
 
     /**
      * Encodes one upstream frame. The checksum folds the signed session id in as-is: a negative

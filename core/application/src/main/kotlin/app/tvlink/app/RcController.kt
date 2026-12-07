@@ -97,8 +97,11 @@ private fun RemoteMode.ibModeValue(): Int =
  * Modes split intent from publication: [desiredMode] is what the user asked for, while the
  * published mode follows only when the drain, any required neutral frame and the CHANGETYPE
  * batch ahead of it have actually been written. A reconnected IB session re-applies a
- * joystick intent because the handshake itself resets the TV to the default type.
+ * joystick intent because the handshake itself resets the TV to the default type: the
+ * session is only recorded as configured once its wire mode actually matches
+ * [desiredMode], and joystick frames stay gated until then.
  */
+@Suppress("LargeClass") // 按键与连续输入的模式状态同属 Remote 的这一所有者，在同一串行回合内推进。
 internal class RcController(
     private val scope: CoroutineScope,
     private val clock: MonotonicClock,
@@ -136,7 +139,16 @@ internal class RcController(
     private var transition: Transition? = null
     private var currentSelectionId = 0L
     private var currentIbSessionId = 0L
-    private var modeEpoch = 0L
+
+    /**
+     * The IB session whose wire mode is known to match the published intent, and that wire
+     * mode. Cleared whenever the selection or IB session changes, the IB lane disconnects,
+     * or a transition fails as a lost session: a reconnect publishes the new session id
+     * with `ibConnected = false` first, so configuration can never rely on a single
+     * publication that also carries the session change.
+     */
+    private var configuredIbSessionId = 0L
+    private var configuredWireMode: Int? = null
 
     var powerConfirmationPending: Boolean = false
         private set
@@ -239,9 +251,12 @@ internal class RcController(
     }
 
     /**
-     * Reconciles mode intent with a published selection state. A new IB session under the
-     * same selection bumps the gesture epoch, discards the previous stream and its pending
-     * settlements, and re-applies a joystick intent after the handshake reset the TV type.
+     * Reconciles mode intent with a published selection state. A selection change, an IB
+     * session change or a disconnect discards the previous stream, its pending settlements
+     * and the record that the old session was configured; every connected observation then
+     * re-drives the desired wire mode until the current session is configured. A new IB
+     * session is first published with `ibConnected = false`, so the joystick re-application
+     * after the handshake reset must not depend on that one publication.
      */
     fun onSelectionState(
         selectionId: Long,
@@ -254,13 +269,13 @@ internal class RcController(
             resetInternal()
             currentIbSessionId = ibSessionId
             ibReady = ibConnected
+            if (ibConnected) ensureSessionConfigured(selectionId, ibSessionId)
             onStateChanged()
             return
         }
-        val isSessionChanged = ibSessionId != currentIbSessionId
-        if (isSessionChanged) {
+        if (ibSessionId != currentIbSessionId) {
             currentIbSessionId = ibSessionId
-            modeEpoch++
+            clearConfiguredSession()
             transition = null
             cancelHeldKey()
             val previousStream = stream
@@ -268,14 +283,53 @@ internal class RcController(
             previousStream?.abort()
         }
         ibReady = ibConnected
-        if (ibConnected && isSessionChanged) {
-            if (desiredMode == RemoteMode.JOYSTICK) {
-                startTransition(desiredMode, selectionId, ibSessionId)
-            } else {
-                publishedMode = desiredMode
-            }
+        if (ibConnected) {
+            ensureSessionConfigured(selectionId, ibSessionId)
+        } else {
+            clearConfiguredSession()
+            transition = null
+            cancelHeldKey()
+            val previousStream = stream
+            stream = null
+            previousStream?.abort()
         }
         onStateChanged()
+    }
+
+    /** True when [sessionId] is recorded as already carrying [mode]'s wire mode. */
+    private fun isSessionConfigured(
+        sessionId: Long,
+        mode: RemoteMode,
+    ): Boolean = configuredIbSessionId == sessionId && configuredWireMode == mode.ibModeValue()
+
+    private fun clearConfiguredSession() {
+        configuredIbSessionId = 0L
+        configuredWireMode = null
+    }
+
+    /**
+     * Drives the current connected session to [desiredMode]'s wire mode when it is not
+     * recorded as configured yet. Joystick needs an explicit CHANGETYPE [1] written on
+     * this session; the other modes share the handshake's default wire mode, so they are
+     * recorded and published directly. An in-flight transition (normally this same
+     * session and target) is left to finish instead of being duplicated.
+     */
+    private fun ensureSessionConfigured(
+        selectionId: Long,
+        ibSessionId: Long,
+    ) {
+        if (transition != null) return
+        if (isSessionConfigured(ibSessionId, desiredMode)) {
+            publishedMode = desiredMode
+            return
+        }
+        if (desiredMode == RemoteMode.JOYSTICK) {
+            startTransition(desiredMode, selectionId, ibSessionId)
+        } else {
+            configuredIbSessionId = ibSessionId
+            configuredWireMode = desiredMode.ibModeValue()
+            publishedMode = desiredMode
+        }
     }
 
     // ------------------------------------------------------------ mode switching
@@ -286,12 +340,28 @@ internal class RcController(
     ) {
         requireTurn()
         if (selectionId != currentSelectionId) return
-        if (mode == desiredMode) return
+        val context = laneContext(selectionId)
+        if (mode == desiredMode) {
+            // Re-selecting the desired mode is a no-op only when that mode is already
+            // being driven on, or already configured on, the current IB session. After a
+            // failed transition the intent can be unconfigured (the TV never changed
+            // type, or the session was lost), and the tap must re-drive it instead of
+            // stranding the mode in a state that is neither effective nor retryable.
+            val activeTransition = transition
+            val isDrivingSameMode =
+                activeTransition != null &&
+                    activeTransition.mode == mode &&
+                    activeTransition.selectionId == selectionId &&
+                    activeTransition.sessionId == context.ibSessionId
+            val sessionToCheck = if (context.ibReady) context.ibSessionId else currentIbSessionId
+            if (isDrivingSameMode || (activeTransition == null && isSessionConfigured(sessionToCheck, mode))) {
+                return
+            }
+        }
         if (transition != null) {
             notify(BUSY_TEXT)
             return
         }
-        val context = laneContext(selectionId)
         if (!context.ibReady) {
             if (mode == RemoteMode.JOYSTICK || mode == RemoteMode.WHEEL) {
                 notify(IB_REQUIRED_TEXTS.getValue(mode))
@@ -300,7 +370,7 @@ internal class RcController(
             // Keypad and touchpad are local intents that need no IB session yet.
             desiredMode = mode
             publishedMode = mode
-            modeEpoch++
+            clearConfiguredSession()
             val previousStream = stream
             stream = null
             previousStream?.abort()
@@ -316,7 +386,6 @@ internal class RcController(
         selectionId: Long,
         sessionId: Long,
     ) {
-        modeEpoch++
         val operation =
             Transition(
                 mode = mode,
@@ -444,12 +513,18 @@ internal class RcController(
         transition = null
         if (configuredMode != null) {
             publishedMode = configuredMode
+            configuredIbSessionId = operation.sessionId
+            configuredWireMode = configuredMode.ibModeValue()
         } else if (!sessionLost) {
             // The TV never changed type; fall back to publishing the old mode as the intent.
+            // When the old published mode itself is unconfigured on this session (a failed
+            // joystick re-application on a reconnect), desiredMode stays equal to it but
+            // remains retryable through setMode instead of being stranded.
             desiredMode = publishedMode
         }
         if (sessionLost) {
             ibReady = false
+            clearConfiguredSession()
             val activeStream = stream
             stream = null
             activeStream?.abort()
@@ -478,8 +553,12 @@ internal class RcController(
             is IbBatchAdmission.Accepted -> {
                 val handle = admission.handle
                 scope.launch {
-                    val outcome = awaitOutcome(handle, timeoutMillis)
-                    handle.release()
+                    val outcome =
+                        try {
+                            awaitOutcome(handle, timeoutMillis)
+                        } finally {
+                            handle.release()
+                        }
                     control.turn {
                         if (transition === operation && handle.sessionId == currentIbSessionId) {
                             settle(outcome)
@@ -532,6 +611,9 @@ internal class RcController(
     ) {
         requireTurn()
         if (desiredMode != RemoteMode.JOYSTICK) return
+        // Until CHANGETYPE [1] has been written on this IB session the TV is still in the
+        // handshake's default type, so no 296 joystick frame may reach it yet.
+        if (!isSessionConfigured(currentIbSessionId, RemoteMode.JOYSTICK)) return
         val activeStream = streamForContinuous(selectionId) ?: return
         if (release) {
             if (activeStream.release(axes) == InputAdmission.BUSY) notify(BUSY_TEXT)
@@ -664,8 +746,12 @@ internal class RcController(
         handle: IbBatchHandle,
     ) {
         scope.launch {
-            val outcome = awaitOutcome(handle, WRITE_TIMEOUT_MS)
-            handle.release()
+            val outcome =
+                try {
+                    awaitOutcome(handle, WRITE_TIMEOUT_MS)
+                } finally {
+                    handle.release()
+                }
             control.turn {
                 requireTurn()
                 if (held.cancelled) return@turn
@@ -705,8 +791,12 @@ internal class RcController(
 
     private fun settleIbWrite(handle: IbBatchHandle) {
         scope.launch {
-            val outcome = awaitOutcome(handle, WRITE_TIMEOUT_MS)
-            handle.release()
+            val outcome =
+                try {
+                    awaitOutcome(handle, WRITE_TIMEOUT_MS)
+                } finally {
+                    handle.release()
+                }
             if (outcome is IbTransport.WriteResult.NotWritten &&
                 outcome.noWrite == IbTransport.WriteResult.NoWrite.QUEUE_FULL
             ) {
@@ -761,7 +851,7 @@ internal class RcController(
         desiredMode = RemoteMode.KEYPAD
         publishedMode = RemoteMode.KEYPAD
         ibReady = false
-        modeEpoch++
+        clearConfiguredSession()
         transition = null
         val previousStream = stream
         stream = null

@@ -281,8 +281,12 @@ internal class InputSession(
                 val token = ++inFlightToken
                 inFlightHandle = handle
                 scope.launch {
-                    val outcome = awaitOutcome(handle)
-                    handle.release()
+                    val outcome =
+                        try {
+                            awaitOutcome(handle)
+                        } finally {
+                            handle.release()
+                        }
                     control.turn {
                         if (inFlightToken == token && inFlightHandle === handle) {
                             inFlightHandle = null
@@ -388,6 +392,11 @@ internal class InputSession(
     }
 
     private fun expireDrain() {
+        // Revoke the in-flight batch synchronously: this stream is about to be reported as
+        // not sent, so the batch must not land on the TV after the settlement.
+        inFlightHandle?.revoke()
+        inFlightHandle = null
+        inFlightToken++
         if (isSessionCurrent()) {
             stop(InputEnd.FAILED, InputFailureReason.NOT_SENT)
         } else {

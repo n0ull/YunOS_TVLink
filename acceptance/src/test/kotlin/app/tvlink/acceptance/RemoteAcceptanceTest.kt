@@ -232,6 +232,33 @@ class RemoteAcceptanceTest {
             }
         }
 
+    /** S8 手柄：IB 断开并自动重连后，新会话重新收到 CHANGETYPE [1]，摇杆仍可送达。 */
+    @Test
+    fun `S8 joystick is re-applied on a reconnected IB session`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                awaitCondition {
+                    host.received.count { it == TvMessage.ChangeType(1) } == 1 &&
+                        app.state.value.remote.mode == RemoteMode.JOYSTICK
+                }
+
+                (host as FakeHost).dropConnection(Channel.IB)
+                awaitCondition { host.received.count { it == TvMessage.ChangeType(1) } == 2 }
+                assertEquals(RemoteMode.JOYSTICK, app.state.value.remote.mode)
+                assertTrue(app.state.value.remote.ibReady)
+
+                // The stick stays gated until the reconnected session's CHANGETYPE [1]
+                // settlement lands in the control turn, so keep sampling like a held stick
+                // until a frame is delivered on the new session.
+                awaitCondition {
+                    app.joystick(GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f))
+                    host.received.filterIsInstance<TvMessage.Joystick>().any { it.axes == listOf(255, 128, 128, 128) }
+                }
+            }
+        }
+
     // ------------------------------------------------------------------ S9
 
     /** S9 文本指令：发送完整会话，包间间隔 150ms。 */
