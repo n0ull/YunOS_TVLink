@@ -38,7 +38,10 @@ class AndroidPlatformServices(
     private val connectivity =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    /** The Wi-Fi network active at construction, replayed first so a handover before collection is not lost. */
+    /** Wi-Fi networks this host has observed; only their loss is reported as a Wi-Fi loss. */
+    private val wifiNetworks = WifiNetworkTracker()
+
+    /** A Wi-Fi network present at construction, replayed first so a handover before collection is not lost. */
     private val initialObservation: WifiObservation.Available? = initialWifiObservation()
 
     override val clock: MonotonicClock = SystemMonotonicClock
@@ -94,7 +97,7 @@ class AndroidPlatformServices(
                     // the identity DeviceLink merges, so a repeated address/prefix with a
                     // missing SSID still counts as a different network when the handle changes.
                     override fun onAvailable(network: Network) {
-                        if (isWifi(network)) {
+                        if (wifiNetworks.onAvailable(networkId(network), isWifi(network))) {
                             trySend(availableObservation(network, connectivity.getLinkProperties(network)))
                         }
                     }
@@ -103,7 +106,8 @@ class AndroidPlatformServices(
                         network: Network,
                         capabilities: NetworkCapabilities,
                     ) {
-                        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        val isWifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        if (wifiNetworks.onAvailable(networkId(network), isWifi)) {
                             trySend(availableObservation(network, connectivity.getLinkProperties(network)))
                         }
                     }
@@ -112,25 +116,26 @@ class AndroidPlatformServices(
                         network: Network,
                         linkProperties: LinkProperties,
                     ) {
-                        if (isWifi(network)) {
+                        if (wifiNetworks.onAvailable(networkId(network), isWifi(network))) {
                             trySend(availableObservation(network, linkProperties))
                         }
                     }
 
                     override fun onLost(network: Network) {
-                        trySend(WifiObservation.Lost(networkId(network)))
+                        val lostId = networkId(network)
+                        if (wifiNetworks.onLost(lostId)) {
+                            trySend(WifiObservation.Lost(lostId))
+                        }
                     }
                 }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                connectivity.registerDefaultNetworkCallback(callback)
-            } else {
-                val request =
-                    NetworkRequest
-                        .Builder()
-                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                        .build()
-                connectivity.registerNetworkCallback(request, callback)
-            }
+            // One Wi-Fi-only request on every API level: the default-network callback would
+            // miss Wi-Fi changes whenever mobile data or a VPN is the default network.
+            val request =
+                NetworkRequest
+                    .Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+            connectivity.registerNetworkCallback(request, callback)
             awaitClose { connectivity.unregisterNetworkCallback(callback) }
         }
 
@@ -146,10 +151,12 @@ class AndroidPlatformServices(
 
     private fun networkId(network: Network): String = network.networkHandle.toString()
 
+    @Suppress("DEPRECATION") // allNetworks is the only way to snapshot a non-default Wi-Fi network.
     private fun initialWifiObservation(): WifiObservation.Available? {
-        val activeNetwork = connectivity.activeNetwork ?: return null
-        if (!isWifi(activeNetwork)) return null
-        return availableObservation(activeNetwork, connectivity.getLinkProperties(activeNetwork))
+        // Any current Wi-Fi network counts, not only the default/active one.
+        val wifiNetwork = connectivity.allNetworks.firstOrNull { isWifi(it) } ?: return null
+        wifiNetworks.seedWifi(networkId(wifiNetwork))
+        return availableObservation(wifiNetwork, connectivity.getLinkProperties(wifiNetwork))
     }
 
     private fun identityFrom(linkProperties: LinkProperties?): WifiIdentity {
@@ -160,4 +167,35 @@ class AndroidPlatformServices(
             prefixLength = ipv4Link?.prefixLength,
         )
     }
+}
+
+/**
+ * Wi-Fi networks observed by the host, by system network id. System callbacks arrive on
+ * binder threads, so every decision is synchronized. A network is recorded only when it
+ * was observed as Wi-Fi, hence a loss is reported exactly for those networks and never
+ * for mobile-data or VPN networks that were never Wi-Fi.
+ */
+internal class WifiNetworkTracker {
+    private val wifiNetworkIds = mutableSetOf<String>()
+
+    /** Records [networkId] when [isWifi]; returns whether the caller should emit it. */
+    @Synchronized
+    fun onAvailable(
+        networkId: String,
+        isWifi: Boolean,
+    ): Boolean {
+        if (!isWifi) return false
+        wifiNetworkIds += networkId
+        return true
+    }
+
+    /** Seeds a network already known to be Wi-Fi (the construction-time snapshot). */
+    @Synchronized
+    fun seedWifi(networkId: String) {
+        wifiNetworkIds += networkId
+    }
+
+    /** Returns true exactly once when a previously observed Wi-Fi network is lost. */
+    @Synchronized
+    fun onLost(networkId: String): Boolean = wifiNetworkIds.remove(networkId)
 }

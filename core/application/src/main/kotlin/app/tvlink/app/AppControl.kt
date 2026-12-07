@@ -9,10 +9,8 @@ import app.tvlink.link.Discovery
 import app.tvlink.link.LaneFailure
 import app.tvlink.link.LanePhase
 import app.tvlink.link.RetryOutcome
-import app.tvlink.link.WifiIdentityTracker
 import app.tvlink.link.WifiObservation
 import app.tvlink.link.isIpLiteral
-import app.tvlink.link.productionDiscoveryInput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -34,9 +32,10 @@ internal class AppControl(
     private val services: PlatformServices,
 ) : TvLinkApp {
     private val controlLoop = ControlLoop()
-    private val wifiTracker = WifiIdentityTracker()
-    private val discovery =
-        Discovery(services.discoveryInput ?: productionDiscoveryInput(wifiTracker, services.ports))
+
+    // DeviceLink owns the Wi-Fi identity and assembles production discovery when the
+    // platform supplies no scripted input; this turn only forwards raw observations.
+    private val discovery = Discovery(services.discoveryInput, services.ports)
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
     private val selection = DeviceSelection(services.ports, services.clock, retryScope = scope)
     private val noticeQueue = NoticeQueue()
@@ -392,9 +391,10 @@ internal class AppControl(
     }
 
     private fun closeDiscovery(deadlineMillis: Long): CloseReport {
+        val remainingMs = (deadlineMillis - services.clock.nowMillis()).coerceAtLeast(0L)
         val report =
             try {
-                discovery.close()
+                discovery.close(remainingMs)
             } catch (_: Exception) {
                 return CloseReport(false, "DeviceLink", 1)
             }
@@ -445,19 +445,18 @@ internal class AppControl(
 
     /**
      * One merged Wi-Fi route invalidation, applied in this turn: DeviceLink has already
-     * discarded duplicate and late old-network observations. The published snapshot
-     * decides whether a selection was live: only then disconnect, prompt and rescan.
+     * merged the observation, discarded duplicates and late old-network reports, and
+     * invalidated the old scan. The selection owner decides whether a target was live:
+     * only then disconnect, prompt and rescan.
      * History is retained and startup restore is permanently cancelled either way.
      */
     private fun applyWifiObservation(observation: WifiObservation) {
         controlLoop.requireTurn()
         if (isClosed) return
-        if (!wifiTracker.onObservation(observation)) return
+        if (!discovery.onWifiObservation(observation)) return
         canRestoreOnStartup = false
-        discovery.invalidateNetwork()
         val current = mutableState.value
-        val hasPublishedSelection = current.settings.ip.isNotBlank()
-        if (!hasPublishedSelection) {
+        if (!selection.hasSelection()) {
             mutableState.value = current.copy(searching = false, devices = emptyList())
             return
         }

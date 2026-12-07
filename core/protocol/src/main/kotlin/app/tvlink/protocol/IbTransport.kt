@@ -210,7 +210,7 @@ class IbTransport(
     /** Sends the fixed post-HELLO frames: empty MODULEINFO, then CHANGETYPE default mode. */
     private fun announceDefaultMode(): Boolean {
         if (!sendFrameDirect(IbConst.REQ_MODULEINFO, ByteArray(0))) return false
-        val defaultModeBody = "[${IbConst.CHANGETYPE_DEFAULT}]".toByteArray(Charsets.UTF_8)
+        val defaultModeBody = IbCodec.changeTypeCommand(IbConst.CHANGETYPE_DEFAULT).body.toByteArray(Charsets.UTF_8)
         return sendFrameDirect(IbConst.REQ_CHANGETYPE, defaultModeBody)
     }
 

@@ -7,8 +7,8 @@ import app.tvlink.link.IbWriterHandle
 import app.tvlink.link.IdcWriteAdmission
 import app.tvlink.link.IdcWriterHandle
 import app.tvlink.link.MonotonicClock
+import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbCommand
-import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IbTransport
 import app.tvlink.protocol.IdcTransport
 import kotlinx.coroutines.CancellationException
@@ -283,10 +283,12 @@ internal class RcController(
     private fun keyCommand(
         spec: KeySpec,
         pressed: Boolean,
-    ): IbCommand {
-        val pressedFlag = if (pressed) 1 else 0
-        return IbCommand(IbConst.PROTO_MOUSE, "[1,${spec.ibCode},0,0,$pressedFlag]")
-    }
+    ): IbCommand =
+        if (pressed) {
+            IbCodec.keyDownCommand(spec.ibCode)
+        } else {
+            IbCodec.keyUpCommand(spec.ibCode)
+        }
 
     private companion object {
         const val IB_VERSION_GATE = 313

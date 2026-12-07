@@ -111,6 +111,46 @@ class HistoryStoreTest {
             assertEquals(2, f.writes.size)
         }
 
+    @Test
+    fun aColdStartRecordReconnectingUnchangedIsNotRewrittenButNewMetadataAndForgetStillApply() =
+        runTest {
+            val f = Fixture(this)
+            val target = DeviceTarget("127.0.0.1")
+            f.control.turn { f.history.loadOnce() }
+            runCurrent()
+            f.read.complete(HistoryRead.Found(target))
+            runCurrent()
+            assertEquals(target, f.control.turn { f.history.record })
+
+            // Same target, metadata completely unchanged: disk already holds it verbatim.
+            f.control.turn { f.history.remember(1, target) }
+            runCurrent()
+            assertEquals(emptyList(), f.writes)
+
+            // IDC enrichment under the same selection still lands on disk.
+            val enriched = target.copy(name = "TV")
+            f.control.turn { f.history.remember(1, enriched) }
+            runCurrent()
+            assertEquals(listOf(enriched), f.writes.map { it.target })
+            val enrichedWrite = f.writes.single()
+            enrichedWrite.done.complete(true)
+            runCurrent()
+
+            // Forgetting then discards the forgotten selection's late enrichment.
+            f.control.turn { f.history.forget(1) }
+            runCurrent()
+            assertEquals(listOf(enriched, null), f.writes.map { it.target })
+            val forgetWrite = f.writes.last()
+            forgetWrite.done.complete(true)
+            runCurrent()
+            f.control.turn { f.history.remember(1, enriched.copy(name = "Late TV")) }
+            runCurrent()
+
+            assertEquals(2, f.writes.size)
+            assertNull(f.control.turn { f.history.record })
+            assertEquals(0, f.saveFailures)
+        }
+
     private class Fixture(
         scope: TestScope,
     ) {

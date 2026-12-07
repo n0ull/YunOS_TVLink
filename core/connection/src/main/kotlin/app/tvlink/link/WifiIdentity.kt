@@ -52,7 +52,7 @@ sealed interface WifiObservation {
  * The first observation, and the first observation after the current network was lost
  * (which already invalidated), only establish the current identity.
  */
-class WifiIdentityTracker {
+internal class WifiIdentityTracker {
     private val lock = Any()
 
     /** Live networks by first-seen order; removed only when reported lost. */
@@ -82,7 +82,7 @@ class WifiIdentityTracker {
             currentNetworkId?.let { links[it] }
         }
 
-    fun currentNetworkId(): String? = synchronized(lock) { currentNetworkId }
+    internal fun currentNetworkId(): String? = synchronized(lock) { currentNetworkId }
 
     private fun onAvailableLocked(observation: WifiObservation.Available): Boolean {
         val networkId = observation.networkId
@@ -163,7 +163,7 @@ class WifiIdentityTracker {
  * identity it falls back to the local LAN address for mDNS and skips the sweep while
  * the prefix is unknown, instead of guessing a subnet.
  */
-fun productionDiscoveryInput(
+internal fun productionDiscoveryInput(
     tracker: WifiIdentityTracker,
     ports: ConnectionPorts,
 ): SocketDiscovery =

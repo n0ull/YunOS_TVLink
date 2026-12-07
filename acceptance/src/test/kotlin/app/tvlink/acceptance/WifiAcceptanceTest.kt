@@ -69,6 +69,50 @@ class WifiAcceptanceTest {
             }
         }
 
+    /** S6 Wi-Fi 变化：丢失触发的重扫随后由新网络的 Available 建立身份并刷新，不二次断开或误连。 */
+    @Test
+    fun `S6 a loss followed by a new network available rescans on the new network`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = env.lan.addHost("192.168.1.20", "TV")
+                app.start()
+                env.sendWifi(wifiAvailable("wifi-a"))
+                runCurrent()
+                app.connect("192.168.1.20")
+                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
+                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                val attemptsBefore = host.attempts(Channel.IDC) + host.attempts(Channel.IB)
+
+                env.sendWifi(Lost("wifi-a"))
+                runCurrent()
+
+                assertEquals(DevicePicker, app.state.value.screen)
+
+                // The rescan above started with no current identity; the new network's
+                // Available establishes one and refreshes that still-running scan.
+                env.sendWifi(wifiAvailable("wifi-b", address = "192.168.2.50"))
+                runCurrent()
+
+                awaitCondition {
+                    app.state.value.devices
+                        .any { it.ip == host.ip }
+                }
+                assertEquals(DevicePicker, app.state.value.screen)
+                assertEquals(
+                    1,
+                    app.state.value.notices
+                        .count { it.text == "Wi-Fi 已变化，已断开当前设备，请重新搜索" },
+                )
+                assertEquals(
+                    "192.168.1.20",
+                    app.state.value.history
+                        ?.ip,
+                )
+                advance(5_000)
+                assertEquals(attemptsBefore, host.attempts(Channel.IDC) + host.attempts(Channel.IB))
+            }
+        }
+
     /** S6 Wi-Fi 变化：同地址同前缀且 SSID 缺失时换网，已连接仍断开、提示、重扫且不自动恢复。 */
     @Test
     fun `S6 a network switch with the same address and missing SSID disconnects and rescans`() =

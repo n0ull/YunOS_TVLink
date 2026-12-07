@@ -53,6 +53,12 @@ class DiscoveryTest {
         fun finish() = onFinished()
     }
 
+    private fun available(networkId: String): WifiObservation.Available =
+        WifiObservation.Available(
+            networkId,
+            WifiIdentity(address = "192.168.1.50", prefixLength = 24),
+        )
+
     private fun candidate(
         ip: String,
         source: DiscoveredSource,
@@ -181,6 +187,49 @@ class DiscoveryTest {
     }
 
     @Test
+    fun lostThenAvailableRestartsAScanThatStartedWithoutIdentity() {
+        val input = ScriptedInput()
+        val discovery = Discovery(input)
+        assertFalse(discovery.onWifiObservation(available("wifi-a")))
+
+        discovery.start()
+        assertTrue(discovery.onWifiObservation(WifiObservation.Lost("wifi-a")))
+        assertFalse(discovery.state.value.scanning)
+
+        // The automatic rescan after the loss starts with no current identity left.
+        discovery.start()
+        input.emit(candidate("192.168.1.20", DiscoveredSource.SCAN, name = "TV"))
+        assertEquals(1, discovery.state.value.devices.size)
+
+        // The new network's Available establishes a usable identity while that rescan is
+        // still running, so DeviceLink restarts it instead of keeping the fallback scan.
+        assertFalse(discovery.onWifiObservation(available("wifi-b")))
+        assertEquals(3, input.handles.size)
+        assertTrue(discovery.state.value.scanning)
+        assertTrue(
+            discovery.state.value.devices
+                .isEmpty(),
+        )
+
+        // A repeated observation on the now-current network keeps the restarted scan.
+        assertFalse(discovery.onWifiObservation(available("wifi-b")))
+        assertEquals(3, input.handles.size)
+    }
+
+    @Test
+    fun closeHonoursTheCallerTimeout() {
+        val input = ScriptedInput()
+        val discovery = Discovery(input)
+        discovery.start()
+
+        val report = discovery.close(200L)
+
+        assertFalse(report.closed)
+        assertEquals(CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = 1), report)
+        input.releaseAllHandles()
+    }
+
+    @Test
     fun mdnsSenderMovingAddressReplacesItsAnnouncementButKeepsDirectResult() {
         val input = ScriptedInput()
         val discovery = Discovery(input)
@@ -222,7 +271,7 @@ class DiscoveryTest {
         discovery.start()
         val reportHolder = arrayOfNulls<CloseReport>(1)
         val closer =
-            Thread({ reportHolder[0] = discovery.close() }).apply {
+            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
                 isDaemon = true
                 start()
             }
@@ -234,7 +283,7 @@ class DiscoveryTest {
 
         assertFalse(closer.isAlive)
         assertEquals(CloseReport(closed = true), reportHolder[0])
-        assertEquals(reportHolder[0], discovery.close())
+        assertEquals(reportHolder[0], discovery.close(5_000L))
     }
 
     @Test
@@ -246,7 +295,7 @@ class DiscoveryTest {
         discovery.stop()
         val reportHolder = arrayOfNulls<CloseReport>(1)
         val closer =
-            Thread({ reportHolder[0] = discovery.close() }).apply {
+            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
                 isDaemon = true
                 start()
             }
@@ -267,7 +316,7 @@ class DiscoveryTest {
         assertEquals(2, input.handles.size)
         val reportHolder = arrayOfNulls<CloseReport>(1)
         val closer =
-            Thread({ reportHolder[0] = discovery.close() }).apply {
+            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
                 isDaemon = true
                 start()
             }
@@ -293,7 +342,7 @@ class DiscoveryTest {
 
         val reportHolder = arrayOfNulls<CloseReport>(1)
         val closer =
-            Thread({ reportHolder[0] = discovery.close() }).apply {
+            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
                 isDaemon = true
                 start()
             }
@@ -310,14 +359,14 @@ class DiscoveryTest {
 
         val reportHolder = arrayOfNulls<CloseReport>(1)
         val closer =
-            Thread({ reportHolder[0] = discovery.close() }).apply {
+            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
                 isDaemon = true
                 start()
             }
         closer.join(3000)
         assertFalse(closer.isAlive)
         assertFalse(reportHolder[0]?.closed ?: true)
-        assertEquals(reportHolder[0], discovery.close())
+        assertEquals(reportHolder[0], discovery.close(5_000L))
     }
 
     @Test

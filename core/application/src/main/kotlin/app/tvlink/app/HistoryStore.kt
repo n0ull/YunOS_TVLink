@@ -40,6 +40,9 @@ internal class HistoryStore(
 
     var record: DeviceTarget? = null
         private set
+
+    /** True while [record] is still exactly the record loaded from disk at startup. */
+    private var recordFromColdStartLoad = false
     private var latestSelectionId = 0L
     private var hasStartedLoad = false
     private var unsaved: Write? = null
@@ -69,6 +72,7 @@ internal class HistoryStore(
                     startWrite(next)
                 } else if (!operation.timedOut) {
                     record = (result as? HistoryRead.Found)?.target
+                    recordFromColdStartLoad = record != null
                     onLoaded(result)
                 }
             }
@@ -81,7 +85,14 @@ internal class HistoryStore(
     ) {
         control.requireTurn()
         if (closing != null || selectionId < latestSelectionId) return
-        if (selectionId == latestSelectionId && (record == null || record == target)) return
+        if (recordFromColdStartLoad && record == target) {
+            // The cold-start record reconnected with metadata completely unchanged and is
+            // already on disk verbatim: adopt this selection without rewriting it. A record
+            // written during this session still goes through the normal write path.
+            latestSelectionId = selectionId
+            return
+        }
+        if (selectionId == latestSelectionId && record == null) return
         latestSelectionId = selectionId
         queueWrite(target)
     }
@@ -105,6 +116,7 @@ internal class HistoryStore(
 
     private fun queueWrite(target: DeviceTarget?) {
         val write = Write(target)
+        recordFromColdStartLoad = false
         record = target
         unsaved = write
         if (active == null) startWrite(write)

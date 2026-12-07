@@ -54,12 +54,21 @@ interface DiscoveryInput {
 /**
  * Owns scan state: generations, candidate merging and the 256-card cap.
  *
+ * DeviceLink's single owner of Wi-Fi identity and production discovery assembly: when
+ * [discoveryInput] is null (production) this class assembles the real socket discovery
+ * from its own [WifiIdentityTracker]; tests pass a scripted input instead. The caller
+ * observes Wi-Fi routes only through [onWifiObservation].
+ *
  * Callbacks are tagged with the epoch that started them, because a blocked socket worker
  * from an older scan can still report late; those reports must never land in a newer scan.
  */
 class Discovery(
-    private val input: DiscoveryInput,
+    discoveryInput: DiscoveryInput?,
+    ports: ConnectionPorts = ConnectionPorts(),
 ) {
+    private val wifiTracker = WifiIdentityTracker()
+    private val input: DiscoveryInput = discoveryInput ?: productionDiscoveryInput(wifiTracker, ports)
+
     data class State(
         val scanning: Boolean = false,
         val devices: List<DiscoveredDevice> = emptyList(),
@@ -164,6 +173,39 @@ class Discovery(
         staleHandle?.stop()
     }
 
+    /**
+     * Merges one platform Wi-Fi observation into DeviceLink's single valid identity.
+     *
+     * Duplicate and late old-network observations are discarded here. A route change
+     * invalidates the current scan inside DeviceLink (candidates cleared, input stopped).
+     * When a `Lost` forced an automatic rescan that started with no known identity, the
+     * next `Available` that establishes a usable address/prefix while that scan is still
+     * running restarts the scan so production discovery binds the real subnet instead of
+     * the fallback address it started with.
+     *
+     * @return true exactly once per route invalidation, so the caller can disconnect a
+     * live selection, prompt and rescan; false for duplicates, fill-in of unknown fields,
+     * establishment, and discarded late observations.
+     */
+    fun onWifiObservation(observation: WifiObservation): Boolean {
+        val hadUsableIdentity = wifiTracker.current().isUsable()
+        val isRouteInvalidation = wifiTracker.onObservation(observation)
+        if (isRouteInvalidation) {
+            invalidateNetwork()
+            return true
+        }
+        if (observation is WifiObservation.Available && !hadUsableIdentity && wifiTracker.current().isUsable()) {
+            val shouldRestart =
+                synchronized(lock) {
+                    !isClosed && mutableState.value.scanning
+                }
+            if (shouldRestart) start()
+        }
+        return false
+    }
+
+    private fun WifiIdentity?.isUsable(): Boolean = this != null && address != null && prefixLength != null
+
     /** The card must still belong to the current scan; anything else has expired. */
     fun resolve(
         scanId: Long,
@@ -178,10 +220,11 @@ class Discovery(
         }
 
     /**
-     * Seals the scan, stops its input, then waits for the started workers to actually exit.
+     * Seals the scan, stops its input, then waits up to [timeoutMs] (the caller's remaining
+     * share of the common close deadline) for the started workers to actually exit.
      * Concurrent callers share the one report instead of racing ahead of the workers.
      */
-    fun close(): CloseReport {
+    fun close(timeoutMs: Long): CloseReport {
         val staleHandle: DiscoveryHandle?
         synchronized(lock) {
             val settled = closeReport
@@ -200,7 +243,7 @@ class Discovery(
         val report =
             try {
                 staleHandle?.stop()
-                awaitAllHandlesSettled()
+                awaitAllHandlesSettled(timeoutMs)
             } catch (e: Exception) {
                 if (e is InterruptedException) Thread.currentThread().interrupt()
                 CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = 1)
@@ -217,9 +260,12 @@ class Discovery(
      * already stopped or replaced and a start that was still in flight when close began.
      */
     @Throws(InterruptedException::class)
-    private fun awaitAllHandlesSettled(): CloseReport {
-        val deadlineNanos = System.nanoTime() + CLOSE_TIMEOUT_MS * 1_000_000L
-        var isSettled = false
+    private fun awaitAllHandlesSettled(timeoutMs: Long): CloseReport {
+        val deadlineNanos = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        var isSettled =
+            synchronized(lock) {
+                startsInFlight == 0 && unsettledHandles.isEmpty()
+            }
         while (!isSettled && System.nanoTime() < deadlineNanos) {
             val handlesToAwait =
                 synchronized(lock) {
@@ -354,6 +400,5 @@ class Discovery(
 
     private companion object {
         const val MAX_CANDIDATES = 256
-        const val CLOSE_TIMEOUT_MS = 5000L
     }
 }

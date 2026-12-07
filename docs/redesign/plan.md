@@ -62,11 +62,11 @@
 ### 切片 4c：S6 Wi-Fi 变化
 
 - **场景**：S6。
-- **模块**由 Host 经 `PlatformServices` 提供网络身份观测。DeviceLink 装配生产发现，接管有效 Wi-Fi 身份和失效通知。AppControl 根据已发布的选台快照执行断开、提示与重扫。
+- **模块**由 Host 经 `PlatformServices` 提供网络身份观测。DeviceLink 装配生产发现，接管有效 Wi-Fi 身份和失效通知。AppControl 根据 DeviceSelection 的选台状态执行断开、提示与重扫。
 - **迁移**将 `SocketDiscovery` 的构造和 `WifiIdentityTracker` 的使用收回 DeviceLink，移除 Host 中扫描回调所读的身份副本。平台提供系统网络标识和发现所需的地址、前缀。
 - **完成标准**包括 S6 全部用例。同网络重复观测保留当前扫描。即使地址、前缀相同且 SSID 缺失，换网也会清除候选并作废旧扫描。旧网络的迟到通知由所有者丢弃。启动前失效只处理一次，历史保留，设备页等待用户重新选台。
 - **前置**：切片 4a（历史）与 4b（连接状态）。
-- **状态** [x] 完成。S6 的 7 项（丢失与同地址换网的断开、提示与重扫，同网络重复观测保留扫描与连接，扫描中换网清除候选，旧网络迟到观测丢弃，启动前失效）全部通过；S1/S2/S3/S4/S5/S7/S14/S15/S16 已实现场景回归通过（定向验收 55 项）。全量验收 87 项中 30 项失败均为切片 5–9 尚未实现的 S8–S13 既有失败。DeviceLink 接管生产发现装配与 Wi-Fi 身份合并，单测覆盖重复观测去重、SSID 缺失换网、旧网络迟到丢弃和按当前身份扫描；Host 不再构造 `SocketDiscovery` 或持有 tracker，由 `checkTargetArchitecture` 源码约束把守。受影响模块单测（DeviceLink 90、AppControl 35、Android 5）、ktlint/detekt、架构检查和 APK 组装通过。
+- **状态** [x] 完成。S6 的 8 项（丢失与同地址换网的断开、提示与重扫，丢失后新网络可用时刷新重扫，同网络重复观测保留扫描与连接，扫描中换网清除候选，旧网络迟到观测丢弃，启动前失效）全部通过；S1/S2/S3/S4/S5/S7/S14/S15/S16 已实现场景回归通过（定向验收 56 项）。复盘 #1 修正已落实：DeviceLink（`Discovery`）是唯一 Wi-Fi 身份所有者并在无可控发现输入时装配生产发现，`Lost → Available` 时在扫描仍运行时以新身份重启扫描，AppControl 只经单一观测入口收 route 失效并按 `DeviceSelection` 选台状态断开、提示与重扫；Host 统一 Wi-Fi 专用网络请求且只对曾观测为 Wi-Fi 的网络报告丢失，启动快照不只看默认网络；IB 按键与 `CHANGETYPE` 报文体由 Protocol 类型化工厂构造，`IbCommand` 原始构造收紧为 Protocol 内部；`Discovery.close` 接收共同截止的剩余时间，关闭中连接仍占槽的既有语义不变；冷启动加载的历史记录在元数据未变时重连不重写磁盘。`checkTargetArchitecture` 同时把守 Host 与 AppControl 不引用生产发现装配与 Wi-Fi tracker。受影响模块单测（Protocol 76、DeviceLink 92、AppControl 36、Android 8）、ktlint/detekt、架构检查和 APK 组装通过。
 
 ### 切片 5：S8 触控板、手柄、方向盘
 
@@ -146,6 +146,7 @@
 ## 未决问题
 
 - R6 确认独立 `:acceptance` 使用的 Android 插件与实际单测任务名。当前 JVM 入口是 `:acceptance:test`。
+- **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型。签收随 R6 发布门禁复核。
 
 ## 架构检查方案
 

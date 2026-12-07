@@ -47,8 +47,8 @@ class IbTransportTest {
                 val transport = IbTransport("127.0.0.1", tv.port)
                 try {
                     assertNotNull(transport.connect(3000))
-                    val down = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
-                    val up = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,0]")
+                    val down = IbCodec.keyDownCommand(103)
+                    val up = IbCodec.keyUpCommand(103)
                     val outcome = withTimeout(3000) { transport.writeBatch(listOf(down, up)).await() }
                     val written = outcome as IbTransport.WriteResult.Written
                     assertEquals(2, written.completedFrames)
@@ -75,7 +75,7 @@ class IbTransportTest {
                 val transport = IbTransport("127.0.0.1", tv.port)
                 try {
                     assertNotNull(transport.connect(3000))
-                    val mouse = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+                    val mouse = IbCodec.keyDownCommand(103)
                     val invalidBatches =
                         listOf(
                             listOf(IbCommand(272, "{}")), // multitouch type is outside the batch whitelist
@@ -111,7 +111,7 @@ class IbTransportTest {
                 val transport = IbTransport("127.0.0.1", tv.port)
                 try {
                     assertNotNull(transport.connect(3000))
-                    val down = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+                    val down = IbCodec.keyDownCommand(103)
                     val revoked = transport.writeBatch(listOf(down)) { false }.await()
                     assertEquals(
                         IbTransport.WriteResult.NotWritten("Revoked", IbTransport.WriteResult.NoWrite.UNUSABLE),
@@ -135,8 +135,8 @@ class IbTransportTest {
                 try {
                     assertNotNull(transport.connect(3000))
                     val permissionCalls = AtomicInteger()
-                    val down = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
-                    val up = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,0]")
+                    val down = IbCodec.keyDownCommand(103)
+                    val up = IbCodec.keyUpCommand(103)
                     val outcome =
                         transport.writeBatch(listOf(down, up)) { permissionCalls.incrementAndGet() == 1 }.await()
                     assertEquals(IbTransport.WriteResult.Failed(1, "Revoked"), outcome)
@@ -156,7 +156,7 @@ class IbTransportTest {
                 val releaseWriter = CountDownLatch(1)
                 try {
                     assertNotNull(transport.connect(3000))
-                    val mouse = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+                    val mouse = IbCodec.keyDownCommand(103)
                     val first =
                         transport.writeBatch(listOf(mouse)) {
                             writerEntered.countDown()
@@ -193,7 +193,7 @@ class IbTransportTest {
                     val releaseReceipt = CompletableFuture<Unit>()
                     try {
                         assertNotNull(transport.connect(3_000))
-                        val mouse = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+                        val mouse = IbCodec.keyDownCommand(103)
                         val result = transport.writeBatch(listOf(mouse)) { allowWrite.await(3, TimeUnit.SECONDS) }
                         result.invokeOnCompletion {
                             receiptEntered.countDown()

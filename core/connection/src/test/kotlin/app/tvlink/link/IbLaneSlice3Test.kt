@@ -1,7 +1,6 @@
 package app.tvlink.link
 
 import app.tvlink.protocol.IbCodec
-import app.tvlink.protocol.IbCommand
 import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
@@ -138,7 +137,7 @@ class IbLaneSlice3Test {
                 selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
                 awaitCondition { selection.state.ibPhase == LanePhase.CONNECTED }
                 val selectionId = selection.state.selectionId
-                val mouseDown = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+                val mouseDown = IbCodec.keyDownCommand(103)
 
                 repeat(8) {
                     val admission = selection.writeIb(selectionId, listOf(mouseDown))
@@ -368,7 +367,7 @@ class IbLaneSlice3Test {
             selection.state.phase == LanePhase.CONNECTED && selection.state.ibPhase == LanePhase.CONNECTED
         }
         clock.gate.set(gate)
-        val mouse = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+        val mouse = IbCodec.keyDownCommand(103)
         assertIs<IbWriteAdmission.Accepted>(selection.writeIb(chosen.selectionId, listOf(mouse)))
         assertTrue(gate.entered.await(3, TimeUnit.SECONDS))
     }

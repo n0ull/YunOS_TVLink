@@ -154,8 +154,14 @@ class DeviceSelection internal constructor(
 
     fun currentSelectionId(): Long = synchronized(lock) { selectionCounter }
 
+    /** True while a target is selected (connecting, connected or retrying); false once cleared. */
+    fun hasSelection(): Boolean =
+        synchronized(lock) {
+            !isClosed && state.target != null
+        }
+
     /** The target lease check: true only while [selectionId] is the live, unrevoked selection. */
-    fun permits(selectionId: Long): Boolean =
+    internal fun permits(selectionId: Long): Boolean =
         synchronized(lock) {
             !isClosed && selectionCounter == selectionId && state.target != null
         }

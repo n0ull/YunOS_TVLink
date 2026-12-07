@@ -29,8 +29,14 @@ data class IbHello(
     val sessionId: String,
 )
 
-/** One IB batch entry: a frame type plus its text body, encoded as UTF-8 on the wire. */
-data class IbCommand(
+/**
+ * One IB batch entry: a frame type plus its text body, encoded as UTF-8 on the wire.
+ *
+ * The raw constructor is internal to Protocol: callers outside this module build commands
+ * through the typed factories on [IbCodec] instead of splicing frame bodies themselves.
+ */
+@ConsistentCopyVisibility
+data class IbCommand internal constructor(
     val type: Int,
     val body: String,
 )
@@ -54,6 +60,15 @@ object IbCodec {
     )
 
     fun encodeHello(reserve: Int): ByteArray = encodeFrame(IbConst.REQ_HELLO, ByteArray(0), reserve, helloId = 0)
+
+    /** Typed factory for one IB key-down body (`[1,<code>,0,0,1]`). */
+    fun keyDownCommand(keyCode: Int): IbCommand = IbCommand(IbConst.PROTO_MOUSE, "[1,$keyCode,0,0,1]")
+
+    /** Typed factory for one IB key-up body (`[1,<code>,0,0,0]`). */
+    fun keyUpCommand(keyCode: Int): IbCommand = IbCommand(IbConst.PROTO_MOUSE, "[1,$keyCode,0,0,0]")
+
+    /** Typed factory for one CHANGETYPE body (`[<mode>]`). */
+    fun changeTypeCommand(mode: Int): IbCommand = IbCommand(IbConst.REQ_CHANGETYPE, "[$mode]")
 
     /**
      * Encodes one upstream frame. The checksum folds the signed session id in as-is: a negative

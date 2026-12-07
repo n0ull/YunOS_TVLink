@@ -145,14 +145,15 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
             val isHostSource = path.startsWith("clients/android/src/main/java/app/tvlink/host/")
+            val isAppSource = path.startsWith("core/application/src/main/kotlin/app/tvlink/app/")
             for (line in source.readLines()) {
                 if (forbiddenImport.containsMatchIn(line)) {
                     violations.add("$path: new code must not reference old code: ${line.trim()}")
                 }
                 // Slice 4c: production discovery and Wi-Fi identity are owned by DeviceLink.
-                if (isHostSource && (line.contains("SocketDiscovery") || line.contains("WifiIdentityTracker"))) {
+                if ((isHostSource || isAppSource) && (line.contains("SocketDiscovery") || line.contains("WifiIdentityTracker") || line.contains("productionDiscoveryInput"))) {
                     violations.add(
-                        "$path: Host must not construct SocketDiscovery or own WifiIdentityTracker; " +
+                        "$path: Host/AppControl must not construct SocketDiscovery, own WifiIdentityTracker or assemble productionDiscoveryInput; " +
                             "DeviceLink assembles production discovery and owns Wi-Fi identity: ${line.trim()}",
                     )
                 }
