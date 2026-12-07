@@ -6,6 +6,7 @@ import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.MonotonicClock
 import app.tvlink.link.WifiObservation
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +46,67 @@ interface PlatformServices {
      */
     val keyVibrate: () -> Unit
         get() = { }
+
+    /**
+     * Platform image validation and screenshot-file saving. The Android host supplies the
+     * real BitmapFactory/MediaStore implementation; tests supply a file-backed double.
+     */
+    val screenshotImages: ScreenshotImages
+        get() = MarkerOnlyScreenshotImages
+}
+
+/** Outcome of writing one screenshot to platform storage; never inferred from a local cache. */
+sealed interface ScreenshotSaveResult {
+    data object Saved : ScreenshotSaveResult
+
+    /** Legacy external-storage write permission was denied, so nothing was saved. */
+    data object PermissionDenied : ScreenshotSaveResult
+
+    data class Failed(
+        val reason: String,
+    ) : ScreenshotSaveResult
+}
+
+/**
+ * The platform half of screenshot handling: whether a received JPEG can be decoded within
+ * the platform pixel budget, and writing one pinned image to `Pictures/TVLink`. Decoding
+ * and file I/O run off the control turn on the app dispatcher; the platform only ever
+ * receives the exact bytes of the image the caller pinned, never a "latest" substitute.
+ */
+interface ScreenshotImages {
+    fun isDecodable(jpeg: ByteArray): Boolean
+
+    suspend fun save(jpeg: ByteArray): ScreenshotSaveResult
+}
+
+internal object MarkerOnlyScreenshotImages : ScreenshotImages {
+    override fun isDecodable(jpeg: ByteArray): Boolean =
+        jpeg.size >= 4 &&
+            jpeg[0] == 0xFF.toByte() &&
+            jpeg[1] == 0xD8.toByte() &&
+            jpeg[jpeg.size - 2] == 0xFF.toByte() &&
+            jpeg[jpeg.size - 1] == 0xD9.toByte()
+
+    override suspend fun save(jpeg: ByteArray): ScreenshotSaveResult = ScreenshotSaveResult.Failed("Unavailable")
+}
+
+/**
+ * A counted read lease on one retained screenshot. [jpeg] is a copy owned by the lease;
+ * closing it returns the read slot and can unpin the preview frame. At most two leases
+ * (preview decode and save) may be outstanding at once.
+ */
+class ScreenshotImageLease internal constructor(
+    val imageId: Long,
+    val jpeg: ByteArray,
+    private val onRelease: () -> Unit,
+) : AutoCloseable {
+    private val isClosed = AtomicBoolean(false)
+
+    override fun close() {
+        if (isClosed.compareAndSet(false, true)) {
+            onRelease()
+        }
+    }
 }
 
 /** Access to the single history file. The app serializes the calls and runs them off the UI thread. */
@@ -398,7 +460,15 @@ interface TvLinkApp {
 
     fun cancelCapture()
 
-    fun saveScreenshot()
+    /** Saves exactly the retained image [imageId] (the preview frame the caller pinned). */
+    fun saveScreenshot(imageId: Long)
+
+    /**
+     * Acquires a counted read lease on the retained image [imageId] for preview decoding,
+     * or null when the image is gone, the read budget is full, or the app is closing.
+     * The caller must close the lease; while a preview lease is held its frame stays pinned.
+     */
+    fun acquireScreenshot(imageId: Long): ScreenshotImageLease?
 
     // Apps and properties
     fun apps(action: AppsAction)

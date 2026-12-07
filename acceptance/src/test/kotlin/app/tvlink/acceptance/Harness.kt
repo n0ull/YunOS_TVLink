@@ -78,7 +78,7 @@ class FakeHost(
     var idcLoginGate: CountDownLatch? = null
 
     private val messages = mutableListOf<TvMessage>()
-    private val screenshots = ArrayDeque<ByteArray>()
+    private val screenshots = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
     private val appsPages = ArrayDeque<AppsPage>()
     private val properties = mutableMapOf<String, String?>()
 
@@ -190,6 +190,7 @@ class FakeHost(
             IdcConst.ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
             IdcConst.ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds)
             IdcConst.ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
+            IdcConst.ID_CMD_SCREENSHOT_REQ -> recordScreenshotRequestFrame(frame, output)
             else -> Unit
         }
     }
@@ -264,6 +265,30 @@ class FakeHost(
         body.put(lpStringBody("""{"cmdReqID":$cmdReqId}"""))
         body.put(lpStringBody(params))
         output.write(IdcCodec.encodeFrame(IdcConst.ID_CMD_SYSPROP_RESP, ACCEPTANCE_CONN_KEY, body.array()))
+        output.flush()
+    }
+
+    private fun recordScreenshotRequestFrame(
+        frame: IdcCodec.Frame,
+        output: java.io.OutputStream,
+    ) {
+        val requests = readLpStrings(frame.body)
+        val cmdReqId =
+            requests
+                .firstOrNull()
+                ?.let { Regex(""""cmdReqID":(-?\d+)""").find(it) }
+                ?.groupValues
+                ?.get(1)
+                ?.toIntOrNull() ?: return
+        record(TvMessage.ScreenshotRequest(cmdReqId))
+        val jpeg = screenshots.poll() ?: return
+        output.write(
+            IdcCodec.encodeFrame(
+                IdcConst.ID_CMD_SCREENSHOT_RESP,
+                ACCEPTANCE_CONN_KEY,
+                IdcCodec.encodeScreenshotResponseBody(cmdReqId, jpeg),
+            ),
+        )
         output.flush()
     }
 
@@ -435,7 +460,9 @@ class FakeHost(
         val jsonBytes = json.toByteArray(Charsets.UTF_8)
         val projectionSize = if (projection == null) 0 else 4 + projection.size
         val body = ByteBuffer.allocate(12 + 4 + jsonBytes.size + projectionSize)
-        body.putInt((rcsVersion ?: 1L).toInt())
+        // A null rcsVersion is reported as login ver 0, which the product reads as
+        // "no version reported" (unknown), distinct from a positive below-gate version.
+        body.putInt((rcsVersion ?: 0L).toInt())
         body.putInt(ACCEPTANCE_CONN_KEY)
         body.putInt(0)
         body.putInt(jsonBytes.size)
@@ -450,10 +477,10 @@ class FakeHost(
     }
 
     override fun queueScreenshot(jpeg: ByteArray) {
-        screenshots.addLast(jpeg)
+        screenshots.add(jpeg)
     }
 
-    fun takeScreenshot(): ByteArray? = screenshots.removeFirstOrNull()
+    fun takeScreenshot(): ByteArray? = screenshots.poll()
 
     override fun queueAppsPage(page: AppsPage) {
         appsPages.addLast(page)

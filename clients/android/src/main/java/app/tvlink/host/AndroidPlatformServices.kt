@@ -13,6 +13,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.PlatformServices
+import app.tvlink.app.ScreenshotImages
 import app.tvlink.link.MonotonicClock
 import app.tvlink.link.SystemMonotonicClock
 import app.tvlink.link.WifiIdentity
@@ -45,6 +46,7 @@ class AndroidPlatformServices(
     private val initialObservation: WifiObservation.Available? = initialWifiObservation()
 
     override val clock: MonotonicClock = SystemMonotonicClock
+    override val screenshotImages: ScreenshotImages = AndroidScreenshotImages(appContext)
     override val historyStorage: HistoryStorage =
         AndroidHistoryStorage { File(appContext.filesDir, "history.properties") }
 

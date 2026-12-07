@@ -73,6 +73,11 @@ class DeviceSelection internal constructor(
         val ibSessionId: Long = 0,
         /** Identity of the current IDC session attempt; increases on every new IDC session. */
         val idcSessionId: Long = 0,
+        /**
+         * IDC login version of the current session (the first login int), or null when the
+         * TV reported none. Only the accepted handshake sets it; discovery hints never do.
+         */
+        val rcsVersion: Int? = null,
         val deviceName: String = "",
         val deviceModel: String = "",
         val deviceUuid: String = "",
@@ -680,6 +685,7 @@ class DeviceSelection internal constructor(
                                 deviceName = info.name,
                                 deviceModel = info.model,
                                 deviceUuid = info.uuid,
+                                rcsVersion = info.rcsVersion,
                             )
                         }
                     }
@@ -880,8 +886,19 @@ class DeviceSelection internal constructor(
     ) {
         state =
             when (lane.channel) {
-                Channel.IDC -> state.copy(phase = phase, failure = failure, retryAtMillis = retryAt)
-                Channel.IB -> state.copy(ibPhase = phase, ibFailure = failure, ibRetryAtMillis = retryAt)
+                // A version reported by a dead session must not survive into the next one.
+                Channel.IDC -> {
+                    state.copy(
+                        phase = phase,
+                        failure = failure,
+                        retryAtMillis = retryAt,
+                        rcsVersion = if (phase == LanePhase.CONNECTED) state.rcsVersion else null,
+                    )
+                }
+
+                Channel.IB -> {
+                    state.copy(ibPhase = phase, ibFailure = failure, ibRetryAtMillis = retryAt)
+                }
             }
     }
 

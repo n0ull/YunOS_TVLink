@@ -235,7 +235,7 @@ class CastAndScreenshotAcceptanceTest {
     fun `S11 a capture shows the preview and the summary`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 host.queueScreenshot(jpeg(0xFF0000))
                 app.openMore(MorePage.SCREENSHOT)
 
@@ -254,7 +254,7 @@ class CastAndScreenshotAcceptanceTest {
     fun `S11 a burst requests five frames with 300 ms gaps`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 repeat(5) { host.queueScreenshot(jpeg(0xFF0000)) }
                 app.openMore(MorePage.SCREENSHOT)
 
@@ -273,18 +273,21 @@ class CastAndScreenshotAcceptanceTest {
     fun `S11 unsupported versions disable capture and unknown versions allow an attempt`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false) { rcsVersion = 2_100_200_799L }
                 app.openMore(MorePage.SCREENSHOT)
-
-                host.rcsVersion = 2_100_200_799L
                 advance(10)
+
                 assertEquals(CaptureAvailability.UNSUPPORTED, app.state.value.screenshot.availability)
                 app.capture()
                 advance(100)
                 assertEquals(0, host.received.count { it is TvMessage.ScreenshotRequest })
 
-                host.rcsVersion = null
+                // The version is a login fact: only a fresh IDC session can report a new one.
+                app.disconnect()
+                connect(app, env, ib = false) { rcsVersion = null }
+                app.openMore(MorePage.SCREENSHOT)
                 advance(10)
+
                 assertEquals(CaptureAvailability.UNKNOWN, app.state.value.screenshot.availability)
                 host.queueScreenshot(jpeg(0x00FF00))
                 app.capture()
@@ -302,19 +305,82 @@ class CastAndScreenshotAcceptanceTest {
     fun `S11 saving writes the displayed frame`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 val frame = jpeg(0x0000FF)
                 host.queueScreenshot(frame)
                 app.openMore(MorePage.SCREENSHOT)
                 app.capture()
                 advance(1_000)
-                assertNotNull(app.state.value.screenshot.displayedId)
+                val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
 
-                app.saveScreenshot()
+                app.saveScreenshot(displayedId)
                 advance(1_000)
 
                 val saved = Files.list(env.picturesDir).use { it.toList() }.single()
                 assertContentEquals(frame, Files.readAllBytes(saved))
+            }
+        }
+
+    /** S11 截屏：预览固定帧与后台最新帧不同时，保存写出固定的预览帧字节。 */
+    @Test
+    fun `S11 saving the pinned preview writes it instead of the background latest frame`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+                val previewFrame = jpeg(0xFF0000)
+                host.queueScreenshot(previewFrame)
+                app.openMore(MorePage.SCREENSHOT)
+                app.capture()
+                advance(1_000)
+                val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
+                assertEquals(displayedId, app.state.value.screenshot.latestId)
+
+                // The host preview holds a read lease on the frame it is showing, pinning it
+                // while a newer capture lands in the background.
+                val previewLease = assertNotNull(app.acquireScreenshot(displayedId))
+                val latestFrame = jpeg(0x00FF00)
+                host.queueScreenshot(latestFrame)
+                app.capture()
+                advance(1_000)
+
+                assertEquals(displayedId, app.state.value.screenshot.displayedId)
+                val latestId = assertNotNull(app.state.value.screenshot.latestId)
+                assertTrue(latestId != displayedId)
+                // Old and new image ids coexist: the background frame is still readable.
+                val latestLease = assertNotNull(app.acquireScreenshot(latestId))
+                assertContentEquals(latestFrame, latestLease.jpeg)
+                latestLease.close()
+
+                app.saveScreenshot(displayedId)
+                advance(1_000)
+                previewLease.close()
+
+                val saved = Files.list(env.picturesDir).use { it.toList() }.single()
+                assertContentEquals(previewFrame, Files.readAllBytes(saved))
+            }
+        }
+
+    /** S11 截屏：取消连拍后不再发请求，并给出结束原因。 */
+    @Test
+    fun `S11 cancelling a burst stops further requests and reports the reason`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+                repeat(5) { host.queueScreenshot(jpeg(0xFF0000)) }
+                app.openMore(MorePage.SCREENSHOT)
+
+                app.capture(burst = true)
+                advance(0)
+                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+
+                app.cancelCapture()
+                advance(2_000)
+
+                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                val screenshot = app.state.value.screenshot
+                assertTrue(!screenshot.running)
+                val endReason = screenshot.endReason.orEmpty()
+                assertTrue(endReason.contains("取消"))
             }
         }
 

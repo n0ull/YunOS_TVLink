@@ -84,6 +84,20 @@ internal class AppControl(
             notify = { text -> addNotice(text) },
             onStateChanged = { syncPropertyView() },
         )
+    private val screenshot =
+        ScreenshotService(
+            scope = scope,
+            clock = services.clock,
+            control = controlLoop,
+            requireTurn = { controlLoop.requireTurn() },
+            observeInbound = selection::observeIdcInbound,
+            writeFrame = { selectionId, idcSessionId, packetId, body ->
+                adaptIdcAdmission(selection.writeIdcFrame(selectionId, idcSessionId, packetId, body))
+            },
+            screenshotImages = services.screenshotImages,
+            notify = { text -> addNotice(text) },
+            onStateChanged = { syncScreenshotView() },
+        )
     private val history =
         HistoryStore(
             control = controlLoop,
@@ -402,11 +416,42 @@ internal class AppControl(
 
     override fun setVolume(volume: Int) = Unit
 
-    override fun capture(burst: Boolean) = Unit
+    override fun capture(burst: Boolean) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            screenshot.capture(burst, mutableState.value.idc.selectionId)
+            syncScreenshotView()
+        }
+    }
 
-    override fun cancelCapture() = Unit
+    override fun cancelCapture() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            screenshot.cancelCapture()
+            syncScreenshotView()
+        }
+    }
 
-    override fun saveScreenshot() = Unit
+    override fun saveScreenshot(imageId: Long) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            screenshot.save(imageId)
+        }
+    }
+
+    override fun acquireScreenshot(imageId: Long): ScreenshotImageLease? =
+        controlLoop.turn {
+            if (isClosed) null else screenshot.acquire(imageId)
+        }
+
+    /** Publishes Screenshot-owned capture state; runs only in the turn. */
+    private fun syncScreenshotView() {
+        controlLoop.requireTurn()
+        val screenshotView = screenshot.view
+        if (mutableState.value.screenshot != screenshotView) {
+            mutableState.value = mutableState.value.copy(screenshot = screenshotView)
+        }
+    }
 
     override fun apps(action: AppsAction) = Unit
 
@@ -451,6 +496,7 @@ internal class AppControl(
         remote.reset()
         asrText.reset()
         sysProp.reset()
+        screenshot.beginClose(deadlineMillis)
         mutableState.value = mutableState.value.copy(closing = true)
         val historyDone = history.beginClose(deadlineMillis)
         val deferred = CompletableDeferred<CloseReport>()
@@ -482,6 +528,7 @@ internal class AppControl(
                 HISTORY_PERSISTENCE to historyDone.takeIf { it.isCompleted }?.await(),
                 "DeviceLink" to discoveryDone.takeIf { it.isCompleted }?.await(),
                 "DeviceLink" to selection.closeResult(),
+                "Screenshot" to screenshot.closeResult(),
             )
         if (!isDeadlineReached && reports.any { (_, report) -> report == null }) return null
         val failures =
@@ -613,6 +660,12 @@ internal class AppControl(
             idcSessionId = settled.idcSessionId,
             connected = settled.phase == LanePhase.CONNECTED,
         )
+        screenshot.onSelectionState(
+            selectionId = settled.selectionId,
+            idcSessionId = settled.idcSessionId,
+            connected = settled.phase == LanePhase.CONNECTED,
+            version = settled.rcsVersion,
+        )
         notifyExhaustedLanes(settled, current, isSelectionChanged)
         val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
         val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
@@ -628,6 +681,7 @@ internal class AppControl(
                 ib = settled.ibPhase.toChannelView(settled.ibRetryAtMillis, settled.ibFailure, settled.selectionId),
                 remote = remoteView,
                 property = sysProp.result,
+                screenshot = screenshot.view,
                 history = history.record,
                 notices = noticeQueue.snapshot(),
                 settings =

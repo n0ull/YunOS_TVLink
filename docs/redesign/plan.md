@@ -92,6 +92,7 @@
 - **模块**包括经 `DeviceSelection` 使用 IDC 的 Screenshot，以及 Host 的截屏页、图片保存和 Android 6–9 写权限。
 - **隐藏知识**：`rcsVersion >= 2100200800` 版本门；会话内请求 ID 不复用；连拍预留；应答可先于 Written；8 MiB 图片预算；最多 2 个读取和 2 组在途截取；保存固定 `ImageRef`；关闭时余额报告；MediaStore `Pictures/TVLink`。
 - **完成标准**：S11 的 4 个测试通过。只需 IDC 的用例显式使用 `ib = false`；需要双通道的用例注明前置切片 3。
+- **状态** [x] 完成。S11 的 6 项（原 4 项加固定预览帧保存与取消连拍）通过，S1–S9/S13–S16 回归通过（定向验收 76 项；S10/S12 为切片 8/9 的既有失败）。Protocol 补齐截屏请求/应答编解码（20900/21000、1280×720 q90 参数、`dummy` 段加 LPBytes JPEG）与版本门常量，登录版本 0 报告为无版本、正值沿握手进入 `DeviceSelection.State.rcsVersion` 并在掉线时清除；近 1 MiB 的合法 JPEG 帧可完整通过既有帧读取上限。Screenshot 落地版本门（低于门限不发请求、未知提示「能力未知，可尝试」并允许尝试）、会话内请求 ID 预留、连拍 5 帧按写出结算后间隔 300ms、先登记在途再写出（应答可先于 Written 到达，写失败清理帧）、最多 2 组未结束截取（含仍在解码的退休组）、8 MiB 图片预算淘汰最旧的非固定非读取帧、最多 2 个图片读取租约；预览租约固定显示帧，与后台最新帧并存时 `saveScreenshot(imageId)` 只写固定帧的精确字节，保存 5 秒未确认只结束等待；关闭时在途截取、未结清保存与未释放租约汇入 `CloseReport`（所有者 `Screenshot`）。截屏应答在回合内复制 JPEG 后归还入站帧额度。Host 提供截屏页（单帧/连拍/取消/预览/保存/进度与结束原因/版本门文案），预览解码在 IO 上持租约完成且不阻塞主线程，保存经 MediaStore 写 `Pictures/TVLink`，Android 6–9 先请求写权限、拒绝不保存，清单已补 `WRITE_EXTERNAL_STORAGE maxSdkVersion=28`。验收回环电视以真实 IDC 帧应答排队的 JPEG 并以登录版本 0 表示未知版本。受影响模块单测（Protocol 97、DeviceLink 100、AppControl 107、Android 8）、5 模块 ktlint/detekt、架构检查和 APK 组装通过。
 - **前置**：切片 2。
 
 ### 切片 8：S10 投屏

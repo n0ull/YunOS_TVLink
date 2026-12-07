@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -173,6 +174,64 @@ class IdcCodecTest {
         val response = IdcCodec.decodeSysPropResponseBody(head + params)
         assertNull(response.cmdReqId)
         assertEquals("", response.propValue)
+    }
+
+    @Test
+    fun screenshotRequestBodyIsCmdReqBaseWithFixedResizeParams() {
+        val values = lpStringsOf(IdcCodec.encodeScreenshotRequestBody(42))
+        assertEquals(
+            listOf(
+                """{"cmdReqID":42}""",
+                """{"resize_ratio":0,"resize_w":1280,"resize_h":720,"compress_quality":90}""",
+            ),
+            values,
+        )
+    }
+
+    @Test
+    fun screenshotResponseSkipsDummySegmentAndCarriesTheJpegBytes() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3, 0xFF.toByte(), 0xD9.toByte())
+        val head = lpStringBody("""{"cmdReqID":9}""")
+        val dummy = lpStringBody("""{"dummy":0}""")
+        val image = ByteBuffer.allocate(4 + jpeg.size)
+        image.putInt(jpeg.size)
+        image.put(jpeg)
+        val response = IdcCodec.decodeScreenshotResponseBody(head + dummy + image.array())
+        assertEquals(9, response.cmdReqId)
+        assertContentEquals(jpeg, response.jpeg)
+        // The encoder used by loopback TVs is the exact inverse of the decoder.
+        val roundTripped = IdcCodec.decodeScreenshotResponseBody(IdcCodec.encodeScreenshotResponseBody(9, jpeg))
+        assertEquals(9, roundTripped.cmdReqId)
+        assertContentEquals(jpeg, roundTripped.jpeg)
+    }
+
+    @Test
+    fun frameReaderCarriesALargeScreenshotFrameIntactWithinTheFrameLimit() {
+        val jpeg = ByteArray(900_000) { (it % 251).toByte() }
+        val frame =
+            IdcCodec.encodeFrame(
+                IdcConst.ID_CMD_SCREENSHOT_RESP,
+                777,
+                IdcCodec.encodeScreenshotResponseBody(3, jpeg),
+            )
+        assertTrue(frame.size <= IdcConst.MAX_FRAME_BYTES)
+        val read = IdcCodec.FrameReader(ByteArrayInputStream(frame)).readFrame()
+        assertNotNull(read)
+        val response = IdcCodec.decodeScreenshotResponseBody(read.body)
+        assertEquals(3, response.cmdReqId)
+        assertContentEquals(jpeg, response.jpeg)
+    }
+
+    @Test
+    fun screenshotResponseRejectsATruncatedImage() {
+        val head = lpStringBody("""{"cmdReqID":9}""")
+        val dummy = lpStringBody("""{"dummy":0}""")
+        val image = ByteBuffer.allocate(4 + 2)
+        image.putInt(50) // claims 50 image bytes, only 2 follow
+        image.putShort(7)
+        assertFailsWith<IllegalArgumentException> {
+            IdcCodec.decodeScreenshotResponseBody(head + dummy + image.array())
+        }
     }
 
     private fun lpStringBody(value: String): ByteArray {

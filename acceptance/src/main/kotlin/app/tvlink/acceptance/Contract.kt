@@ -1,13 +1,18 @@
 package app.tvlink.acceptance
 
 import app.tvlink.app.HistoryStorage
+import app.tvlink.app.ScreenshotImages
+import app.tvlink.app.ScreenshotSaveResult
 import app.tvlink.app.createApp as createProductApp
 import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IdcConst
+import java.io.ByteArrayInputStream
+import java.nio.file.Files
 import java.nio.file.Path
+import javax.imageio.ImageIO
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 
@@ -138,6 +143,25 @@ fun createApp(
             override val dispatcher: CoroutineDispatcher = environment.dispatcher
             override val historyStorage: HistoryStorage = historyStorage
             override val appVersion: String = environment.appVersion
+            override val screenshotImages: ScreenshotImages =
+                object : ScreenshotImages {
+                    override fun isDecodable(jpeg: ByteArray): Boolean =
+                        runCatching { ImageIO.read(ByteArrayInputStream(jpeg)) != null }
+                            .getOrDefault(false)
+
+                    override suspend fun save(jpeg: ByteArray): ScreenshotSaveResult =
+                        runCatching {
+                            var millis = environment.clock.nowMillis()
+                            var target = environment.picturesDir.resolve("tv-shot-$millis.jpg")
+                            while (Files.exists(target)) {
+                                millis++
+                                target = environment.picturesDir.resolve("tv-shot-$millis.jpg")
+                            }
+                            Files.createDirectories(environment.picturesDir)
+                            Files.write(target, jpeg)
+                            ScreenshotSaveResult.Saved
+                        }.getOrElse { error -> ScreenshotSaveResult.Failed(error.javaClass.simpleName) }
+                }
             override val ports: ConnectionPorts =
                 ConnectionPorts(
                     sessionEndpoint = { ip, defaultPort -> sessionRoute(environment, ip, defaultPort) },
@@ -300,6 +324,8 @@ typealias CloseReport = app.tvlink.link.CloseReport
 typealias AppsAction = app.tvlink.app.AppsAction
 
 typealias TvLinkApp = app.tvlink.app.TvLinkApp
+
+typealias ScreenshotImageLease = app.tvlink.app.ScreenshotImageLease
 
 // ---------------------------------------------------------------------------
 // Notice policy (S15)

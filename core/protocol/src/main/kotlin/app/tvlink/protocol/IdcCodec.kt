@@ -29,6 +29,11 @@ object IdcConst {
     const val ID_VCONN_FIN = 20300
     const val ID_CMD_SYSPROP_REQ = 21100
     const val ID_CMD_SYSPROP_RESP = 21200
+    const val ID_CMD_SCREENSHOT_REQ = 20900
+    const val ID_CMD_SCREENSHOT_RESP = 21000
+
+    /** Lowest IDC login version (first login int) whose TV offers screenshot capture. */
+    const val SCREENSHOT_MIN_RCS_VERSION = 2_100_200_800
 
     /** Largest payload one VConn data frame may carry; larger payloads are never written. */
     const val MAX_VCONN_PAYLOAD_BYTES = 65_536
@@ -59,6 +64,12 @@ data class ModuleAvailability(
 class VConnData(
     val moduleId: Int,
     val payload: ByteArray,
+)
+
+/** One decoded screenshot response; [jpeg] is the TV's JPEG payload for [cmdReqId]. */
+class ScreenshotResponse(
+    val cmdReqId: Int,
+    val jpeg: ByteArray,
 )
 
 /** Decoded system-property response; [cmdReqId] is null when the reply carries no positive id. */
@@ -209,6 +220,47 @@ object IdcCodec {
             propKey = fields.text("prop_key"),
             propValue = fields.text("prop_val"),
         )
+    }
+
+    /**
+     * Cmd_ScreenShot request body (CmdReqBase): LPString `{"cmdReqID":N}` then LPString
+     * resize/compression params. The size is fixed at 1280x720 JPEG quality 90, matching
+     * the original client's screenshot request.
+     */
+    fun encodeScreenshotRequestBody(cmdReqId: Int): ByteArray {
+        val request = """{"cmdReqID":$cmdReqId}"""
+        val params = """{"resize_ratio":0,"resize_w":1280,"resize_h":720,"compress_quality":90}"""
+        val body = ByteBuffer.allocate(lpStringSize(request) + lpStringSize(params))
+        body.putLPString(request)
+        body.putLPString(params)
+        return body.array()
+    }
+
+    /**
+     * Cmd_ScreenShot response body: LPString `{"cmdReqID":N}`, LPString dummy segment
+     * (`{"dummy":0}`), then LPBytes carrying the JPEG. Truncated bodies throw, so the
+     * caller discards the frame instead of retaining a partial image.
+     */
+    fun decodeScreenshotResponseBody(body: ByteArray): ScreenshotResponse {
+        val buf = ByteBuffer.wrap(body)
+        val cmdReqId = parseJsonObject(buf.getLPString()).int("cmdReqID")
+        buf.getLPString() // {"dummy":0}
+        return ScreenshotResponse(cmdReqId = cmdReqId, jpeg = buf.getLPBytes())
+    }
+
+    /** Cmd_ScreenShot response body for the scripted TV; the inverse of the decoder above. */
+    fun encodeScreenshotResponseBody(
+        cmdReqId: Int,
+        jpeg: ByteArray,
+    ): ByteArray {
+        val head = lpStringSize("""{"cmdReqID":$cmdReqId}""")
+        val dummy = lpStringSize("""{"dummy":0}""")
+        val body = ByteBuffer.allocate(head + dummy + Int.SIZE_BYTES + jpeg.size)
+        body.putLPString("""{"cmdReqID":$cmdReqId}""")
+        body.putLPString("""{"dummy":0}""")
+        body.putInt(jpeg.size)
+        body.put(jpeg)
+        return body.array()
     }
 
     fun decodeLoginResponse(body: ByteArray): LoginResponse {

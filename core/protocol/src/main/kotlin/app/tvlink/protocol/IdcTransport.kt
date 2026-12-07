@@ -397,7 +397,9 @@ class IdcTransport internal constructor(
             osVer = loginResponse.devOsVer,
             udpPort = loginResponse.udpPort,
             ddhParams = loginResponse.ddhParams,
-            rcsVersion = loginResponse.ver,
+            // A login ver of 0 reports no rcs version; a positive value is the reported
+            // version even when it falls below the screenshot gate.
+            rcsVersion = loginResponse.ver.takeIf { it > 0 },
             connKey = loginResponse.connKey,
             projectionPort = IdcCodec.decodeProjectionPort(loginResponse.ddhParams),
         )

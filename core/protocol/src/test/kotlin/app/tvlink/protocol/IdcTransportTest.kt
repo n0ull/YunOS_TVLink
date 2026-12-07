@@ -52,6 +52,31 @@ class IdcTransportTest {
         }
 
     @Test
+    fun loginVersionZeroReportsNoRcsVersionAndAPositiveVersionIsPreserved() =
+        runBlocking {
+            ScriptedTv(loginVersion = 0).use { tv ->
+                val transport = IdcTransport("127.0.0.1", tv.port)
+                try {
+                    val info = transport.connectAndLogin(3000, IdcLoginType.NORMAL)
+                    assertNotNull(info)
+                    assertNull(info.rcsVersion)
+                } finally {
+                    transport.close()
+                }
+            }
+            ScriptedTv(loginVersion = IdcConst.SCREENSHOT_MIN_RCS_VERSION).use { tv ->
+                val transport = IdcTransport("127.0.0.1", tv.port)
+                try {
+                    val info = transport.connectAndLogin(3000, IdcLoginType.NORMAL)
+                    assertNotNull(info)
+                    assertEquals(IdcConst.SCREENSHOT_MIN_RCS_VERSION, info.rcsVersion)
+                } finally {
+                    transport.close()
+                }
+            }
+        }
+
+    @Test
     fun aWriteRevokedWhileQueuedNeverReachesTheWire() =
         runBlocking {
             ScriptedTv().use { tv ->
@@ -383,6 +408,7 @@ class IdcTransportTest {
         private val desyncAfterLogin: Boolean = false,
         private val garbledLoginFrameFirst: Boolean = false,
         @Volatile var echoHeartbeats: Boolean = false,
+        private val loginVersion: Int = 1,
     ) : AutoCloseable {
         private val serverSocket = ServerSocket(0)
         val port: Int = serverSocket.localPort
@@ -480,7 +506,7 @@ class IdcTransportTest {
                     """"dev_os":"","dev_os_ver":"","dev_ddhparamkeys":[]}"""
             val jsonBytes = json.toByteArray(Charsets.UTF_8)
             val body = ByteBuffer.allocate(12 + 4 + jsonBytes.size)
-            body.putInt(1)
+            body.putInt(loginVersion)
             body.putInt(CONN_KEY)
             body.putInt(0)
             body.putInt(jsonBytes.size)
