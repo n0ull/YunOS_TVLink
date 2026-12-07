@@ -5,15 +5,20 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -189,6 +194,186 @@ class IdcTransportTest {
             assertEquals(IdcTransport.WriteResult.NotWritten("ClosedOrNotEstablished"), outcome)
         }
 
+    @Test
+    fun periodicHeartbeatsUseTheSessionKeyAndKeepAHealthyPeerConnected() {
+        val businessFrames = ConcurrentLinkedQueue<IdcCodec.Frame>()
+        ScriptedTv(echoHeartbeats = true).use { tv ->
+            shortHeartbeatTransport(tv, onFrame = { businessFrames.add(it) }).use { transport ->
+                assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+
+                val frames = tv.awaitFrames(5).take(5)
+                assertEquals(List(5) { IdcConst.ID_HEARTBEAT }, frames.map { it.packetId })
+                assertEquals((1..5).toList(), frames.map { ByteBuffer.wrap(it.body).int })
+                assertTrue(frames.all { it.key == CONN_KEY })
+                assertTrue(transport.isOpen)
+                assertTrue(businessFrames.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun twoMissedPeriodicHeartbeatsStopASilentPeer() {
+        val stopped = CountDownLatch(1)
+        ScriptedTv().use { tv ->
+            shortHeartbeatTransport(tv, onStopped = stopped::countDown).use { transport ->
+                assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+
+                assertEquals(1, tv.awaitHeartbeat())
+                assertEquals(2, tv.awaitHeartbeat())
+                assertTrue(stopped.await(3, TimeUnit.SECONDS))
+                assertFalse(transport.isOpen)
+                assertTrue(transport.awaitStopped(3_000))
+                assertEquals(2, tv.receivedFrames().size)
+            }
+        }
+    }
+
+    @Test
+    fun outOfOrderEchoDoesNotRegressTheHeartbeat() {
+        val heartbeat = IdcHeartbeat({ 0 }) { _, _ -> CompletableDeferred(IdcTransport.WriteResult.Written(0)) }
+        assertTrue(heartbeat.beat())
+        assertTrue(heartbeat.beat())
+        heartbeat.acknowledge(2)
+        heartbeat.acknowledge(1)
+
+        assertTrue(heartbeat.beat())
+        assertTrue(heartbeat.beat())
+        assertFalse(heartbeat.beat())
+    }
+
+    @Test
+    fun pingDistinguishesAHealthyPeerFromASilentOne() =
+        runBlocking {
+            ScriptedTv(echoHeartbeats = true).use { tv ->
+                IdcTransport("127.0.0.1", tv.port).use { transport ->
+                    assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+                    assertTrue(transport.ping(1_500))
+
+                    tv.echoHeartbeats = false
+                    assertFalse(withTimeout(2_000) { transport.ping(150) })
+                    assertTrue(transport.isOpen)
+                }
+            }
+        }
+
+    @Test
+    fun anOldEchoCannotFinishANewPingAndOnlyOneProbeIsAdmitted() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                IdcTransport("127.0.0.1", tv.port).use { transport ->
+                    assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+                    val first = async(start = CoroutineStart.UNDISPATCHED) { transport.ping(250) }
+                    val old = tv.awaitHeartbeat()
+                    assertFalse(first.await())
+
+                    val next = async(start = CoroutineStart.UNDISPATCHED) { transport.ping(500) }
+                    assertTrue(tv.awaitHeartbeat() > old)
+                    assertFalse(transport.ping())
+                    tv.acknowledge(old)
+                    assertFalse(next.await())
+                }
+            }
+        }
+
+    @Test
+    fun pingUsesReservedCapacityAndStartsItsAckBudgetAtWriteCompletion() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                val time = AtomicLong()
+                val writerEntered = CountDownLatch(1)
+                val releaseWriter = CountDownLatch(1)
+                IdcTransport("127.0.0.1", tv.port, monotonicMillis = time::get).use { transport ->
+                    assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+                    try {
+                        transport.enqueue(1, byteArrayOf(1)) {
+                            writerEntered.countDown()
+                            releaseWriter.await(3, TimeUnit.SECONDS)
+                        }
+                        assertTrue(writerEntered.await(3, TimeUnit.SECONDS))
+                        (2..64).forEach { transport.enqueue(it, byteArrayOf()) }
+                        val overflow = transport.enqueue(65, byteArrayOf()).await()
+                        assertEquals(IdcTransport.WriteResult.NotWritten("QueueFull"), overflow)
+
+                        val probe = async(start = CoroutineStart.UNDISPATCHED) { transport.ping(1_000) }
+                        time.set(600)
+                        releaseWriter.countDown()
+                        val sequence = tv.awaitHeartbeat()
+                        // The following FIFO write orders the probe's write receipt before the simulated echo.
+                        val marker = transport.enqueue(66, byteArrayOf())
+                        assertIs<IdcTransport.WriteResult.Written>(withTimeout(3_000) { marker.await() })
+                        time.set(1_200)
+                        tv.acknowledge(sequence)
+
+                        assertTrue(withTimeout(3_000) { probe.await() })
+                        assertEquals(IdcConst.ID_HEARTBEAT, tv.awaitFrames(66)[64].packetId)
+                    } finally {
+                        releaseWriter.countDown()
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun acknowledgmentAfterTheWriteDeadlineDoesNotSucceed() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                val time = AtomicLong()
+                IdcTransport("127.0.0.1", tv.port, monotonicMillis = time::get).use { transport ->
+                    assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+                    val probe = async(start = CoroutineStart.UNDISPATCHED) { transport.ping(1_000) }
+                    val sequence = tv.awaitHeartbeat()
+                    val marker = transport.enqueue(1, byteArrayOf())
+                    assertIs<IdcTransport.WriteResult.Written>(withTimeout(3_000) { marker.await() })
+
+                    time.set(1_001)
+                    tv.acknowledge(sequence)
+
+                    assertFalse(withTimeout(3_000) { probe.await() })
+                }
+            }
+        }
+
+    @Test
+    fun closeAbortsTheHandshakeAndPreventsReopening() =
+        runBlocking {
+            ServerSocket(0).use { server ->
+                server.soTimeout = 3_000
+                IdcTransport("127.0.0.1", server.localPort).use { transport ->
+                    val login = CompletableDeferred<IdcDeviceInfo?>()
+                    val connecting =
+                        Thread({ login.complete(transport.connectAndLogin(3_000, IdcLoginType.NORMAL)) }).apply {
+                            isDaemon = true
+                            start()
+                        }
+                    server.accept().use { client ->
+                        client.soTimeout = 3_000
+                        val request = IdcCodec.FrameReader(client.getInputStream()).readFrame()
+                        assertEquals(IdcConst.ID_LOGIN_REQ, request?.packetId)
+                        transport.close()
+                    }
+                    assertNull(withTimeout(3_000) { login.await() })
+                    connecting.join(3_000)
+                    assertFalse(connecting.isAlive)
+                    assertTrue(transport.awaitStopped(0))
+                    assertNull(transport.connectAndLogin(3_000, IdcLoginType.NORMAL))
+                }
+            }
+        }
+
+    private fun shortHeartbeatTransport(
+        tv: ScriptedTv,
+        onFrame: (IdcCodec.Frame) -> Unit = {},
+        onStopped: () -> Unit = {},
+    ): IdcTransport =
+        IdcTransport(
+            "127.0.0.1",
+            tv.port,
+            onFrame = onFrame,
+            onStopped = onStopped,
+            monotonicMillis = { System.nanoTime() / 1_000_000 },
+            heartbeatIntervalMillis = 200,
+        )
+
     private companion object {
         const val CONN_KEY = 777
     }
@@ -197,13 +382,17 @@ class IdcTransportTest {
     private class ScriptedTv(
         private val desyncAfterLogin: Boolean = false,
         private val garbledLoginFrameFirst: Boolean = false,
+        @Volatile var echoHeartbeats: Boolean = false,
     ) : AutoCloseable {
         private val serverSocket = ServerSocket(0)
         val port: Int = serverSocket.localPort
         private val frames = ConcurrentLinkedQueue<IdcCodec.Frame>()
+        private val heartbeats = LinkedBlockingQueue<Int>()
         private val clientClosed = AtomicBoolean(false)
-        private val acceptCount = AtomicInteger()
         private val stopped = AtomicBoolean(false)
+
+        @Volatile
+        private var connection: Socket? = null
 
         private val thread =
             Thread({ serve() }, "transport-test-tv").apply {
@@ -212,6 +401,15 @@ class IdcTransportTest {
             }
 
         fun receivedFrames(): List<IdcCodec.Frame> = frames.toList()
+
+        fun awaitHeartbeat(): Int = assertNotNull(heartbeats.poll(3, TimeUnit.SECONDS))
+
+        fun acknowledge(sequence: Int) {
+            val output = checkNotNull(connection).getOutputStream()
+            val body = ByteBuffer.allocate(Int.SIZE_BYTES).putInt(sequence).array()
+            output.write(IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, CONN_KEY, body))
+            output.flush()
+        }
 
         fun awaitFrames(count: Int): List<IdcCodec.Frame> {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -235,7 +433,7 @@ class IdcTransportTest {
         private fun serve() {
             try {
                 val socket = serverSocket.accept()
-                acceptCount.incrementAndGet()
+                connection = socket
                 socket.use { client ->
                     val reader = IdcCodec.FrameReader(client.getInputStream())
                     reader.readFrame() ?: return
@@ -259,13 +457,21 @@ class IdcTransportTest {
                     }
                     while (true) {
                         val frame = reader.readFrame() ?: break
-                        frames.add(frame)
+                        recordFrame(frame)
                     }
                     clientClosed.set(true)
                 }
             } catch (_: Exception) {
                 // Client disconnect mid-test is an expected way for this loop to end.
             }
+        }
+
+        private fun recordFrame(frame: IdcCodec.Frame) {
+            frames.add(frame)
+            if (frame.packetId != IdcConst.ID_HEARTBEAT) return
+            val sequence = ByteBuffer.wrap(frame.body).int
+            if (echoHeartbeats) acknowledge(sequence)
+            heartbeats.add(sequence)
         }
 
         private fun encodeLoginFrame(): ByteArray {
@@ -285,6 +491,7 @@ class IdcTransportTest {
         override fun close() {
             if (stopped.compareAndSet(false, true)) {
                 runCatching { serverSocket.close() }
+                runCatching { connection?.close() }
                 thread.interrupt()
             }
         }

@@ -36,18 +36,26 @@ data class IdcDeviceInfo(
  * the queue still keeps it off the wire. Closing discards queued writes as not written.
  *
  * The reader reports a lost frame boundary (bad magic or out-of-range total) as session loss:
- * after desync the next frame start is unknowable. A frame that was read whole is delivered
- * raw; body decoding belongs to the holder, and unknown packet ids stay raw frames instead of
- * failures, so one garbled packet cannot tear down a healthy session. During the handshake a
- * login body that fails to decode is skipped and the next frame is read instead.
+ * after desync the next frame start is unknowable. Heartbeat echoes stay in the transport.
+ * Other complete frames are delivered raw, so a garbled business packet cannot tear down a
+ * healthy session. A login body that fails to decode is skipped during the handshake.
  */
-class IdcTransport(
+class IdcTransport internal constructor(
     private val host: String,
     private val port: Int,
-    private val onFrame: (IdcCodec.Frame) -> Unit = {},
-    private val onStopped: () -> Unit = {},
-    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val onFrame: (IdcCodec.Frame) -> Unit,
+    private val onStopped: () -> Unit,
+    private val monotonicMillis: () -> Long,
+    private val heartbeatIntervalMillis: Long,
 ) : AutoCloseable {
+    constructor(
+        host: String,
+        port: Int,
+        onFrame: (IdcCodec.Frame) -> Unit = {},
+        onStopped: () -> Unit = {},
+        monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    ) : this(host, port, onFrame, onStopped, monotonicMillis, HEARTBEAT_INTERVAL_MS)
+
     sealed interface WriteResult {
         data class Written(
             val completedAtMillis: Long,
@@ -93,16 +101,24 @@ class IdcTransport(
     private val sendLock = Any()
     private val ordinaryWrites = Semaphore(ORDINARY_WRITE_QUOTA)
     private val managementWrites = Semaphore(MANAGEMENT_WRITE_QUOTA)
-    private val stoppedNotified = AtomicBoolean()
+    private val heartbeat =
+        IdcHeartbeat(monotonicMillis) { sequence, permission ->
+            enqueue(
+                IdcConst.ID_HEARTBEAT,
+                IdcCodec.encodeHeartbeatBody(sequence),
+                management = true,
+                permission = permission,
+            )
+        }
 
     private var socket: Socket? = null
+    private var isTerminated = false
 
     @Volatile
     private var connKey = IdcConst.UNASSIGNED_KEY
     private var writer: ThreadPoolExecutor? = null
-    private var retiredWriter: ThreadPoolExecutor? = null
     private var readerThread: Thread? = null
-    private var isSessionStarted = false
+    private var heartbeatThread: Thread? = null
 
     @Volatile
     var isOpen: Boolean = false
@@ -112,25 +128,47 @@ class IdcTransport(
         timeoutMs: Int,
         loginType: IdcLoginType,
         startSession: Boolean = true,
+        permission: () -> Boolean = { true },
     ): IdcDeviceInfo? {
+        val deadline = HandshakeDeadline(timeoutMs)
+        val established = Socket()
+        val ownsSocket =
+            synchronized(lifecycleLock) {
+                if (isTerminated || socket != null || !permission()) {
+                    false
+                } else {
+                    // Admission publishes this exact socket so a concurrent close can abort it.
+                    socket = established
+                    true
+                }
+            }
+        if (!ownsSocket) {
+            runCatching { established.close() }
+            return null
+        }
         try {
-            val established = Socket()
-            // Publish the socket before connecting so close() from another thread can abort the attempt.
-            socket = established
-            established.connect(InetSocketAddress(host, port), timeoutMs)
+            val endpoint = InetSocketAddress(host, port)
+            val connectTimeout = deadline.remainingMillis()
+            if (!permission()) return fail()
+            established.connect(endpoint, connectTimeout)
             established.tcpNoDelay = true
-            established.soTimeout = timeoutMs
             val output = established.getOutputStream()
             output.write(IdcCodec.encodeLogin(loginType))
             output.flush()
-            val info = awaitLoginResponse(timeoutMs) ?: return fail()
-            connKey = info.connKey
+            val info = awaitLoginResponse(established, deadline) ?: return fail()
             established.soTimeout = 0
-            isOpen = true
-            if (startSession) {
-                startSessionThreads(established)
-            }
-            return info
+            val isAccepted =
+                synchronized(lifecycleLock) {
+                    if (isTerminated || !permission() || !deadline.hasTime()) {
+                        false
+                    } else {
+                        connKey = info.connKey
+                        isOpen = true
+                        if (startSession) startSessionThreads(established)
+                        true
+                    }
+                }
+            return if (isAccepted) info else fail()
         } catch (_: Exception) {
             return fail()
         }
@@ -142,6 +180,9 @@ class IdcTransport(
         close()
         return info
     }
+
+    /** Sends one probe with separate write and echo budgets. A false result leaves closing to the holder. */
+    suspend fun ping(timeoutMillis: Long = 3_000): Boolean = isOpen && heartbeat.ping(timeoutMillis)
 
     /**
      * Queues one frame for the single writer thread. [management] writes draw on the small
@@ -157,7 +198,7 @@ class IdcTransport(
         val slots = if (management) managementWrites else ordinaryWrites
         val sendExecutor =
             synchronized(lifecycleLock) {
-                if (!isOpen || !isSessionStarted) null else writer
+                if (isOpen) writer else null
             } ?: run {
                 result.complete(WriteResult.NotWritten("ClosedOrNotEstablished"))
                 return result
@@ -186,40 +227,36 @@ class IdcTransport(
         return result
     }
 
-    /** Waits (bounded) for the reader and writer threads to actually exit. */
+    /** Waits (bounded) for the reader, heartbeat and writer threads to actually exit. */
     fun awaitStopped(timeoutMs: Long): Boolean {
         val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
-        val currentThread = Thread.currentThread()
-        val reader =
-            synchronized(lifecycleLock) { readerThread }
-        if (reader != null && reader !== currentThread && reader.isAlive) {
-            val remainingMs = remainingMillis(deadlineNanos)
-            if (remainingMs > 0) reader.join(remainingMs)
-        }
-        val sendExecutor =
-            synchronized(lifecycleLock) { writer ?: retiredWriter }
+        val (reader, heartbeats, sendExecutor) =
+            synchronized(lifecycleLock) { Triple(readerThread, heartbeatThread, writer) }
+        val isReaderStopped = joinBounded(reader, deadlineNanos)
+        val isHeartbeatStopped = joinBounded(heartbeats, deadlineNanos)
         val isWriterStopped =
             sendExecutor?.awaitTermination(remainingMillis(deadlineNanos).coerceAtLeast(0), TimeUnit.MILLISECONDS)
                 ?: true
-        val isReaderStopped = reader == null || !reader.isAlive || reader === currentThread
-        return isReaderStopped && isWriterStopped
+        return isReaderStopped && isHeartbeatStopped && isWriterStopped
     }
 
     override fun close() {
         val sendExecutor: ThreadPoolExecutor?
         val currentSocket: Socket?
+        val heartbeats: Thread?
         synchronized(lifecycleLock) {
-            if (!isOpen && socket == null && writer == null) return
+            if (isTerminated) return
+            isTerminated = true
             isOpen = false
             sendExecutor = writer
-            retiredWriter = writer ?: retiredWriter
-            writer = null
             currentSocket = socket
             socket = null
+            heartbeats = heartbeatThread
         }
-        // Queued writes are discarded as not written; the socket close unblocks the reader.
-        sendExecutor?.shutdownNow()?.forEach { queued -> (queued as? WriteTask)?.discard() }
         runCatching { currentSocket?.close() }
+        heartbeats?.takeUnless { it === Thread.currentThread() }?.interrupt()
+        sendExecutor?.shutdownNow()?.forEach { queued -> (queued as? WriteTask)?.discard() }
+        heartbeat.stopped()
     }
 
     private fun writeFrame(
@@ -243,7 +280,7 @@ class IdcTransport(
     }
 
     private fun startSessionThreads(established: Socket) {
-        val sendExecutor =
+        writer =
             ThreadPoolExecutor(
                 1,
                 1,
@@ -251,14 +288,17 @@ class IdcTransport(
                 TimeUnit.MILLISECONDS,
                 ArrayBlockingQueue(ORDINARY_WRITE_QUOTA + MANAGEMENT_WRITE_QUOTA),
             ) { runnable -> Thread(runnable, "idc-send").apply { isDaemon = true } }
-        val reader =
-            Thread({ runReaderLoop(established) }, "idc-reader").apply { isDaemon = true }
-        synchronized(lifecycleLock) {
-            writer = sendExecutor
-            readerThread = reader
-            isSessionStarted = true
-        }
-        reader.start()
+        // Start under the lifecycle lock so close cannot miss a thread about to start.
+        readerThread =
+            Thread({ runReaderLoop(established) }, "idc-reader").apply {
+                isDaemon = true
+                start()
+            }
+        heartbeatThread =
+            Thread({ runHeartbeatLoop() }, "idc-heartbeat").apply {
+                isDaemon = true
+                start()
+            }
     }
 
     private fun runReaderLoop(established: Socket) {
@@ -267,22 +307,42 @@ class IdcTransport(
             while (isOpen) {
                 // A null frame means EOF or a lost frame boundary: the session is gone.
                 val frame = reader.readFrame() ?: break
-                onFrame(frame)
+                if (frame.packetId == IdcConst.ID_HEARTBEAT) {
+                    IdcCodec.decodeHeartbeatSequence(frame.body)?.let(heartbeat::acknowledge)
+                } else {
+                    onFrame(frame)
+                }
             }
         } catch (_: Exception) {
             // Socket closed or IO error: fall through to the stopped notification.
         } finally {
             close()
-            if (stoppedNotified.compareAndSet(false, true)) onStopped()
+            onStopped()
         }
     }
 
-    private fun awaitLoginResponse(timeoutMs: Int): IdcDeviceInfo? {
-        val established = socket ?: return null
-        val reader = IdcCodec.FrameReader(established.getInputStream())
-        val deadlineNanos = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+    private fun runHeartbeatLoop() {
+        try {
+            while (isOpen) {
+                Thread.sleep(heartbeatIntervalMillis)
+                if (!isOpen) return
+                if (!heartbeat.beat()) {
+                    close()
+                    return
+                }
+            }
+        } catch (_: InterruptedException) {
+            // Closing wakes the heartbeat thread so it cannot keep a slot occupied for a full interval.
+        }
+    }
+
+    private fun awaitLoginResponse(
+        established: Socket,
+        deadline: HandshakeDeadline,
+    ): IdcDeviceInfo? {
+        val reader = IdcCodec.FrameReader(deadline.input(established))
         var response: LoginResponse? = null
-        while (response == null && System.nanoTime() < deadlineNanos) {
+        while (response == null && deadline.hasTime()) {
             // Frame boundary already proven by the reader; a body that fails to decode leaves
             // response null and the loop reads the next frame, so one garbled packet from the
             // TV does not tear down a healthy handshake. A null frame ends the loop below.
@@ -315,6 +375,16 @@ class IdcTransport(
 
     private fun remainingMillis(deadlineNanos: Long): Long = (deadlineNanos - System.nanoTime()) / 1_000_000L
 
+    private fun joinBounded(
+        thread: Thread?,
+        deadlineNanos: Long,
+    ): Boolean {
+        if (thread == null || thread === Thread.currentThread()) return true
+        val remainingMs = remainingMillis(deadlineNanos)
+        if (remainingMs > 0) thread.join(remainingMs)
+        return !thread.isAlive
+    }
+
     private fun fail(): IdcDeviceInfo? {
         close()
         return null
@@ -323,5 +393,6 @@ class IdcTransport(
     private companion object {
         const val ORDINARY_WRITE_QUOTA = 64
         const val MANAGEMENT_WRITE_QUOTA = 2
+        const val HEARTBEAT_INTERVAL_MS = 20_000L
     }
 }

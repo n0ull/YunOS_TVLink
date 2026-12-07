@@ -101,6 +101,7 @@ enum class ChannelFailure { FIRST_CONNECT_FAILED, RETRIES_EXHAUSTED }
 
 data class ChannelView(
     val phase: ChannelPhase = ChannelPhase.IDLE,
+    /** Deadline on PlatformServices.clock. Present while waiting for an automatic retry. */
     val retryAtMillis: Long? = null,
     val failure: ChannelFailure? = null,
     /** Selection this view belongs to; retry actions carry it back for the owner to check. */

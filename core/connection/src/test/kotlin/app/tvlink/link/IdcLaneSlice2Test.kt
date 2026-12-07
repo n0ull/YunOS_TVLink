@@ -85,7 +85,7 @@ class IdcLaneSlice2Test {
     }
 
     @Test
-    fun establishedSessionDropSettlesUnavailableAndManualRetryReconnects() {
+    fun establishedSessionDropWaitsForRetryAndManualRetryReconnects() {
         SwitchableTv(Mode.LOGIN).use { tv ->
             val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
             try {
@@ -94,12 +94,14 @@ class IdcLaneSlice2Test {
                 val selectionId = selection.state.selectionId
 
                 tv.dropConnections()
-                awaitCondition { selection.state.phase == LanePhase.UNAVAILABLE }
+                awaitCondition { selection.state.phase == LanePhase.RETRYING }
                 assertEquals(null, selection.state.failure)
+                assertTrue(selection.state.retryAtMillis != null)
 
                 val (outcome, _) = selection.retry(selectionId, immediateControl) { }
                 assertEquals(RetryOutcome.STARTED, outcome)
                 awaitCondition { selection.state.phase == LanePhase.CONNECTED }
+                assertEquals(null, selection.state.retryAtMillis)
             } finally {
                 selection.close()
             }

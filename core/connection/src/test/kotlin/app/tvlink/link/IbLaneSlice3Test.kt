@@ -9,13 +9,26 @@ import app.tvlink.protocol.IdcTransport
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -146,7 +159,7 @@ class IbLaneSlice3Test {
     }
 
     @Test
-    fun establishedIbDropSettlesUnavailableWithoutFailureKind() {
+    fun establishedIbDropSchedulesRetryWithoutFailureKind() {
         LoopbackTv().use { tv ->
             val selection = tv.newSelection()
             try {
@@ -154,11 +167,226 @@ class IbLaneSlice3Test {
                 awaitCondition { selection.state.ibPhase == LanePhase.CONNECTED }
 
                 tv.dropIbConnections()
-                awaitCondition { selection.state.ibPhase == LanePhase.UNAVAILABLE }
+                awaitCondition { selection.state.ibPhase == LanePhase.RETRYING }
                 assertEquals(null, selection.state.ibFailure)
+                assertNotNull(selection.state.ibRetryAtMillis)
             } finally {
                 selection.close()
             }
+        }
+    }
+
+    @Test
+    fun aQueuedIdcRetryCannotDialAfterDisconnect() =
+        verifyRevokedRetry(Channel.IDC) { selection ->
+            selection.disconnect()
+        }
+
+    @Test
+    fun aQueuedIbRetryCannotDialAfterSwitchingTargets() =
+        verifyRevokedRetry(Channel.IB) { selection ->
+            selection.select(DeviceSelection.Target("127.0.0.2"), immediateControl) { }
+        }
+
+    @Test
+    fun aQueuedIbRetryCannotDialAfterCloseBegins() =
+        verifyRevokedRetry(Channel.IB) { selection ->
+            selection.beginClose()
+        }
+
+    private fun verifyRevokedRetry(
+        channel: Channel,
+        revoke: (DeviceSelection) -> Unit,
+    ) {
+        LoopbackTv().use { tv ->
+            LoopbackTv().use { replacement ->
+                val clock = RetryClock()
+                val releaseHandshake = CountDownLatch(1)
+                val releaseRetirement = CountDownLatch(1)
+                val retirementEntered = CountDownLatch(1)
+                val retryWorker = CompletableFuture<Thread>()
+                val shouldPauseRetirement = AtomicBoolean()
+                val handshakes = AtomicInteger()
+                val ports =
+                    tv.ports.copy(
+                        sessionEndpoint = { address, port ->
+                            val replacementPort =
+                                if (port == tv.ports.ib) replacement.ports.ib else replacement.ports.idc
+                            address to if (address == "127.0.0.2") replacementPort else port
+                        },
+                    )
+                val selection =
+                    DeviceSelection(ports, clock, CoroutineScope(SupervisorJob())) { name, task ->
+                        val isRetry = name == "link-${channel.name.lowercase()}" && handshakes.incrementAndGet() == 2
+                        val isRetirementPaused = name == "link-retire" && shouldPauseRetirement.get()
+                        Thread({
+                            if (isRetry) {
+                                retryWorker.complete(Thread.currentThread())
+                                check(releaseHandshake.await(5, TimeUnit.SECONDS))
+                            }
+                            if (isRetirementPaused) {
+                                retirementEntered.countDown()
+                                check(releaseRetirement.await(5, TimeUnit.SECONDS))
+                            }
+                            task.run()
+                        }, name).apply { isDaemon = true }
+                    }
+                try {
+                    selection.select(DeviceSelection.Target("127.0.0.1"), immediateControl) { }
+                    awaitCondition {
+                        selection.state.phase == LanePhase.CONNECTED && selection.state.ibPhase == LanePhase.CONNECTED
+                    }
+                    tv.dropConnection(channel)
+                    awaitCondition {
+                        val state = selection.state
+                        val retryAt = if (channel == Channel.IDC) state.retryAtMillis else state.ibRetryAtMillis
+                        retryAt == 5_000L
+                    }
+                    clock.runRetry()
+                    val worker = retryWorker.get(3, TimeUnit.SECONDS)
+                    shouldPauseRetirement.set(true)
+
+                    revoke(selection)
+                    assertTrue(retirementEntered.await(3, TimeUnit.SECONDS))
+                    releaseHandshake.countDown()
+                    worker.join(3_000)
+
+                    assertFalse(worker.isAlive)
+                    val attempts = if (channel == Channel.IDC) tv.idcAttempts else tv.ibAttempts
+                    assertEquals(1, attempts.get(), "$channel dialed the retired target")
+                } finally {
+                    releaseHandshake.countDown()
+                    releaseRetirement.countDown()
+                    selection.close()
+                }
+            }
+        }
+    }
+
+    private class RetryClock : MonotonicClock {
+        private val now = AtomicLong()
+        private val due = CompletableDeferred<Unit>()
+
+        override fun nowMillis(): Long = now.get()
+
+        override suspend fun sleep(millis: Long) {
+            due.await()
+        }
+
+        fun runRetry() {
+            now.set(5_000)
+            due.complete(Unit)
+        }
+    }
+
+    @Test
+    fun aSlotSettlingAfterTheCloseDeadlineKeepsTheFailureReport() {
+        LoopbackTv().use { tv ->
+            val clock = BlockingWriteClock()
+            val writersStopped = CountDownLatch(2)
+            val selection =
+                DeviceSelection(tv.ports, clock, CoroutineScope(SupervisorJob())) { name, task ->
+                    Thread({
+                        task.run()
+                        if (name == "link-retire") writersStopped.countDown()
+                    }, name).apply { isDaemon = true }
+                }
+            val write = WriteGate()
+            try {
+                connectWithBlockedWrite(selection, "127.0.0.1", clock, write)
+                selection.beginClose()
+                // Let the last slot settle after the deadline, before any waiter reads the report.
+                Thread.sleep(5_100)
+                write.release.complete(Unit)
+                assertTrue(writersStopped.await(3, TimeUnit.SECONDS))
+
+                val report = selection.close()
+
+                assertEquals(CloseReport(false, "DeviceLink", 1), report)
+                assertSame(report, selection.close())
+            } finally {
+                write.release.complete(Unit)
+                selection.close()
+            }
+        }
+    }
+
+    @Test
+    fun retiringSlotsWaitForRealWritesAndAdmitOnlyTheLatestSelection() {
+        LoopbackTv().use { tv ->
+            val clock = BlockingWriteClock()
+            val ibDialed = ConcurrentLinkedQueue<String>()
+            val ports =
+                tv.ports.copy(
+                    sessionEndpoint = { address, port ->
+                        if (port == tv.ports.ib) ibDialed.add(address)
+                        address to port
+                    },
+                )
+            val selection = DeviceSelection(ports, clock)
+            val firstWrite = WriteGate()
+            val secondWrite = WriteGate()
+            try {
+                connectWithBlockedWrite(selection, "127.0.0.1", clock, firstWrite)
+                connectWithBlockedWrite(selection, "127.0.0.2", clock, secondWrite)
+                selection.select(DeviceSelection.Target("127.0.0.3"), immediateControl) { }
+                val latest = selection.select(DeviceSelection.Target("127.0.0.4"), immediateControl) { }
+
+                assertEquals(LanePhase.CONNECTING, selection.state.ibPhase)
+                assertEquals(listOf("127.0.0.1", "127.0.0.2"), ibDialed.toList())
+
+                firstWrite.release.complete(Unit)
+                awaitCondition { selection.state.ibPhase == LanePhase.CONNECTED }
+                assertEquals(latest.selectionId, selection.state.selectionId)
+                assertEquals(listOf("127.0.0.1", "127.0.0.2", "127.0.0.4"), ibDialed.toList())
+
+                selection.beginClose()
+                val report = CompletableFuture<CloseReport>()
+                Thread({ report.complete(selection.close()) }, "link-test-close").apply {
+                    isDaemon = true
+                    start()
+                }
+                assertFailsWith<TimeoutException> { report.get(200, TimeUnit.MILLISECONDS) }
+                secondWrite.release.complete(Unit)
+                assertEquals(CloseReport(closed = true), report.get(3, TimeUnit.SECONDS))
+            } finally {
+                firstWrite.release.complete(Unit)
+                secondWrite.release.complete(Unit)
+                selection.close()
+            }
+        }
+    }
+
+    private fun connectWithBlockedWrite(
+        selection: DeviceSelection,
+        address: String,
+        clock: BlockingWriteClock,
+        gate: WriteGate,
+    ) {
+        val chosen = selection.select(DeviceSelection.Target(address), immediateControl) { }
+        awaitCondition {
+            selection.state.phase == LanePhase.CONNECTED && selection.state.ibPhase == LanePhase.CONNECTED
+        }
+        clock.gate.set(gate)
+        val mouse = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+        assertIs<IbWriteAdmission.Accepted>(selection.writeIb(chosen.selectionId, listOf(mouse)))
+        assertTrue(gate.entered.await(3, TimeUnit.SECONDS))
+    }
+
+    private class WriteGate {
+        val entered = CountDownLatch(1)
+        val release = CompletableFuture<Unit>()
+    }
+
+    private class BlockingWriteClock : MonotonicClock by SystemMonotonicClock {
+        val gate = AtomicReference<WriteGate?>()
+
+        override fun nowMillis(): Long {
+            gate.getAndSet(null)?.let {
+                it.entered.countDown()
+                it.release.join()
+            }
+            return SystemMonotonicClock.nowMillis()
         }
     }
 
@@ -215,6 +443,9 @@ class IbLaneSlice3Test {
         var isIbRefusing = false
 
         @Volatile
+        private var currentIdcSocket: Socket? = null
+
+        @Volatile
         private var currentIbSocket: Socket? = null
 
         private val idcFrames = ConcurrentLinkedQueue<IdcCodec.Frame>()
@@ -224,6 +455,7 @@ class IbLaneSlice3Test {
             listOf(
                 serveLoop(idcServerSocket, "slice3-idc-tv") { socket ->
                     idcAttempts.incrementAndGet()
+                    currentIdcSocket = socket
                     handleIdc(socket)
                 },
                 serveLoop(ibServerSocket, "slice3-ib-tv") { socket ->
@@ -233,11 +465,15 @@ class IbLaneSlice3Test {
                 },
             )
 
-        fun newSelection(): DeviceSelection =
-            DeviceSelection(ConnectionPorts(idc = idcServerSocket.localPort, ib = ibServerSocket.localPort))
+        val ports = ConnectionPorts(idc = idcServerSocket.localPort, ib = ibServerSocket.localPort)
 
-        fun dropIbConnections() {
-            runCatching { currentIbSocket?.close() }
+        fun newSelection(): DeviceSelection = DeviceSelection(ports)
+
+        fun dropIbConnections() = dropConnection(Channel.IB)
+
+        fun dropConnection(channel: Channel) {
+            val socket = if (channel == Channel.IDC) currentIdcSocket else currentIbSocket
+            runCatching { socket?.close() }
         }
 
         fun awaitIdcFrames(count: Int): List<IdcCodec.Frame> {
@@ -341,6 +577,7 @@ class IbLaneSlice3Test {
         override fun close() {
             runCatching { idcServerSocket.close() }
             runCatching { ibServerSocket.close() }
+            runCatching { currentIdcSocket?.close() }
             runCatching { currentIbSocket?.close() }
             threads.forEach { it.interrupt() }
         }

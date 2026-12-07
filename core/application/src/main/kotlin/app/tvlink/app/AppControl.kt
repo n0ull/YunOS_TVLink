@@ -32,8 +32,8 @@ internal class AppControl(
 ) : TvLinkApp {
     private val controlLoop = ControlLoop()
     private val discovery = Discovery(services.discoveryInput)
-    private val selection = DeviceSelection(services.ports, services.clock)
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
+    private val selection = DeviceSelection(services.ports, services.clock, retryScope = scope)
     private val noticeQueue = NoticeQueue()
     private val history =
         HistoryStore(
@@ -353,30 +353,20 @@ internal class AppControl(
     private fun beginClose(): CompletableDeferred<CloseReport> {
         val deadlineMillis = services.clock.nowMillis() + CLOSE_DEADLINE_MS
         isClosed = true
+        selection.beginClose(deadlineMillis)
         remote.reset()
         mutableState.value = mutableState.value.copy(closing = true)
         val historyDone = history.beginClose(deadlineMillis)
         val deferred = CompletableDeferred<CloseReport>()
         scope.launch {
             val discoveryDone = CompletableDeferred<CloseReport>()
-            val selectionDone = CompletableDeferred<CloseReport>()
             Thread({
-                discoveryDone.complete(runBlockingClose { discovery.close() })
+                discoveryDone.complete(closeDiscovery(deadlineMillis))
             }, "app-close-discovery").apply { isDaemon = true }.start()
-            Thread({
-                selectionDone.complete(runBlockingClose { selection.close() })
-            }, "app-close-selection").apply { isDaemon = true }.start()
-            // Put persistence first so the host can still report a failed save if other owners also fail.
-            val owners =
-                listOf(
-                    HISTORY_PERSISTENCE to historyDone,
-                    "DeviceLink" to discoveryDone,
-                    "DeviceLink" to selectionDone,
-                )
             var report: CloseReport? = null
             while (report == null) {
                 services.clock.sleep(CLOSE_POLL_MS)
-                report = settledReport(owners, deadlineMillis)
+                report = settledReport(historyDone, discoveryDone, deadlineMillis)
             }
             deferred.complete(report)
             scope.cancel()
@@ -385,14 +375,22 @@ internal class AppControl(
     }
 
     private suspend fun settledReport(
-        owners: List<Pair<String, CompletableDeferred<CloseReport>>>,
+        historyDone: CompletableDeferred<CloseReport>,
+        discoveryDone: CompletableDeferred<CloseReport>,
         deadlineMillis: Long,
     ): CloseReport? {
-        val hasPendingOwners = owners.any { (_, done) -> !done.isCompleted }
-        if (hasPendingOwners && services.clock.nowMillis() < deadlineMillis) return null
+        val isDeadlineReached = services.clock.nowMillis() >= deadlineMillis
+        // Persistence comes first so its failure can still reach the host if another owner also fails.
+        val reports =
+            listOf(
+                HISTORY_PERSISTENCE to historyDone.takeIf { it.isCompleted }?.await(),
+                "DeviceLink" to discoveryDone.takeIf { it.isCompleted }?.await(),
+                "DeviceLink" to selection.closeResult(),
+            )
+        if (!isDeadlineReached && reports.any { (_, report) -> report == null }) return null
         val failures =
-            owners.mapNotNull { (owner, done) ->
-                if (done.isCompleted) done.await().takeUnless { it.closed } else CloseReport(false, owner, 1)
+            reports.mapNotNull { (owner, report) ->
+                if (report == null) CloseReport(false, owner, 1) else report.takeUnless { it.closed }
             }
         if (failures.isEmpty()) return CloseReport(closed = true)
         return CloseReport(
@@ -402,12 +400,16 @@ internal class AppControl(
         )
     }
 
-    private fun runBlockingClose(block: () -> CloseReport): CloseReport =
-        try {
-            block()
-        } catch (_: Exception) {
-            CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = 1)
-        }
+    private fun closeDiscovery(deadlineMillis: Long): CloseReport {
+        val report =
+            try {
+                discovery.close()
+            } catch (_: Exception) {
+                return CloseReport(false, "DeviceLink", 1)
+            }
+        val settledAt = services.clock.nowMillis()
+        return if (report.closed && settledAt >= deadlineMillis) CloseReport(false, "DeviceLink", 1) else report
+    }
 
     private fun selectTarget(target: DeviceSelection.Target) {
         controlLoop.requireTurn()
@@ -462,6 +464,7 @@ internal class AppControl(
                 .ifBlank { target?.ip.orEmpty() }
         val isSelectionChanged = settled.selectionId != current.idc.selectionId
         if (isSelectionChanged) remote.reset()
+        notifyExhaustedLanes(settled, current, isSelectionChanged)
         val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
         val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
         if (hasConnectedLane && target != null) {
@@ -480,10 +483,11 @@ internal class AppControl(
         mutableState.value =
             current.copy(
                 screen = if (isEnteringMain) Screen.Main(Tab.REMOTE) else current.screen,
-                idc = settled.toChannelView(),
-                ib = settled.toIbChannelView(),
+                idc = settled.phase.toChannelView(settled.retryAtMillis, settled.failure, settled.selectionId),
+                ib = settled.ibPhase.toChannelView(settled.ibRetryAtMillis, settled.ibFailure, settled.selectionId),
                 remote = remoteView,
                 history = history.record,
+                notices = noticeQueue.snapshot(),
                 settings =
                     current.settings.copy(
                         ip = target?.ip.orEmpty(),
@@ -498,39 +502,44 @@ internal class AppControl(
             )
     }
 
-    private fun DeviceSelection.State.toChannelView(): ChannelView {
-        val failure =
-            when (failure) {
-                LaneFailure.FIRST_CONNECT_FAILED -> ChannelFailure.FIRST_CONNECT_FAILED
-                null -> null
-            }
-        return ChannelView(
-            phase = phase.toSnapshotPhase(),
-            failure = failure,
-            selectionId = selectionId,
-        )
-    }
-
-    private fun DeviceSelection.State.toIbChannelView(): ChannelView {
-        val failure =
-            when (ibFailure) {
-                LaneFailure.FIRST_CONNECT_FAILED -> ChannelFailure.FIRST_CONNECT_FAILED
-                null -> null
-            }
-        return ChannelView(
-            phase = ibPhase.toSnapshotPhase(),
-            failure = failure,
-            selectionId = selectionId,
-        )
-    }
-
-    private fun LanePhase.toSnapshotPhase(): ChannelPhase =
-        when (this) {
-            LanePhase.IDLE -> ChannelPhase.IDLE
-            LanePhase.CONNECTING -> ChannelPhase.CONNECTING
-            LanePhase.CONNECTED -> ChannelPhase.CONNECTED
-            LanePhase.UNAVAILABLE -> ChannelPhase.UNAVAILABLE
+    private fun notifyExhaustedLanes(
+        settled: DeviceSelection.State,
+        current: AppSnapshot,
+        isSelectionChanged: Boolean,
+    ) {
+        val isIdcExhausted = settled.failure == LaneFailure.RETRIES_EXHAUSTED
+        val isIbExhausted = settled.ibFailure == LaneFailure.RETRIES_EXHAUSTED
+        if (isIdcExhausted && (isSelectionChanged || current.idc.failure != ChannelFailure.RETRIES_EXHAUSTED)) {
+            noticeQueue.push("电视控制通道重试失败，请手动重试", Severity.ERROR)
         }
+        if (isIbExhausted && (isSelectionChanged || current.ib.failure != ChannelFailure.RETRIES_EXHAUSTED)) {
+            noticeQueue.push("遥控通道重试失败，请手动重试", Severity.ERROR)
+        }
+    }
+
+    private fun LanePhase.toChannelView(
+        retryAtMillis: Long?,
+        failure: LaneFailure?,
+        selectionId: Long,
+    ): ChannelView =
+        ChannelView(
+            phase =
+                when (this) {
+                    LanePhase.IDLE -> ChannelPhase.IDLE
+                    LanePhase.CONNECTING -> ChannelPhase.CONNECTING
+                    LanePhase.CONNECTED -> ChannelPhase.CONNECTED
+                    LanePhase.RETRYING -> ChannelPhase.RETRYING
+                    LanePhase.UNAVAILABLE -> ChannelPhase.UNAVAILABLE
+                },
+            retryAtMillis = retryAtMillis,
+            failure =
+                when (failure) {
+                    LaneFailure.FIRST_CONNECT_FAILED -> ChannelFailure.FIRST_CONNECT_FAILED
+                    LaneFailure.RETRIES_EXHAUSTED -> ChannelFailure.RETRIES_EXHAUSTED
+                    null -> null
+                },
+            selectionId = selectionId,
+        )
 
     private fun toCard(device: DiscoveredDevice): DeviceCard {
         val source =

@@ -3,6 +3,7 @@ package app.tvlink.protocol
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -178,6 +179,38 @@ class IbTransportTest {
                 } finally {
                     releaseWriter.countDown()
                     transport.close()
+                }
+            }
+        }
+
+    @Test
+    fun closeDoesNotReportStoppedWhileTheWriterStillDeliversItsReceipt() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                IbTransport("127.0.0.1", tv.port).use { transport ->
+                    val allowWrite = CountDownLatch(1)
+                    val receiptEntered = CountDownLatch(1)
+                    val releaseReceipt = CompletableFuture<Unit>()
+                    try {
+                        assertNotNull(transport.connect(3_000))
+                        val mouse = IbCommand(IbConst.PROTO_MOUSE, "[1,103,0,0,1]")
+                        val result = transport.writeBatch(listOf(mouse)) { allowWrite.await(3, TimeUnit.SECONDS) }
+                        result.invokeOnCompletion {
+                            receiptEntered.countDown()
+                            releaseReceipt.join()
+                        }
+                        allowWrite.countDown()
+                        assertTrue(receiptEntered.await(3, TimeUnit.SECONDS))
+
+                        transport.close()
+                        assertFalse(transport.awaitStopped(300))
+
+                        releaseReceipt.complete(Unit)
+                        assertTrue(transport.awaitStopped(3_000))
+                    } finally {
+                        allowWrite.countDown()
+                        releaseReceipt.complete(Unit)
+                    }
                 }
             }
         }

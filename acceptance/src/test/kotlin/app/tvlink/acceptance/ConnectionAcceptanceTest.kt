@@ -1,16 +1,24 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.PlatformServices
 import app.tvlink.app.Screen.DevicePicker
 import app.tvlink.app.Screen.Main
+import app.tvlink.app.createApp as createProductApp
+import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.NetworkEvent.WifiChanged
 import app.tvlink.link.NetworkEvent.WifiLost
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
@@ -18,6 +26,7 @@ import kotlinx.coroutines.test.runTest
  * S1 发现设备 / S2 手动 IP 连接 / S3 历史与冷启动 / S4 连接与通道状态 /
  * S5 掉线与重连 / S6 Wi-Fi 变化。
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class ConnectionAcceptanceTest {
     // ------------------------------------------------------------------ S1
 
@@ -377,132 +386,306 @@ class ConnectionAcceptanceTest {
 
     // ------------------------------------------------------------------ S5
 
-    /** S5 掉线与重连：IDC 掉线后 5s、再 15s 重试，两次失败后放弃。 */
     @Test
     fun `S5 a dropped IDC retries after five then fifteen seconds and gives up`() =
         runTest {
-            withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
-                app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                host.idcAvailable = false
+            withConnectedTv { app, tv ->
+                tv.idcAvailable = false
+                tv.dropConnection(Channel.IDC)
 
-                host.dropConnections()
-                runCurrent()
-                val droppedAt = testScheduler.currentTime
-                assertEquals(ChannelPhase.RETRYING, app.state.value.idc.phase)
-                assertEquals(droppedAt + 5_000, app.state.value.idc.retryAtMillis)
-
-                advance(4_999)
-                assertEquals(1, host.attempts(Channel.IDC))
-                advance(1)
-                assertEquals(2, host.attempts(Channel.IDC))
-                assertEquals(droppedAt + 20_000, app.state.value.idc.retryAtMillis)
-
-                advance(14_999)
-                assertEquals(2, host.attempts(Channel.IDC))
-                advance(1)
-                assertEquals(3, host.attempts(Channel.IDC))
-                assertEquals(ChannelPhase.UNAVAILABLE, app.state.value.idc.phase)
-                assertEquals(ChannelFailure.RETRIES_EXHAUSTED, app.state.value.idc.failure)
-
-                advance(30_000)
-                assertEquals(3, host.attempts(Channel.IDC))
+                verifyRetrySchedule(app, tv, Channel.IDC, attemptsAtStart = 1)
+                assertEquals(ChannelPhase.CONNECTED, app.state.value.ib.phase)
+                assertTrue(app.state.value.remote.ibReady)
             }
         }
 
-    /** S5 掉线与重连：IB 使用同一套有界重试。 */
     @Test
     fun `S5 a dropped IB uses the same bounded retry schedule`() =
         runTest {
-            withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
-                app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { app.state.value.ib.phase == ChannelPhase.CONNECTED }
-                host.ibAvailable = false
+            withConnectedTv { app, tv ->
+                tv.ibAvailable = false
+                tv.dropConnection(Channel.IB)
 
-                host.dropConnections()
-                runCurrent()
-                val droppedAt = testScheduler.currentTime
-                assertEquals(ChannelPhase.RETRYING, app.state.value.ib.phase)
-                assertEquals(droppedAt + 5_000, app.state.value.ib.retryAtMillis)
-
-                advance(5_000)
-                assertEquals(2, host.attempts(Channel.IB))
-                advance(15_000)
-                assertEquals(3, host.attempts(Channel.IB))
-                assertEquals(ChannelPhase.UNAVAILABLE, app.state.value.ib.phase)
+                verifyRetrySchedule(app, tv, Channel.IB, attemptsAtStart = 1)
+                assertEquals(ChannelPhase.CONNECTED, app.state.value.idc.phase)
+                assertFalse(app.state.value.remote.ibReady)
             }
         }
 
-    /** S5 掉线与重连：等待期手动重试立即执行，但不增加剩余次数。 */
     @Test
     fun `S5 a manual retry during the wait does not add budget`() =
         runTest {
-            withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
-                app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                host.idcAvailable = false
+            withConnectedTv { app, tv ->
+                tv.idcAvailable = false
+                tv.dropConnection(Channel.IDC)
+                awaitRetryAt(app, Channel.IDC, 5_000)
 
-                host.dropConnections()
-                runCurrent()
                 advance(1_000)
                 app.retry(Channel.IDC, app.state.value.idc.selectionId)
-                runCurrent()
+                awaitRetryAt(app, Channel.IDC, 16_000)
+                assertEquals(2, tv.attempts(Channel.IDC))
 
-                assertEquals(2, host.attempts(Channel.IDC))
-                // The remaining second retry keeps its 15 s interval from the failure, not a new 5 s cycle.
-                assertEquals(testScheduler.currentTime + 15_000, app.state.value.idc.retryAtMillis)
+                advance(14_999)
+                assertEquals(2, tv.attempts(Channel.IDC))
+                advance(1)
+                awaitExhausted(app, Channel.IDC)
+                advance(30_000)
+                assertEquals(3, tv.attempts(Channel.IDC))
             }
         }
 
-    /** S5 掉线与重连：不可用时手动重试开启一轮新的预算。 */
     @Test
     fun `S5 a manual retry when unavailable starts a fresh budget`() =
         runTest {
-            withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
-                app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                host.idcAvailable = false
-                host.dropConnections()
-                advance(20_000)
-                assertEquals(ChannelPhase.UNAVAILABLE, app.state.value.idc.phase)
-                assertEquals(3, host.attempts(Channel.IDC))
+            withConnectedTv { app, tv ->
+                tv.idcAvailable = false
+                tv.dropConnection(Channel.IDC)
+                verifyRetrySchedule(app, tv, Channel.IDC, attemptsAtStart = 1)
+                val firstError =
+                    app.state.value.notices
+                        .single()
+                app.acknowledgeNotice(firstError.id)
 
                 app.retry(Channel.IDC, app.state.value.idc.selectionId)
-                runCurrent()
 
-                assertEquals(4, host.attempts(Channel.IDC))
-                assertEquals(testScheduler.currentTime + 5_000, app.state.value.idc.retryAtMillis)
+                verifyRetrySchedule(app, tv, Channel.IDC, attemptsAtStart = 4)
+                val nextError =
+                    app.state.value.notices
+                        .single()
+                assertTrue(nextError.id > firstError.id)
             }
         }
 
-    /** S5 掉线与重连：断开取消已安排的重试。 */
+    @Test
+    fun `S5 an acknowledged exhaustion error stays dismissed when the other lane changes`() =
+        runTest {
+            withConnectedTv { app, tv ->
+                tv.idcAvailable = false
+                tv.dropConnection(Channel.IDC)
+                verifyRetrySchedule(app, tv, Channel.IDC, attemptsAtStart = 1)
+                val error =
+                    app.state.value.notices
+                        .single()
+                app.acknowledgeNotice(error.id)
+
+                tv.dropConnection(Channel.IB)
+                awaitRetryAt(app, Channel.IB, testScheduler.currentTime + 5_000)
+                advance(5_000)
+                awaitSocketEvent { app.state.value.ib.phase == ChannelPhase.CONNECTED }
+
+                assertEquals(ChannelFailure.RETRIES_EXHAUSTED, app.state.value.idc.failure)
+                assertTrue(
+                    app.state.value.notices
+                        .isEmpty(),
+                )
+            }
+        }
+
+    @Test
+    fun `S5 a manual retry while the handshake is in flight reports busy`() =
+        runTest {
+            withConnectedTv { app, tv ->
+                tv.dropConnection(Channel.IDC)
+                awaitRetryAt(app, Channel.IDC, 5_000)
+                val login = CountDownLatch(1)
+                tv.idcLoginGate = login
+                try {
+                    advance(5_000)
+                    awaitSocketEvent { tv.attempts(Channel.IDC) == 2 }
+
+                    app.retry(Channel.IDC, app.state.value.idc.selectionId)
+
+                    assertEquals(ChannelPhase.RETRYING, app.state.value.idc.phase)
+                    assertNull(app.state.value.idc.retryAtMillis)
+                    val notices = app.state.value.notices
+                    assertEquals("连接正在进行，请稍候", notices.first().text)
+                } finally {
+                    login.countDown()
+                }
+                awaitSocketEvent { app.state.value.idc.phase == ChannelPhase.CONNECTED }
+                assertEquals(2, tv.attempts(Channel.IDC))
+            }
+        }
+
+    @Test
+    fun `S5 a successful retry restores the lane and resets its budget`() =
+        runTest {
+            withConnectedTv { app, tv ->
+                tv.ibAvailable = false
+                tv.dropConnection(Channel.IB)
+                awaitRetryAt(app, Channel.IB, 5_000)
+                advance(5_000)
+                awaitRetryAt(app, Channel.IB, 20_000)
+                tv.ibAvailable = true
+
+                advance(15_000)
+                awaitSocketEvent { app.state.value.ib.phase == ChannelPhase.CONNECTED }
+                assertNull(app.state.value.ib.retryAtMillis)
+                assertNull(app.state.value.ib.failure)
+                assertTrue(app.state.value.remote.ibReady)
+
+                tv.dropConnection(Channel.IB)
+                awaitRetryAt(app, Channel.IB, 25_000)
+                assertEquals(3, tv.attempts(Channel.IB))
+            }
+        }
+
     @Test
     fun `S5 disconnecting cancels the scheduled retry`() =
         runTest {
-            withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
-                app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                host.idcAvailable = false
-                host.dropConnections()
-                runCurrent()
-                val attempts = host.attempts(Channel.IDC)
+            withConnectedTv { app, tv ->
+                tv.dropConnections()
+                awaitRetryAt(app, Channel.IDC, 5_000)
+                awaitRetryAt(app, Channel.IB, 5_000)
 
                 app.disconnect()
                 advance(30_000)
 
-                assertEquals(attempts, host.attempts(Channel.IDC))
+                assertEquals(1, tv.attempts(Channel.IDC))
+                assertEquals(1, tv.attempts(Channel.IB))
+                assertEquals(DevicePicker, app.state.value.screen)
             }
         }
+
+    @Test
+    fun `S5 switching targets revokes both retries and rejects a stale manual retry`() =
+        runTest {
+            withConnectedTv { app, tv ->
+                val previous = app.state.value.idc.selectionId
+                tv.dropConnections()
+                awaitRetryAt(app, Channel.IDC, 5_000)
+                awaitRetryAt(app, Channel.IB, 5_000)
+
+                app.connect("127.0.0.2")
+                awaitSocketEvent {
+                    app.state.value.idc.phase == ChannelPhase.CONNECTED &&
+                        app.state.value.ib.phase == ChannelPhase.CONNECTED
+                }
+                app.retry(Channel.IDC, previous)
+                advance(30_000)
+
+                assertEquals("127.0.0.2", app.state.value.settings.ip)
+                assertEquals(2, tv.attempts(Channel.IDC))
+                assertEquals(2, tv.attempts(Channel.IB))
+                val notices = app.state.value.notices
+                assertEquals("设备已切换，请重试", notices.first().text)
+            }
+        }
+
+    @Test
+    fun `S5 closing revokes both retries before waiting for settlement`() =
+        runTest {
+            withConnectedTv { app, tv ->
+                tv.dropConnections()
+                awaitRetryAt(app, Channel.IDC, 5_000)
+                awaitRetryAt(app, Channel.IB, 5_000)
+
+                assertTrue(app.close().closed)
+                advance(30_000)
+
+                assertEquals(1, tv.attempts(Channel.IDC))
+                assertEquals(1, tv.attempts(Channel.IB))
+            }
+        }
+
+    private suspend fun TestScope.withConnectedTv(block: suspend TestScope.(TvLinkApp, FakeHost) -> Unit) {
+        TestEnvironment(this).use { env ->
+            val tv = env.lan.addHost("127.0.0.1", "TV")
+            val app =
+                createProductApp(
+                    object : PlatformServices {
+                        override val clock = env.clock
+                        override val discoveryInput = LanDiscoveryInput(env.lan, env.dispatcher)
+                        override val networkEvents = env.network.events
+                        override val dispatcher = env.dispatcher
+                        override val historyStorage = FileHistoryStorage(env.historyFile())
+                        override val ports = ConnectionPorts(idc = tv.idcPort, ib = tv.ibPort)
+                    },
+                )
+            try {
+                app.start()
+                app.connect(tv.ip)
+                awaitSocketEvent {
+                    app.state.value.idc.phase == ChannelPhase.CONNECTED &&
+                        app.state.value.ib.phase == ChannelPhase.CONNECTED
+                }
+                block(app, tv)
+            } finally {
+                app.close()
+            }
+        }
+    }
+
+    private fun TestScope.verifyRetrySchedule(
+        app: TvLinkApp,
+        tv: FakeHost,
+        channel: Channel,
+        attemptsAtStart: Int,
+    ) {
+        val startedAt = testScheduler.currentTime
+        awaitRetryAt(app, channel, startedAt + 5_000)
+        assertEquals(attemptsAtStart, tv.attempts(channel))
+
+        advance(4_999)
+        assertEquals(attemptsAtStart, tv.attempts(channel))
+        assertEquals(startedAt + 5_000, app.channel(channel).retryAtMillis)
+        advance(1)
+        awaitRetryAt(app, channel, startedAt + 20_000)
+        assertEquals(attemptsAtStart + 1, tv.attempts(channel))
+
+        advance(14_999)
+        assertEquals(attemptsAtStart + 1, tv.attempts(channel))
+        assertEquals(startedAt + 20_000, app.channel(channel).retryAtMillis)
+        advance(1)
+        awaitExhausted(app, channel)
+        assertEquals(attemptsAtStart + 2, tv.attempts(channel))
+
+        advance(30_000)
+        assertEquals(attemptsAtStart + 2, tv.attempts(channel))
+    }
+
+    private fun TestScope.awaitRetryAt(
+        app: TvLinkApp,
+        channel: Channel,
+        deadline: Long,
+    ) {
+        awaitSocketEvent {
+            val retryAt = app.channel(channel).retryAtMillis
+            retryAt != null && retryAt > testScheduler.currentTime
+        }
+        val view = app.channel(channel)
+        assertEquals(ChannelPhase.RETRYING, view.phase)
+        assertEquals(deadline, view.retryAtMillis)
+        assertNull(view.failure)
+    }
+
+    private fun TestScope.awaitExhausted(
+        app: TvLinkApp,
+        channel: Channel,
+    ) {
+        awaitSocketEvent { app.channel(channel).phase == ChannelPhase.UNAVAILABLE }
+        assertEquals(ChannelFailure.RETRIES_EXHAUSTED, app.channel(channel).failure)
+        assertNull(app.channel(channel).retryAtMillis)
+        val name = if (channel == Channel.IDC) "电视控制通道" else "遥控通道"
+        val notices = app.state.value.notices
+        assertTrue(
+            notices.any { it.severity == Severity.ERROR && it.text == "${name}重试失败，请手动重试" },
+            "Missing retry exhaustion error: $notices",
+        )
+    }
+
+    private fun TvLinkApp.channel(channel: Channel): ChannelView =
+        if (channel == Channel.IDC) state.value.idc else state.value.ib
+
+    private fun TestScope.awaitSocketEvent(condition: () -> Boolean) {
+        // Let the socket threads report their outcome without spending any of the retry budget.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition()) {
+            check(System.nanoTime() < deadline) { "Loopback TV outcome was not published" }
+            runCurrent()
+            LockSupport.parkNanos(1_000_000)
+        }
+    }
 
     // ------------------------------------------------------------------ S6
 

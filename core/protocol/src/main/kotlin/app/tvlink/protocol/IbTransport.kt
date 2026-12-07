@@ -1,5 +1,6 @@
 package app.tvlink.protocol
 
+import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -131,28 +132,40 @@ class IbTransport(
     var versionCode: Int? = null
         private set
 
-    fun connect(timeoutMs: Int): IbSessionInfo? {
-        val reader = openSocket(timeoutMs) ?: return failConnect()
-        val hello = readHello(reader) ?: return failConnect()
-        if (!announceDefaultMode()) return failConnect()
-        if (!publishSession()) return failConnect()
-        startReader()
-        startKeepalive()
-        val info =
-            IbSessionInfo(
-                versionText = hello.version,
-                versionCode = versionCode,
-                sessionId = helloId,
-            )
-        return if (isOpen && !isTerminated.get()) info else failConnect()
-    }
+    fun connect(
+        timeoutMs: Int,
+        permission: () -> Boolean = { true },
+    ): IbSessionInfo? =
+        try {
+            val deadline = HandshakeDeadline(timeoutMs)
+            val ownedSocket = openSocket(deadline, permission) ?: return failConnect()
+            val reader = IbCodec.FrameReader(deadline.input(ownedSocket))
+            val hello = readHello(reader) ?: return failConnect()
+            if (!deadline.hasTime() || !permission()) return failConnect()
+            if (!announceDefaultMode()) return failConnect()
+            if (!publishSession(ownedSocket, deadline, permission)) return failConnect()
+            startReader()
+            startKeepalive()
+            val info =
+                IbSessionInfo(
+                    versionText = hello.version,
+                    versionCode = versionCode,
+                    sessionId = helloId,
+                )
+            if (isOpen) info else failConnect()
+        } catch (_: IOException) {
+            failConnect()
+        }
 
-    /** Publishes the socket for close() to abort, connects it, and prepares the steady streams. */
-    private fun openSocket(timeoutMs: Int): IbCodec.FrameReader? {
+    /** Admission publishes the socket so close() can abort the same socket during the handshake. */
+    private fun openSocket(
+        deadline: HandshakeDeadline,
+        permission: () -> Boolean,
+    ): Socket? {
         val ownedSocket = Socket()
         val isPublishableSocket =
             synchronized(lifecycleLock) {
-                if (isTerminated.get() || socket != null) {
+                if (isTerminated.get() || socket != null || !permission()) {
                     false
                 } else {
                     socket = ownedSocket
@@ -164,15 +177,17 @@ class IbTransport(
             return null
         }
         return try {
-            ownedSocket.connect(InetSocketAddress(host, port), timeoutMs)
+            val endpoint = InetSocketAddress(host, port)
+            val connectTimeout = deadline.remainingMillis()
+            if (!permission()) return null
+            ownedSocket.connect(endpoint, connectTimeout)
             ownedSocket.tcpNoDelay = true
-            ownedSocket.soTimeout = timeoutMs
             synchronized(lifecycleLock) {
                 if (isTerminated.get()) {
                     null
                 } else {
                     output = ownedSocket.getOutputStream()
-                    IbCodec.FrameReader(ownedSocket.getInputStream()).also { frameReader = it }
+                    ownedSocket
                 }
             }
         } catch (_: Exception) {
@@ -200,13 +215,18 @@ class IbTransport(
     }
 
     /** Clears the handshake timeout and starts accepting batches on the writer thread. */
-    private fun publishSession(): Boolean {
-        val ownedSocket = synchronized(lifecycleLock) { socket } ?: return false
+    private fun publishSession(
+        ownedSocket: Socket,
+        deadline: HandshakeDeadline,
+        permission: () -> Boolean,
+    ): Boolean {
         ownedSocket.soTimeout = 0
+        val reader = IbCodec.FrameReader(ownedSocket.getInputStream())
         return synchronized(lifecycleLock) {
-            if (isTerminated.get()) {
+            if (isTerminated.get() || !permission() || !deadline.hasTime()) {
                 false
             } else {
+                frameReader = reader
                 sendExecutor =
                     ThreadPoolExecutor(
                         1,
@@ -292,12 +312,10 @@ class IbTransport(
         thread: Thread?,
         deadlineNanos: Long,
     ): Boolean {
-        val currentThread = Thread.currentThread()
-        val needsJoin = thread != null && thread !== currentThread && thread.isAlive
-        if (!needsJoin) return true
+        if (thread == null || thread === Thread.currentThread()) return true
         val remainingMs = remainingMillis(deadlineNanos)
-        if (remainingMs > 0) thread?.join(remainingMs)
-        return thread?.isAlive != true || thread === currentThread
+        if (remainingMs > 0) thread.join(remainingMs)
+        return !thread.isAlive
     }
 
     override fun close() {
@@ -308,8 +326,8 @@ class IbTransport(
             if (isTerminated.get()) return
             isTerminated.set(true)
             isOpen = false
+            // Keep the executor reachable until a writer delivering its receipt has exited.
             executor = sendExecutor
-            sendExecutor = null
             ownedSocket = socket
             socket = null
             output = null
@@ -344,18 +362,14 @@ class IbTransport(
         }
 
     private fun startReader() {
-        val reader =
-            synchronized(lifecycleLock) {
-                if (isTerminated.get() || frameReader == null) {
-                    null
-                } else {
-                    Thread({ runReaderLoop() }, "ib-reader").apply {
-                        isDaemon = true
-                        readerThread = this
-                    }
+        synchronized(lifecycleLock) {
+            if (isTerminated.get() || frameReader == null) return
+            readerThread =
+                Thread({ runReaderLoop() }, "ib-reader").apply {
+                    isDaemon = true
+                    start()
                 }
-            } ?: return
-        reader.start()
+        }
     }
 
     private fun runReaderLoop() {
@@ -375,18 +389,14 @@ class IbTransport(
     }
 
     private fun startKeepalive() {
-        val thread =
-            synchronized(lifecycleLock) {
-                if (isTerminated.get() || !isOpen) {
-                    null
-                } else {
-                    Thread({ runKeepaliveLoop() }, "ib-keepalive").apply {
-                        isDaemon = true
-                        keepaliveThread = this
-                    }
+        synchronized(lifecycleLock) {
+            if (isTerminated.get() || !isOpen) return
+            keepaliveThread =
+                Thread({ runKeepaliveLoop() }, "ib-keepalive").apply {
+                    isDaemon = true
+                    start()
                 }
-            } ?: return
-        thread.start()
+        }
     }
 
     private fun runKeepaliveLoop() {
@@ -423,16 +433,17 @@ class IbTransport(
         ): IbHello? =
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, port), timeoutMs)
+                    val deadline = HandshakeDeadline(timeoutMs)
+                    socket.connect(InetSocketAddress(host, port), deadline.remainingMillis())
                     socket.tcpNoDelay = true
-                    socket.soTimeout = timeoutMs
                     val output = socket.getOutputStream()
                     output.write(IbCodec.encodeHello(Random().nextInt()))
                     output.flush()
-                    val (type, body) = IbCodec.readFrame(socket.getInputStream()) ?: return null
+                    val (type, body) = IbCodec.readFrame(deadline.input(socket)) ?: return null
                     val isHelloResponse = type == (IbConst.RSP_MASK or IbConst.REQ_HELLO)
                     if (!isHelloResponse || !isActive()) return null
-                    IbCodec.parseHello(body)
+                    val hello = IbCodec.parseHello(body)
+                    if (deadline.hasTime()) hello else null
                 }
             } catch (_: Exception) {
                 null

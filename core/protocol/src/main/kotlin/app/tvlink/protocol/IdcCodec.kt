@@ -20,6 +20,7 @@ object IdcConst {
     const val ID_LOGIN_REQ = 10000
     const val ID_LOGIN_ENCRYPTION_RESP = 10090
     const val ID_LOGIN_RESP = 10100
+    const val ID_HEARTBEAT = 10200
     const val ID_OPCMD_KEY = 10500
 
     /** OpCmd_Key operations: the fallback path only ever sends click, never down/up pairs. */
@@ -45,7 +46,7 @@ data class LoginResponse(
 
 /**
  * IDC frame format: 16-byte big-endian header (magic, key, packetId, total including header),
- * then the body. Only the login exchange is implemented in this slice.
+ * then the body.
  */
 object IdcCodec {
     data class Frame(
@@ -79,6 +80,12 @@ object IdcCodec {
         body.putLPString(json)
         return encodeFrame(IdcConst.ID_LOGIN_REQ, IdcConst.UNASSIGNED_KEY, body.array())
     }
+
+    internal fun encodeHeartbeatBody(sequence: Int): ByteArray =
+        ByteBuffer.allocate(Int.SIZE_BYTES).putInt(sequence).array()
+
+    internal fun decodeHeartbeatSequence(body: ByteArray): Int? =
+        if (body.size >= Int.SIZE_BYTES) ByteBuffer.wrap(body).int else null
 
     /** OpCmd_Key body: big-endian key code then operation (0 click, 1 down, 2 up). */
     fun encodeOpCmdKeyBody(

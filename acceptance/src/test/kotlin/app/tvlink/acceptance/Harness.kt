@@ -2,6 +2,7 @@
 
 package app.tvlink.acceptance
 
+import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IdcCodec
@@ -27,7 +28,8 @@ import kotlinx.coroutines.test.runCurrent
 
 class VirtualClock(
     private val scope: TestScope,
-) : Clock {
+) : Clock,
+    MonotonicClock {
     override fun nowMillis(): Long = scope.testScheduler.currentTime
 
     override suspend fun sleep(millis: Long) = delay(millis)
@@ -51,7 +53,11 @@ class FakeHost(
     override var name: String,
 ) : Host {
     override var model: String = ""
+
+    @Volatile
     override var idcAvailable: Boolean = true
+
+    @Volatile
     override var ibAvailable: Boolean = true
     override var ibVersion: Int? = 329
     override var rcsVersion: Long? = 2_100_200_800L
@@ -89,8 +95,13 @@ class FakeHost(
 
     override fun dropConnections() {
         dropped = true
-        runCatching { currentSocket?.close() }
-        runCatching { currentIbSocket?.close() }
+        dropConnection(Channel.IDC)
+        dropConnection(Channel.IB)
+    }
+
+    fun dropConnection(channel: Channel) {
+        val socket = if (channel == Channel.IDC) currentSocket else currentIbSocket
+        runCatching { socket?.close() }
     }
 
     // --- Scripted IDC server on loopback -------------------------------------
@@ -149,7 +160,13 @@ class FakeHost(
         socket.getOutputStream().flush()
         while (true) {
             val frame = reader.readFrame() ?: break
-            recordIdcFrame(frame)
+            if (frame.packetId == IdcConst.ID_HEARTBEAT) {
+                val output = socket.getOutputStream()
+                output.write(IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, frame.key, frame.body))
+                output.flush()
+            } else {
+                recordIdcFrame(frame)
+            }
         }
     }
 
@@ -373,7 +390,7 @@ class TestEnvironment(
     override val filesDir: Path = Files.createDirectories(root.resolve("files"))
     override val cacheDir: Path = Files.createDirectories(root.resolve("cache"))
     override val picturesDir: Path = Files.createDirectories(root.resolve("pictures"))
-    override val clock: Clock = VirtualClock(scope)
+    override val clock = VirtualClock(scope)
     override val dispatcher = StandardTestDispatcher(scope.testScheduler)
     override val network = FakeNetworkMonitor()
     override val lan = FakeLan()

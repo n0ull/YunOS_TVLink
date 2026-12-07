@@ -27,7 +27,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -35,7 +37,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
+import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
+import app.tvlink.app.ChannelView
 import app.tvlink.app.MorePage
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.Screen
@@ -44,6 +48,7 @@ import app.tvlink.app.TvLinkApp
 import app.tvlink.app.createApp
 import app.tvlink.app.historyFailureMessage
 import app.tvlink.link.Channel
+import app.tvlink.link.MonotonicClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -83,7 +88,7 @@ fun TvLinkHost() {
         mainScreen != null && (mainScreen.more != null || mainScreen.tab != Tab.REMOTE)
     BackHandler(enabled = canGoBack) { app.back() }
     if (mainScreen != null) {
-        ConnectedScreen(snapshot = snapshot, app = app)
+        ConnectedScreen(snapshot = snapshot, app = app, clock = services.clock)
     } else {
         DevicePickerScreen(app)
     }
@@ -94,6 +99,7 @@ fun TvLinkHost() {
 private fun ConnectedScreen(
     snapshot: AppSnapshot,
     app: TvLinkApp,
+    clock: MonotonicClock,
 ) {
     val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
@@ -110,8 +116,8 @@ private fun ConnectedScreen(
                         .clickable { app.acknowledgeNotice(notice.id) },
             )
         }
-        Text(text = "电视控制通道：${snapshot.idc.phase.statusText()}", modifier = Modifier.padding(top = 12.dp))
-        Text(text = "遥控通道：${snapshot.ib.phase.statusText()}")
+        ChannelStatus("电视控制通道", snapshot.idc, clock, Modifier.padding(top = 12.dp))
+        ChannelStatus("遥控通道", snapshot.ib, clock)
         if (isSettings) {
             SettingsSection(
                 ip = settings.ip,
@@ -284,11 +290,34 @@ private fun SettingsSection(
     }
 }
 
-private fun ChannelPhase.statusText(): String =
-    when (this) {
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun ChannelStatus(
+    label: String,
+    view: ChannelView,
+    clock: MonotonicClock,
+    modifier: Modifier = Modifier,
+) {
+    val retryAt = view.retryAtMillis
+    var now by remember(retryAt, clock) { mutableStateOf(clock.nowMillis()) }
+    LaunchedEffect(retryAt, clock) {
+        if (retryAt == null) return@LaunchedEffect
+        while (now < retryAt) {
+            clock.sleep(minOf(1_000L, retryAt - now))
+            now = clock.nowMillis()
+        }
+    }
+    Text(text = "$label：${view.statusText(now)}", modifier = modifier)
+}
+
+internal fun ChannelView.statusText(nowMillis: Long): String {
+    val remaining = (retryAtMillis?.minus(nowMillis) ?: 0).coerceAtLeast(0)
+    val seconds = (remaining + 999) / 1_000
+    return when (phase) {
         ChannelPhase.IDLE -> "未连接"
         ChannelPhase.CONNECTING -> "连接中"
         ChannelPhase.CONNECTED -> "已连接"
-        ChannelPhase.RETRYING -> "重试中"
-        ChannelPhase.UNAVAILABLE -> "不可用"
+        ChannelPhase.RETRYING -> if (seconds > 0) "重试中，$seconds 秒后重试" else "重试中"
+        ChannelPhase.UNAVAILABLE -> if (failure == ChannelFailure.FIRST_CONNECT_FAILED) "连接失败" else "不可用"
     }
+}

@@ -4,14 +4,19 @@ import app.tvlink.protocol.IbCommand
 import app.tvlink.protocol.IbTransport
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
-import app.tvlink.protocol.IdcDeviceInfo
 import app.tvlink.protocol.IdcLoginType
 import app.tvlink.protocol.IdcTransport
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
-enum class LanePhase { IDLE, CONNECTING, CONNECTED, UNAVAILABLE }
+enum class LanePhase { IDLE, CONNECTING, CONNECTED, RETRYING, UNAVAILABLE }
 
-enum class LaneFailure { FIRST_CONNECT_FAILED }
+enum class LaneFailure { FIRST_CONNECT_FAILED, RETRIES_EXHAUSTED }
 
 enum class RetryOutcome { STARTED, BUSY, STALE, ALREADY_CONNECTED }
 
@@ -24,21 +29,24 @@ enum class RetryOutcome { STARTED, BUSY, STALE, ALREADY_CONNECTED }
  * revoking the old one happen under the same lock, and every asynchronous result re-checks
  * the id inside the control turn that would publish it, so a disconnect or reselection that
  * wins the turn race cannot be overwritten by a stale CONNECTED. At most two transports are
- * retained per lane and a transport being closed still occupies its slot until its session
- * stops or its superseded handshake cleans up; a selection that cannot get a slot waits as
- * the single pending intent per lane. A new attempt aborts the previous transport and
- * supersedes it by session identity plus selection id — establishment is not queued behind
- * a dead peer, and the retained-transport bound is what limits overlap.
+ * retained per lane. A closing transport keeps its slot until both the handshake and the
+ * protocol threads exit. Each lane keeps at most one intent waiting for a slot.
  *
- * First-connection failure settles as UNAVAILABLE with [LaneFailure.FIRST_CONNECT_FAILED] and
- * is never retried automatically; automatic recovery after an established session drops is a
- * later slice, so here a drop settles as UNAVAILABLE with no failure kind and manual retry
- * is the way back.
+ * A first connection failure waits for a manual retry. An established session that drops
+ * gets two recovery attempts with the same schedule on either lane.
  */
-class DeviceSelection(
+class DeviceSelection internal constructor(
     private val ports: ConnectionPorts,
-    private val clock: MonotonicClock = SystemMonotonicClock,
+    private val clock: MonotonicClock,
+    private val retryScope: CoroutineScope,
+    private val workerThread: (name: String, task: Runnable) -> Thread,
 ) {
+    constructor(
+        ports: ConnectionPorts,
+        clock: MonotonicClock = SystemMonotonicClock,
+        retryScope: CoroutineScope = CoroutineScope(SupervisorJob()),
+    ) : this(ports, clock, retryScope, { name, task -> Thread(task, name).apply { isDaemon = true } })
+
     data class Target(
         val ip: String,
         val name: String = "",
@@ -61,6 +69,8 @@ class DeviceSelection(
         val deviceName: String = "",
         val deviceModel: String = "",
         val deviceUuid: String = "",
+        val retryAtMillis: Long? = null,
+        val ibRetryAtMillis: Long? = null,
     )
 
     /** What key routing needs to know about both lanes for one selection. */
@@ -70,60 +80,73 @@ class DeviceSelection(
         val ibVersionCode: Int? = null,
     )
 
-    private class Session(
+    private enum class AttemptKind { FIRST_CONNECTION, RESTART_RECOVERY, FIRST_RETRY, SECOND_RETRY }
+
+    private data class Attempt(
         val selectionId: Long,
-        val target: Target,
         val control: ControlAccess,
         val onChange: (State) -> Unit,
-    ) {
-        var transport: IdcTransport? = null
-
-        @Volatile
-        var intentionalClose = false
-
-        @Volatile
-        var wasConnected = false
-
-        var failurePublished = false
-    }
-
-    private class IbSession(
-        val selectionId: Long,
-        val target: Target,
-        val control: ControlAccess,
-        val onChange: (State) -> Unit,
-    ) {
-        var transport: IbTransport? = null
-
-        @Volatile
-        var intentionalClose = false
-
-        @Volatile
-        var wasConnected = false
-
-        var failurePublished = false
-    }
-
-    private class PendingAttempt(
-        val selectionId: Long,
-        val target: Target,
-        val control: ControlAccess,
-        val onChange: (State) -> Unit,
+        val kind: AttemptKind,
     )
 
+    private sealed class Session(
+        val attempt: Attempt,
+    ) {
+        lateinit var handshake: Thread
+
+        @Volatile
+        var isRetiring = false
+
+        class Idc(
+            attempt: Attempt,
+        ) : Session(attempt) {
+            lateinit var transport: IdcTransport
+        }
+
+        class Ib(
+            attempt: Attempt,
+        ) : Session(attempt) {
+            lateinit var transport: IbTransport
+        }
+
+        fun isOpen(): Boolean =
+            when (this) {
+                is Idc -> transport.isOpen
+                is Ib -> transport.isOpen
+            }
+    }
+
+    private class ScheduledRetry(
+        val attempt: Attempt,
+    ) {
+        lateinit var job: Job
+    }
+
+    private class Lane(
+        val channel: Channel,
+    ) {
+        val slots = mutableSetOf<Session>()
+        var current: Session? = null
+        var pending: Attempt? = null
+        var retry: ScheduledRetry? = null
+    }
+
+    private class Closing(
+        val deadlineMillis: Long,
+        val deadlineNanos: Long,
+    ) {
+        var report: CloseReport? = null
+    }
+
     private val lock = Any()
+    private val idcHandshakeLock = Any()
     private val inboundQuota = InboundQuota()
+    private val idc = Lane(Channel.IDC)
+    private val ib = Lane(Channel.IB)
     private var selectionCounter = 0L
-    private val sessions = mutableSetOf<Session>()
-    private val ibSessions = mutableSetOf<IbSession>()
     private val activeIbWriters = mutableSetOf<IbWriterHandle>()
-    private var currentIbSession: IbSession? = null
-    private val handshakeThreads = mutableSetOf<Thread>()
-    private var pending: PendingAttempt? = null
-    private var ibPending: PendingAttempt? = null
-    private var isClosed = false
-    private var isClosing = false
-    private var closeReport: CloseReport? = null
+    private var closing: Closing? = null
+    private val isClosed: Boolean get() = closing != null
 
     @Volatile
     var state: State = State()
@@ -146,82 +169,38 @@ class DeviceSelection(
         target: Target,
         control: ControlAccess,
         onChange: (State) -> Unit,
-    ): State {
-        val transportsToClose: Pair<List<IdcTransport>, List<IbTransport>>
-        val connecting: State
+    ): State =
         synchronized(lock) {
             check(!isClosed) { "DeviceSelection is closed" }
-            selectionCounter++
-            val mySelection = selectionCounter
-            transportsToClose = revokeAllLocked()
+            revokeLocked(idc)
+            revokeLocked(ib)
+            val attempt = Attempt(++selectionCounter, control, onChange, AttemptKind.FIRST_CONNECTION)
             state =
                 State(
-                    selectionId = mySelection,
+                    selectionId = attempt.selectionId,
                     target = target,
                     phase = LanePhase.CONNECTING,
                     ibPhase = LanePhase.CONNECTING,
                 )
-            connecting = state
-            if (sessions.size >= MAX_RETAINED_TRANSPORTS) {
-                pending = PendingAttempt(mySelection, target, control, onChange)
-            } else {
-                startAttemptLocked(mySelection, target, control, onChange)
-            }
-            if (ibSessions.size >= MAX_RETAINED_TRANSPORTS) {
-                ibPending = PendingAttempt(mySelection, target, control, onChange)
-            } else {
-                startIbAttemptLocked(mySelection, target, control, onChange)
-            }
+            startAttemptLocked(idc, attempt)
+            startAttemptLocked(ib, attempt)
+            state
         }
-        transportsToClose.first.forEach { it.close() }
-        transportsToClose.second.forEach { it.close() }
-        return connecting
-    }
 
-    /**
-     * Manual retry of the IDC lane for the selection the caller saw. The owner checks the
-     * selection id here, under the lease lock, before any attempt starts.
-     */
     fun retry(
         selectionId: Long,
         control: ControlAccess,
         onChange: (State) -> Unit,
-    ): Pair<RetryOutcome, State?> =
-        synchronized(lock) {
-            if (isClosed || selectionCounter != selectionId || state.target == null) {
-                return@synchronized RetryOutcome.STALE to null
-            }
-            when (state.phase) {
-                LanePhase.CONNECTING -> {
-                    RetryOutcome.BUSY to state
-                }
+    ): Pair<RetryOutcome, State?> = retry(idc, selectionId, control, onChange)
 
-                LanePhase.CONNECTED -> {
-                    RetryOutcome.ALREADY_CONNECTED to state
-                }
-
-                LanePhase.IDLE -> {
-                    RetryOutcome.STALE to null
-                }
-
-                LanePhase.UNAVAILABLE -> {
-                    val target = checkNotNull(state.target)
-                    state = state.copy(phase = LanePhase.CONNECTING, failure = null)
-                    if (sessions.size >= MAX_RETAINED_TRANSPORTS) {
-                        pending = PendingAttempt(selectionId, target, control, onChange)
-                    } else {
-                        startAttemptLocked(selectionId, target, control, onChange)
-                    }
-                    RetryOutcome.STARTED to state
-                }
-            }
-        }
-
-    /**
-     * Manual retry of the IB lane for the selection the caller saw; same owner checks as the
-     * IDC retry, applied to the IB lane's own phase.
-     */
     fun retryIb(
+        selectionId: Long,
+        control: ControlAccess,
+        onChange: (State) -> Unit,
+    ): Pair<RetryOutcome, State?> = retry(ib, selectionId, control, onChange)
+
+    private fun retry(
+        lane: Lane,
         selectionId: Long,
         control: ControlAccess,
         onChange: (State) -> Unit,
@@ -230,36 +209,26 @@ class DeviceSelection(
             if (isClosed || selectionCounter != selectionId || state.target == null) {
                 return@synchronized RetryOutcome.STALE to null
             }
-            when (state.ibPhase) {
-                LanePhase.CONNECTING -> {
-                    RetryOutcome.BUSY to state
+            val scheduled = lane.retry
+            val failure = if (lane === idc) state.failure else state.ibFailure
+            val freshAttempt =
+                if (failure == LaneFailure.RETRIES_EXHAUSTED) {
+                    AttemptKind.RESTART_RECOVERY
+                } else {
+                    AttemptKind.FIRST_CONNECTION
                 }
-
-                LanePhase.CONNECTED -> {
-                    RetryOutcome.ALREADY_CONNECTED to state
+            val kind =
+                when (phaseOf(lane)) {
+                    LanePhase.IDLE -> return@synchronized RetryOutcome.STALE to null
+                    LanePhase.CONNECTING -> return@synchronized RetryOutcome.BUSY to state
+                    LanePhase.CONNECTED -> return@synchronized RetryOutcome.ALREADY_CONNECTED to state
+                    LanePhase.RETRYING -> scheduled?.attempt?.kind ?: return@synchronized RetryOutcome.BUSY to state
+                    LanePhase.UNAVAILABLE -> freshAttempt
                 }
-
-                LanePhase.IDLE -> {
-                    RetryOutcome.STALE to null
-                }
-
-                LanePhase.UNAVAILABLE -> {
-                    val target = checkNotNull(state.target)
-                    state =
-                        state.copy(
-                            ibPhase = LanePhase.CONNECTING,
-                            ibFailure = null,
-                            ibVersionCode = null,
-                            ibVersionText = null,
-                        )
-                    if (ibSessions.size >= MAX_RETAINED_TRANSPORTS) {
-                        ibPending = PendingAttempt(selectionId, target, control, onChange)
-                    } else {
-                        startIbAttemptLocked(selectionId, target, control, onChange)
-                    }
-                    RetryOutcome.STARTED to state
-                }
-            }
+            lane.retry = null
+            scheduled?.job?.cancel()
+            startAttemptLocked(lane, Attempt(selectionId, control, onChange, kind))
+            RetryOutcome.STARTED to state
         }
 
     /** Lane readiness for key routing; a stale or revoked selection reads as fully unavailable. */
@@ -270,8 +239,8 @@ class DeviceSelection(
                 LaneContext()
             } else {
                 LaneContext(
-                    idcReady = state.phase == LanePhase.CONNECTED,
-                    ibReady = state.ibPhase == LanePhase.CONNECTED && currentIbSession?.transport?.isOpen == true,
+                    idcReady = state.phase == LanePhase.CONNECTED && idc.current?.isOpen() == true,
+                    ibReady = state.ibPhase == LanePhase.CONNECTED && ib.current?.isOpen() == true,
                     ibVersionCode = state.ibVersionCode,
                 )
             }
@@ -287,10 +256,7 @@ class DeviceSelection(
         commands: List<IbCommand>,
     ): IbWriteAdmission =
         synchronized(lock) {
-            val session =
-                currentIbSession?.takeIf { candidate ->
-                    candidate.selectionId == selectionId && !candidate.intentionalClose
-                }
+            val session = (ib.current as? Session.Ib)?.takeIf { state.ibPhase == LanePhase.CONNECTED }
             val transport = session?.transport?.takeIf { it.isOpen }
             val isSelectionCurrent = !isClosed && selectionCounter == selectionId && state.target != null
             if (!isSelectionCurrent || session == null || transport == null) {
@@ -302,7 +268,7 @@ class DeviceSelection(
             val revoked = AtomicBoolean()
             val deferred =
                 transport.writeBatch(commands) {
-                    !revoked.get() && !session.intentionalClose && transport.isOpen
+                    !revoked.get() && !session.isRetiring && transport.isOpen
                 }
             lateinit var handle: IbWriterHandle
             handle =
@@ -319,12 +285,7 @@ class DeviceSelection(
         keyCode: Int,
     ): IdcWriteAdmission =
         synchronized(lock) {
-            val session =
-                sessions.firstOrNull { candidate ->
-                    candidate.selectionId == selectionId &&
-                        candidate.wasConnected &&
-                        !candidate.intentionalClose
-                }
+            val session = (idc.current as? Session.Idc)?.takeIf { state.phase == LanePhase.CONNECTED }
             val transport = session?.transport?.takeIf { it.isOpen }
             val isSelectionCurrent = !isClosed && selectionCounter == selectionId && state.target != null
             if (!isSelectionCurrent || session == null || transport == null) {
@@ -334,326 +295,367 @@ class DeviceSelection(
             val body = IdcCodec.encodeOpCmdKeyBody(keyCode)
             val deferred =
                 transport.enqueue(IdcConst.ID_OPCMD_KEY, body) {
-                    !revoked.get() && !session.intentionalClose && transport.isOpen
+                    !revoked.get() && !session.isRetiring && transport.isOpen
                 }
             IdcWriteAdmission.Accepted(IdcWriterHandle(deferred, revoked))
         }
 
-    /** Revokes the current selection; the IDLE result is for the caller to apply in its turn. */
-    fun disconnect(): State {
-        val transportsToClose: Pair<List<IdcTransport>, List<IbTransport>>
-        val idle: State
+    /** Revokes the selection in its turn. Socket teardown runs on the retiring slot's worker. */
+    fun disconnect(): State = synchronized(lock) { clearSelectionLocked() }
+
+    /** Seals the owner before the app leaves its closing turn. Socket waits use actual elapsed time. */
+    fun beginClose(deadlineMillis: Long? = null) {
         synchronized(lock) {
-            selectionCounter++
-            transportsToClose = revokeAllLocked()
-            state = State(selectionId = selectionCounter)
-            idle = state
+            if (isClosed) return
+            val startedAt = clock.nowMillis()
+            val deadline = deadlineMillis ?: (startedAt + CLOSE_JOIN_MS)
+            val waitMillis = (deadline - startedAt).coerceIn(0, CLOSE_JOIN_MS)
+            val request = Closing(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis))
+            closing = request
+            clearSelectionLocked()
+            if (unsettledSlotsLocked() == 0) finishCloseLocked(request, CloseReport(closed = true))
         }
-        transportsToClose.first.forEach { it.close() }
-        transportsToClose.second.forEach { it.close() }
-        return idle
     }
 
-    /**
-     * Seals the selection, revokes the session, then waits (bounded) for every started
-     * handshake and session thread to actually stop. Concurrent callers share the one report.
-     */
+    /** Reports the owner's settlement without waiting for socket work in the application turn. */
+    fun closeResult(): CloseReport? =
+        synchronized(lock) {
+            expireCloseLocked(clock.nowMillis(), System.nanoTime())
+            closing?.report
+        }
+
+    /** Concurrent close callers share the report of which slots actually settled by the deadline. */
     fun close(): CloseReport {
-        val idcTransportsToAwait: List<IdcTransport>
-        val ibTransportsToAwait: List<IbTransport>
-        val threadsToJoin: List<Thread>
-        synchronized(lock) {
-            val settled = closeReport
-            if (settled != null) return settled
-            if (isClosing) {
-                while (closeReport == null) (lock as java.lang.Object).wait()
-                return closeReport as CloseReport
+        beginClose()
+        return synchronized(lock) {
+            val request = checkNotNull(closing)
+            while (request.report == null) {
+                val nowMillis = clock.nowMillis()
+                val nowNanos = System.nanoTime()
+                expireCloseLocked(nowMillis, nowNanos)
+                if (request.report == null) TimeUnit.NANOSECONDS.timedWait(lock, request.deadlineNanos - nowNanos)
             }
-            isClosing = true
-            isClosed = true
-            selectionCounter++
-            pending = null
-            ibPending = null
-            val transportsToClose = revokeAllLocked()
-            idcTransportsToAwait = transportsToClose.first
-            ibTransportsToAwait = transportsToClose.second
-            threadsToJoin = handshakeThreads.toList()
-            state = State(selectionId = selectionCounter)
+            checkNotNull(request.report)
         }
-        idcTransportsToAwait.forEach { it.close() }
-        ibTransportsToAwait.forEach { it.close() }
-        threadsToJoin.forEach { it.interrupt() }
-        val deadlineNanos = System.nanoTime() + CLOSE_JOIN_MS * 1_000_000L
-        for (thread in threadsToJoin) {
-            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
-            if (remainingMs > 0) thread.join(remainingMs)
-        }
-        var unsettled = threadsToJoin.count { it.isAlive }
-        for (transport in idcTransportsToAwait) {
-            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
-            val isStopped = transport.awaitStopped(remainingMs.coerceAtLeast(0))
-            if (!isStopped) unsettled++
-        }
-        for (transport in ibTransportsToAwait) {
-            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
-            val isStopped = transport.awaitStopped(remainingMs.coerceAtLeast(0))
-            if (!isStopped) unsettled++
-        }
-        val report =
-            if (unsettled == 0) {
-                CloseReport(closed = true)
-            } else {
-                CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = unsettled)
-            }
-        synchronized(lock) {
-            closeReport = report
-            (lock as java.lang.Object).notifyAll()
-        }
-        return report
     }
 
-    // Caller holds the lock. Revokes every retained session as intentional and returns their
-    // transports for closing outside the lock; a session leaves the retained set when its
-    // transport stops or its superseded handshake cleans up, whichever lands first.
-    private fun revokeAllLocked(): Pair<List<IdcTransport>, List<IbTransport>> {
-        pending = null
-        ibPending = null
-        sessions.forEach { it.intentionalClose = true }
-        ibSessions.forEach { it.intentionalClose = true }
-        val writersToRevoke = activeIbWriters.toList()
-        activeIbWriters.clear()
-        currentIbSession = null
-        writersToRevoke.forEach { it.revoke() }
-        return sessions.mapNotNull { it.transport } to ibSessions.mapNotNull { it.transport }
+    private fun expireCloseLocked(
+        observedAtMillis: Long,
+        observedAtNanos: Long,
+    ) {
+        val request = closing ?: return
+        val appDeadlinePassed = observedAtMillis >= request.deadlineMillis
+        val realDeadlinePassed = request.deadlineNanos - observedAtNanos <= 0
+        if (appDeadlinePassed || realDeadlinePassed) {
+            finishCloseLocked(request, CloseReport(false, "DeviceLink", unsettledSlotsLocked()))
+        }
     }
 
-    // Caller holds the lock and has verified a slot is free.
+    private fun finishCloseLocked(
+        request: Closing,
+        report: CloseReport,
+    ) {
+        if (request.report != null) return
+        request.report = report
+        (lock as java.lang.Object).notifyAll()
+    }
+
+    private fun unsettledSlotsLocked(): Int = idc.slots.size + ib.slots.size
+
+    private fun clearSelectionLocked(): State {
+        revokeLocked(idc)
+        revokeLocked(ib)
+        state = State(selectionId = ++selectionCounter)
+        return state
+    }
+
+    private fun revokeLocked(lane: Lane) {
+        lane.retry?.job?.cancel()
+        lane.retry = null
+        lane.pending = null
+        lane.current?.let { retireLocked(lane, it) }
+    }
+
     private fun startAttemptLocked(
-        selectionId: Long,
-        target: Target,
-        control: ControlAccess,
-        onChange: (State) -> Unit,
-    ): Session {
-        val session = Session(selectionId, target, control, onChange)
-        val (host, port) = ports.sessionEndpoint(target.ip, ports.idc)
-        val transport =
-            IdcTransport(
-                host,
-                port,
-                onFrame = { onInboundFrame(session) },
-                onStopped = { onSessionStopped(session) },
-                monotonicMillis = clock::nowMillis,
-            )
-        session.transport = transport
-        sessions += session
-        val thread =
-            Thread({ runHandshake(session, transport) }, "link-idc").apply { isDaemon = true }
-        handshakeThreads += thread
-        thread.start()
-        return session
+        lane: Lane,
+        attempt: Attempt,
+    ) {
+        val phase = if (attempt.kind == AttemptKind.FIRST_CONNECTION) LanePhase.CONNECTING else LanePhase.RETRYING
+        updateLaneLocked(lane, phase)
+        if (lane === ib) state = state.copy(ibVersionCode = null, ibVersionText = null)
+        if (lane.slots.size >= MAX_RETAINED_TRANSPORTS) {
+            lane.pending = attempt
+            return
+        }
+
+        val session = createSession(lane, attempt, checkNotNull(state.target))
+        lane.pending = null
+        lane.current = session
+        lane.slots += session
+        session.handshake = workerThread("link-${lane.channel.name.lowercase()}") { runHandshake(lane, session) }
+        session.handshake.start()
     }
+
+    private fun createSession(
+        lane: Lane,
+        attempt: Attempt,
+        target: Target,
+    ): Session =
+        when (lane.channel) {
+            Channel.IDC -> {
+                val (host, port) = ports.sessionEndpoint(target.ip, ports.idc)
+                Session.Idc(attempt).also { session ->
+                    session.transport =
+                        IdcTransport(
+                            host,
+                            port,
+                            onFrame = { onInboundFrame(session) },
+                            onStopped = { sessionStopped(lane, session) },
+                            monotonicMillis = clock::nowMillis,
+                        )
+                }
+            }
+
+            Channel.IB -> {
+                val (host, port) = ports.sessionEndpoint(target.ip, ports.ib)
+                Session.Ib(attempt).also { session ->
+                    session.transport =
+                        IbTransport(
+                            host,
+                            port,
+                            onStopped = { sessionStopped(lane, session) },
+                            monotonicMillis = clock::nowMillis,
+                        )
+                }
+            }
+        }
 
     private fun runHandshake(
+        lane: Lane,
         session: Session,
-        transport: IdcTransport,
     ) {
-        try {
-            val info: IdcDeviceInfo? =
-                transport.connectAndLogin(HANDSHAKE_TIMEOUT_MS, IdcLoginType.NORMAL)
-            // Validate and commit inside the same turn that publishes: checking generation
-            // before entering the turn would let a disconnect or reselection that wins the
-            // turn race in between still be overwritten by this stale CONNECTED result.
-            session.control.turn {
-                var toPublish: State? = null
-                var shouldCloseTransport = false
-                synchronized(lock) {
-                    val isCurrent =
-                        !isClosed && selectionCounter == session.selectionId && session in sessions
-                    when {
-                        session.failurePublished -> {
-                            sessions -= session
-                            shouldCloseTransport = true
+        val canConnect = { !session.isRetiring }
+        val connected: ((State) -> State)? =
+            when (session) {
+                is Session.Idc -> {
+                    // The replaced handshake may still be unwinding after its socket was closed.
+                    val info =
+                        synchronized(idcHandshakeLock) {
+                            session.transport.connectAndLogin(
+                                HANDSHAKE_TIMEOUT_MS,
+                                IdcLoginType.NORMAL,
+                                permission = canConnect,
+                            )
                         }
-
-                        !isCurrent -> {
-                            sessions -= session
-                            shouldCloseTransport = true
-                        }
-
-                        info != null && transport.isOpen -> {
-                            session.wasConnected = true
-                            val enriched =
-                                session.target.copy(
-                                    name = info.name.ifBlank { session.target.name },
-                                    model = info.model.ifBlank { session.target.model },
-                                    uuid = info.uuid.ifBlank { session.target.uuid },
-                                    projectionPort = info.projectionPort ?: session.target.projectionPort,
-                                )
-                            state =
-                                state.copy(
-                                    target = enriched,
-                                    phase = LanePhase.CONNECTED,
-                                    failure = null,
-                                    deviceName = info.name,
-                                    deviceModel = info.model,
-                                    deviceUuid = info.uuid,
-                                )
-                            toPublish = state
-                        }
-
-                        else -> {
-                            sessions -= session
-                            session.failurePublished = true
-                            shouldCloseTransport = true
-                            state =
-                                state.copy(
-                                    target = session.target,
-                                    phase = LanePhase.UNAVAILABLE,
-                                    failure = LaneFailure.FIRST_CONNECT_FAILED,
-                                    deviceName = "",
-                                    deviceModel = "",
-                                    deviceUuid = "",
-                                )
-                            toPublish = state
+                    if (info == null) {
+                        null
+                    } else {
+                        { current ->
+                            val target = checkNotNull(current.target)
+                            current.copy(
+                                target =
+                                    target.copy(
+                                        name = info.name.ifBlank { target.name },
+                                        model = info.model.ifBlank { target.model },
+                                        uuid = info.uuid.ifBlank { target.uuid },
+                                        projectionPort = info.projectionPort ?: target.projectionPort,
+                                    ),
+                                deviceName = info.name,
+                                deviceModel = info.model,
+                                deviceUuid = info.uuid,
+                            )
                         }
                     }
                 }
-                if (shouldCloseTransport) transport.close()
-                toPublish?.let { session.onChange(it) }
-                startPendingIfPossible()
-            }
-        } finally {
-            synchronized(lock) { handshakeThreads -= Thread.currentThread() }
-        }
-    }
 
-    // Caller holds the lock and has verified a slot is free.
-    private fun startIbAttemptLocked(
-        selectionId: Long,
-        target: Target,
-        control: ControlAccess,
-        onChange: (State) -> Unit,
-    ): IbSession {
-        val session = IbSession(selectionId, target, control, onChange)
-        val (host, port) = ports.sessionEndpoint(target.ip, ports.ib)
-        val transport =
-            IbTransport(
-                host,
-                port,
-                onFrame = { onIbFrame() },
-                onStopped = { onIbSessionStopped(session) },
-                monotonicMillis = clock::nowMillis,
-            )
-        session.transport = transport
-        ibSessions += session
-        val thread =
-            Thread({ runIbHandshake(session, transport) }, "link-ib").apply { isDaemon = true }
-        handshakeThreads += thread
-        thread.start()
-        return session
-    }
-
-    private fun runIbHandshake(
-        session: IbSession,
-        transport: IbTransport,
-    ) {
-        try {
-            val info = transport.connect(IB_HANDSHAKE_TIMEOUT_MS)
-            // Same publish discipline as the IDC lane: validate and commit inside the turn
-            // that publishes, so a disconnect winning the race cannot be overwritten.
-            session.control.turn {
-                var toPublish: State? = null
-                var shouldCloseTransport = false
-                synchronized(lock) {
-                    val isCurrent =
-                        !isClosed && selectionCounter == session.selectionId && session in ibSessions
-                    when {
-                        session.failurePublished -> {
-                            ibSessions -= session
-                            shouldCloseTransport = true
-                        }
-
-                        !isCurrent -> {
-                            ibSessions -= session
-                            shouldCloseTransport = true
-                        }
-
-                        info != null && transport.isOpen -> {
-                            session.wasConnected = true
-                            currentIbSession = session
-                            state =
-                                state.copy(
-                                    ibPhase = LanePhase.CONNECTED,
-                                    ibFailure = null,
-                                    ibVersionCode = info.versionCode,
-                                    ibVersionText = info.versionText,
-                                )
-                            toPublish = state
-                        }
-
-                        else -> {
-                            ibSessions -= session
-                            session.failurePublished = true
-                            shouldCloseTransport = true
-                            state =
-                                state.copy(
-                                    ibPhase = LanePhase.UNAVAILABLE,
-                                    ibFailure = LaneFailure.FIRST_CONNECT_FAILED,
-                                    ibVersionCode = null,
-                                    ibVersionText = null,
-                                )
-                            toPublish = state
-                        }
+                is Session.Ib -> {
+                    val info = session.transport.connect(IB_HANDSHAKE_TIMEOUT_MS, permission = canConnect)
+                    if (info == null) {
+                        null
+                    } else {
+                        { current -> current.copy(ibVersionCode = info.versionCode, ibVersionText = info.versionText) }
                     }
                 }
-                if (shouldCloseTransport) transport.close()
-                toPublish?.let { session.onChange(it) }
-                startIbPendingIfPossible()
             }
-        } finally {
-            synchronized(lock) { handshakeThreads -= Thread.currentThread() }
+        settleSession(lane, session, connected)
+    }
+
+    private fun sessionStopped(
+        lane: Lane,
+        session: Session,
+    ) {
+        if (!session.isRetiring) settleSession(lane, session, connected = null)
+    }
+
+    private fun settleSession(
+        lane: Lane,
+        session: Session,
+        connected: ((State) -> State)?,
+    ) {
+        val observedAt = clock.nowMillis()
+        val attempt = session.attempt
+        val timer =
+            attempt.control.turn {
+                val (settled, nextTimer) =
+                    synchronized(lock) {
+                        // EOF can race a login result. Only the current session may settle the lane.
+                        val isCurrent = lane.current === session && attempt.selectionId == selectionCounter
+                        if (isClosed || !isCurrent) return@turn null
+                        val retry =
+                            if (connected != null && session.isOpen()) {
+                                state = connected(state)
+                                updateLaneLocked(lane, LanePhase.CONNECTED)
+                                null
+                            } else {
+                                loseSessionLocked(lane, session, observedAt)
+                            }
+                        state to retry
+                    }
+                attempt.onChange(settled)
+                nextTimer
+            }
+        // An overdue timer may run immediately, so start it after this turn ends.
+        timer?.start()
+    }
+
+    private fun loseSessionLocked(
+        lane: Lane,
+        session: Session,
+        observedAt: Long,
+    ): Job? {
+        val wasConnected = phaseOf(lane) == LanePhase.CONNECTED
+        val attempt = session.attempt
+        retireLocked(lane, session)
+        val next =
+            if (wasConnected) {
+                AttemptKind.FIRST_RETRY
+            } else {
+                when (attempt.kind) {
+                    AttemptKind.RESTART_RECOVERY -> AttemptKind.FIRST_RETRY
+                    AttemptKind.FIRST_RETRY -> AttemptKind.SECOND_RETRY
+                    AttemptKind.FIRST_CONNECTION, AttemptKind.SECOND_RETRY -> null
+                }
+            }
+        if (next != null) return scheduleRetryLocked(lane, attempt.copy(kind = next), observedAt)
+        val failure =
+            if (attempt.kind == AttemptKind.FIRST_CONNECTION) {
+                LaneFailure.FIRST_CONNECT_FAILED
+            } else {
+                LaneFailure.RETRIES_EXHAUSTED
+            }
+        updateLaneLocked(lane, LanePhase.UNAVAILABLE, failure = failure)
+        return null
+    }
+
+    private fun scheduleRetryLocked(
+        lane: Lane,
+        attempt: Attempt,
+        observedAt: Long,
+    ): Job {
+        val interval = if (attempt.kind == AttemptKind.FIRST_RETRY) FIRST_RETRY_DELAY_MS else SECOND_RETRY_DELAY_MS
+        val retryAt = observedAt + interval
+        val retry = ScheduledRetry(attempt)
+        lane.retry = retry
+        updateLaneLocked(lane, LanePhase.RETRYING, retryAt = retryAt)
+        retry.job =
+            retryScope.launch(start = CoroutineStart.LAZY) {
+                var remaining = retryAt - clock.nowMillis()
+                while (remaining > 0) {
+                    clock.sleep(remaining)
+                    remaining = retryAt - clock.nowMillis()
+                }
+                attempt.control.turn {
+                    val connecting =
+                        synchronized(lock) {
+                            val isCurrent = lane.retry === retry && selectionCounter == attempt.selectionId
+                            if (isClosed || !isCurrent) return@turn
+                            lane.retry = null
+                            startAttemptLocked(lane, retry.attempt)
+                            state
+                        }
+                    attempt.onChange(connecting)
+                }
+            }
+        return retry.job
+    }
+
+    private fun retireLocked(
+        lane: Lane,
+        session: Session,
+    ) {
+        // This revokes dial and write admission even if the closing worker has yet to run.
+        session.isRetiring = true
+        lane.current = null
+        if (lane === ib) {
+            activeIbWriters.forEach { it.revoke() }
+            activeIbWriters.clear()
         }
+        workerThread("link-retire") { settleSlot(lane, session) }.start()
     }
 
-    private fun onIbFrame() {
-        // Steady-state IB frames (current-app pushes) have no consumer in this slice; the
-        // reader still drains them so the session stays alive. Consumers arrive with the
-        // continuous-input slice.
-    }
+    private fun settleSlot(
+        lane: Lane,
+        session: Session,
+    ) {
+        val awaitStopped =
+            when (session) {
+                is Session.Idc -> {
+                    session.transport.close()
+                    session.transport::awaitStopped
+                }
 
-    private fun onIbSessionStopped(session: IbSession) {
-        session.control.turn {
-            var toPublish: State? = null
+                is Session.Ib -> {
+                    session.transport.close()
+                    session.transport::awaitStopped
+                }
+            }
+        // An expired shutdown deadline reports the occupied slot. It never frees the slot early.
+        while (session.handshake.isAlive) session.handshake.join(CLOSE_JOIN_MS)
+        var stopped = awaitStopped(CLOSE_JOIN_MS)
+        while (!stopped) {
+            stopped = awaitStopped(CLOSE_JOIN_MS)
+        }
+        val stoppedAtMillis = clock.nowMillis()
+        val stoppedAtNanos = System.nanoTime()
+        val hasPendingAttempt =
             synchronized(lock) {
-                ibSessions -= session
-                if (currentIbSession === session) {
-                    currentIbSession = null
-                    val writersToRevoke = activeIbWriters.toList()
-                    activeIbWriters.clear()
-                    writersToRevoke.forEach { it.revoke() }
+                // Count a late slot at the deadline before releasing its physical resources from the table.
+                expireCloseLocked(stoppedAtMillis, stoppedAtNanos)
+                lane.slots.remove(session)
+                val request = closing
+                if (request != null && unsettledSlotsLocked() == 0) {
+                    finishCloseLocked(request, CloseReport(closed = true))
                 }
-                val isCurrent = !isClosed && selectionCounter == session.selectionId
-                if (isCurrent && !session.intentionalClose && !session.failurePublished) {
-                    session.failurePublished = true
-                    val failureKind =
-                        if (session.wasConnected) null else LaneFailure.FIRST_CONNECT_FAILED
-                    state =
-                        state.copy(
-                            ibPhase = LanePhase.UNAVAILABLE,
-                            ibFailure = failureKind,
-                        )
-                    toPublish = state
-                }
+                !isClosed && lane.pending != null
             }
-            toPublish?.let { session.onChange(it) }
-            startIbPendingIfPossible()
+        if (!hasPendingAttempt) return
+        session.attempt.control.turn {
+            synchronized(lock) {
+                val waiting = lane.pending ?: return@synchronized
+                if (!isClosed && waiting.selectionId == selectionCounter) startAttemptLocked(lane, waiting)
+            }
         }
     }
 
-    private fun onInboundFrame(session: Session) {
+    private fun phaseOf(lane: Lane): LanePhase = if (lane === idc) state.phase else state.ibPhase
+
+    private fun updateLaneLocked(
+        lane: Lane,
+        phase: LanePhase,
+        failure: LaneFailure? = null,
+        retryAt: Long? = null,
+    ) {
+        state =
+            when (lane.channel) {
+                Channel.IDC -> state.copy(phase = phase, failure = failure, retryAtMillis = retryAt)
+                Channel.IB -> state.copy(ibPhase = phase, ibFailure = failure, ibRetryAtMillis = retryAt)
+            }
+    }
+
+    private fun onInboundFrame(session: Session.Idc) {
         if (!inboundQuota.tryAcquire()) {
             // Global inbound budget exhausted: fault this session instead of dropping silently.
-            session.transport?.close()
+            session.transport.close()
             return
         }
         try {
@@ -665,96 +667,11 @@ class DeviceSelection(
         }
     }
 
-    private fun onSessionStopped(session: Session) {
-        session.control.turn {
-            var toPublish: State? = null
-            synchronized(lock) {
-                sessions -= session
-                val isCurrent = !isClosed && selectionCounter == session.selectionId
-                if (isCurrent && !session.intentionalClose && !session.failurePublished) {
-                    session.failurePublished = true
-                    state =
-                        if (session.wasConnected) {
-                            state.copy(phase = LanePhase.UNAVAILABLE, failure = null)
-                        } else {
-                            state.copy(
-                                target = session.target,
-                                phase = LanePhase.UNAVAILABLE,
-                                failure = LaneFailure.FIRST_CONNECT_FAILED,
-                            )
-                        }
-                    toPublish = state
-                }
-            }
-            toPublish?.let { session.onChange(it) }
-            startPendingIfPossible()
-        }
-    }
-
-    // Caller is inside a control turn. Starts the single pending intent once a slot frees.
-    private fun startPendingIfPossible() {
-        val started: Pair<PendingAttempt, State>? =
-            synchronized(lock) {
-                val candidate = pending ?: return@synchronized null
-                if (isClosed || candidate.selectionId != selectionCounter) {
-                    pending = null
-                    return@synchronized null
-                }
-                if (sessions.size >= MAX_RETAINED_TRANSPORTS) return@synchronized null
-                pending = null
-                startAttemptLocked(
-                    candidate.selectionId,
-                    candidate.target,
-                    candidate.control,
-                    candidate.onChange,
-                )
-                state =
-                    state.copy(
-                        target = candidate.target,
-                        phase = LanePhase.CONNECTING,
-                        failure = null,
-                    )
-                candidate to state
-            }
-        if (started != null) {
-            started.first.onChange(started.second)
-        }
-    }
-
-    // Caller is inside a control turn. Starts the single IB pending intent once a slot frees.
-    private fun startIbPendingIfPossible() {
-        val started: Pair<PendingAttempt, State>? =
-            synchronized(lock) {
-                val candidate = ibPending ?: return@synchronized null
-                if (isClosed || candidate.selectionId != selectionCounter) {
-                    ibPending = null
-                    return@synchronized null
-                }
-                if (ibSessions.size >= MAX_RETAINED_TRANSPORTS) return@synchronized null
-                ibPending = null
-                startIbAttemptLocked(
-                    candidate.selectionId,
-                    candidate.target,
-                    candidate.control,
-                    candidate.onChange,
-                )
-                state =
-                    state.copy(
-                        ibPhase = LanePhase.CONNECTING,
-                        ibFailure = null,
-                        ibVersionCode = null,
-                        ibVersionText = null,
-                    )
-                candidate to state
-            }
-        if (started != null) {
-            started.first.onChange(started.second)
-        }
-    }
-
     private companion object {
         const val HANDSHAKE_TIMEOUT_MS = 3000
         const val IB_HANDSHAKE_TIMEOUT_MS = 6000
+        const val FIRST_RETRY_DELAY_MS = 5_000L
+        const val SECOND_RETRY_DELAY_MS = 15_000L
         const val CLOSE_JOIN_MS = 5000L
         const val MAX_RETAINED_TRANSPORTS = 2
         const val MAX_IB_WRITERS = 8
