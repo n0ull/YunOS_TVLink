@@ -134,6 +134,10 @@ internal class AsrTextService(
     private fun onInbound(event: IdcInboundEvent) {
         requireTurn()
         if (isClosed) return
+        if (event is IdcInboundEvent.SessionAccepted) {
+            onSessionAccepted(event)
+            return
+        }
         if (event.selectionId != trackedSelectionId || event.idcSessionId != trackedIdcSessionId) return
         when (event) {
             is IdcInboundEvent.ModuleOnline -> {
@@ -152,6 +156,27 @@ internal class AsrTextService(
             is IdcInboundEvent.ModulePayload -> {}
 
             is IdcInboundEvent.Command -> {}
+
+            is IdcInboundEvent.SessionAccepted -> {
+                onSessionAccepted(event)
+            }
+        }
+    }
+
+    /**
+     * The accepted session arrived ahead of the directory replay. Adopting its
+     * identity here (idempotently, when the selection turn already did) is what
+     * lets the directory events that follow this one find their module.
+     */
+    private fun onSessionAccepted(event: IdcInboundEvent.SessionAccepted) {
+        val isIdentityChanged =
+            event.selectionId != trackedSelectionId || event.idcSessionId != trackedIdcSessionId
+        trackedSelectionId = event.selectionId
+        trackedIdcSessionId = event.idcSessionId
+        isConnected = true
+        if (isIdentityChanged) {
+            module = null
+            cancelActive()
         }
     }
 

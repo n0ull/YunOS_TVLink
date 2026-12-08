@@ -51,6 +51,7 @@ class FakeNetworkMonitor : NetworkMonitor {
     }
 }
 
+@Suppress("LargeClass") // 脚本电视的 IDC、IB 与投屏控制三条回环服务同属一个替身所有者，按通道分段读写。
 class FakeHost(
     override val ip: String,
     override var name: String,
@@ -122,6 +123,12 @@ class FakeHost(
     @Volatile
     private var currentSocket: Socket? = null
 
+    @Volatile
+    private var currentIdcOutput: java.io.OutputStream? = null
+
+    @Volatile
+    private var currentModuleIds: Map<String, Int> = emptyMap()
+
     private val idcServerThread =
         Thread({ serveIdc() }, "acceptance-tv-$ip").apply {
             isDaemon = true
@@ -151,9 +158,23 @@ class FakeHost(
             } catch (_: Exception) {
                 // Client disconnect is an expected way for a session to end.
             } finally {
-                if (currentSocket === socket) currentSocket = null
+                if (currentSocket === socket) {
+                    currentSocket = null
+                    currentIdcOutput = null
+                    currentModuleIds = emptyMap()
+                }
                 runCatching { socket.close() }
             }
+        }
+    }
+
+    private fun writeIdcFrame(
+        output: java.io.OutputStream,
+        frame: ByteArray,
+    ) {
+        synchronized(output) {
+            output.write(frame)
+            output.flush()
         }
     }
 
@@ -163,24 +184,25 @@ class FakeHost(
         reader.readFrame() ?: return
         idcLoginGate?.await()
         val output = socket.getOutputStream()
-        output.write(loginResponseFrame())
+        currentIdcOutput = output
+        writeIdcFrame(output, loginResponseFrame())
         // Broadcast the scripted modules like a TV does right after login; ids are assigned
         // in insertion order so VConn payloads can be attributed back to module names.
         val moduleIds =
             modules.toList().mapIndexed { index, moduleName -> moduleName to index + 1 }.toMap()
+        currentModuleIds = moduleIds
         for ((moduleName, moduleId) in moduleIds) {
             val json =
                 """{"m_name":${jsonString(moduleName)},"m_ver":1,"m_extprop":"","m_id":$moduleId,"isOnline":true}"""
-            output.write(
+            writeIdcFrame(
+                output,
                 IdcCodec.encodeFrame(IdcConst.ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
             )
         }
-        output.flush()
         while (true) {
             val frame = reader.readFrame() ?: break
             if (frame.packetId == IdcConst.ID_HEARTBEAT) {
-                output.write(IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, frame.key, frame.body))
-                output.flush()
+                writeIdcFrame(output, IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, frame.key, frame.body))
             } else {
                 recordIdcFrame(frame, moduleIds, output)
             }
@@ -194,9 +216,10 @@ class FakeHost(
     ) {
         when (frame.packetId) {
             IdcConst.ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
-            IdcConst.ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds)
+            IdcConst.ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds, output)
             IdcConst.ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
             IdcConst.ID_CMD_SCREENSHOT_REQ -> recordScreenshotRequestFrame(frame, output)
+            IdcConst.ID_CMD_LAUNCH_STH -> recordLaunchSthFrame(frame)
             else -> Unit
         }
     }
@@ -216,9 +239,20 @@ class FakeHost(
         record(TvMessage.Key(Channel.IDC, keyCode, pressed))
     }
 
+    private fun recordLaunchSthFrame(frame: IdcCodec.Frame) {
+        val request =
+            try {
+                IdcCodec.decodeLaunchSthBody(frame.body)
+            } catch (_: Exception) {
+                return
+            }
+        record(TvMessage.LaunchSth(request.launchType, request.action, request.extraStr))
+    }
+
     private fun recordVConnDataFrame(
         frame: IdcCodec.Frame,
         moduleIds: Map<String, Int>,
+        output: java.io.OutputStream,
     ) {
         val buffer = ByteBuffer.wrap(frame.body)
         if (buffer.remaining() < 4) return
@@ -240,6 +274,148 @@ class FakeHost(
         val payload = ByteArray(buffer.remaining())
         buffer.get(payload)
         record(TvMessage.ModulePayload(moduleName, String(payload, Charsets.UTF_8)))
+        if (moduleName == APPS_MODULE && moduleId != null) {
+            recordAppsPayload(payload, moduleId, output)
+        }
+    }
+
+    /**
+     * The scripted appstore module over a real VConn socket: system info gates
+     * readiness, one list request drains every queued page, and each side
+     * effect answers with the request id it was sent with. Install answers 2,
+     * which only means the download started.
+     */
+    private fun recordAppsPayload(
+        payload: ByteArray,
+        moduleId: Int,
+        output: java.io.OutputStream,
+    ) {
+        if (payload.size < 8) return
+        val header = ByteBuffer.wrap(payload)
+        val type = header.int
+        val requestId = header.int
+        val body = String(payload, 8, payload.size - 8, Charsets.UTF_8)
+        record(TvMessage.AppsFrame(type, requestId, body))
+        val packageName =
+            Regex(""""packageName"\s*:\s*"((?:\\.|[^"\\])*)"""")
+                .find(body)
+                ?.groupValues
+                ?.get(1)
+                ?.let { unescapeJson(it) }
+                .orEmpty()
+        when (type) {
+            40 -> {
+                sendAppsPayload(output, moduleId, 41, requestId, "{}")
+            }
+
+            4 -> {
+                val pages = drainAppsPages()
+                if (pages.isEmpty()) {
+                    sendAppsPayload(output, moduleId, 5, requestId, """{"apps":[],"isFinished":true}""")
+                } else {
+                    pages.forEach { page ->
+                        sendAppsPayload(output, moduleId, 5, requestId, appsPageBody(page))
+                    }
+                }
+            }
+
+            14 -> {
+                sendAppsPayload(
+                    output,
+                    moduleId,
+                    15,
+                    requestId,
+                    """{"packageName":${jsonString(packageName)},"result":0}""",
+                )
+            }
+
+            11 -> {
+                sendAppsPayload(
+                    output,
+                    moduleId,
+                    12,
+                    requestId,
+                    """{"packageName":${jsonString(packageName)},"result":0}""",
+                )
+            }
+
+            7 -> {
+                sendAppsPayload(
+                    output,
+                    moduleId,
+                    8,
+                    requestId,
+                    """{"packageName":${jsonString(packageName)},"result":2}""",
+                )
+            }
+
+            else -> {
+                Unit
+            }
+        }
+    }
+
+    private fun appsPageBody(page: AppsPage): String {
+        val appsJson =
+            page.apps.joinToString(",") { app ->
+                val appJson =
+                    """{"packageName":${jsonString(app.packageName)},"appName":${jsonString(app.name)},""" +
+                        """"versionName":${jsonString(app.versionName)}}"""
+                appJson
+            }
+        return """{"apps":[$appsJson],"isFinished":${page.isFinished},"isInterrupt":${page.isInterrupt}}"""
+    }
+
+    private fun drainAppsPages(): List<AppsPage> =
+        synchronized(appsPages) {
+            val drained = appsPages.toList()
+            appsPages.clear()
+            drained
+        }
+
+    private fun sendAppsPayload(
+        output: java.io.OutputStream,
+        moduleId: Int,
+        type: Int,
+        requestId: Int,
+        bodyJson: String,
+    ) {
+        val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
+        val payload =
+            ByteBuffer
+                .allocate(8 + bodyBytes.size)
+                .putInt(type)
+                .putInt(requestId)
+                .put(bodyBytes)
+                .array()
+        writeIdcFrame(
+            output,
+            IdcCodec.encodeFrame(
+                IdcConst.ID_VCONN_DATA,
+                ACCEPTANCE_CONN_KEY,
+                IdcCodec.encodeVConnDataBody(moduleId, payload),
+            ),
+        )
+    }
+
+    override fun pushAppsStatus(
+        packageName: String,
+        appStatus: Int,
+        errorCode: Int,
+    ) {
+        val body =
+            """{"appInfo":{"packageName":${jsonString(packageName)}},"appStatus":$appStatus,"errorCode":$errorCode}"""
+        pushAppsPayload(type = 9, requestId = 0, bodyJson = body)
+    }
+
+    override fun pushAppsPayload(
+        type: Int,
+        requestId: Int,
+        bodyJson: String,
+    ) {
+        val output = currentIdcOutput ?: return
+        val moduleId = currentModuleIds[APPS_MODULE] ?: return
+        sendAppsPayload(output, moduleId, type, requestId, bodyJson)
     }
 
     private fun recordSysPropRequestFrame(
@@ -270,8 +446,7 @@ class FakeHost(
             ByteBuffer.allocate(lpStringBody("""{"cmdReqID":$cmdReqId}""").size + lpStringBody(params).size)
         body.put(lpStringBody("""{"cmdReqID":$cmdReqId}"""))
         body.put(lpStringBody(params))
-        output.write(IdcCodec.encodeFrame(IdcConst.ID_CMD_SYSPROP_RESP, ACCEPTANCE_CONN_KEY, body.array()))
-        output.flush()
+        writeIdcFrame(output, IdcCodec.encodeFrame(IdcConst.ID_CMD_SYSPROP_RESP, ACCEPTANCE_CONN_KEY, body.array()))
     }
 
     private fun recordScreenshotRequestFrame(
@@ -288,14 +463,14 @@ class FakeHost(
                 ?.toIntOrNull() ?: return
         record(TvMessage.ScreenshotRequest(cmdReqId))
         val jpeg = screenshots.poll() ?: return
-        output.write(
+        writeIdcFrame(
+            output,
             IdcCodec.encodeFrame(
                 IdcConst.ID_CMD_SCREENSHOT_RESP,
                 ACCEPTANCE_CONN_KEY,
                 IdcCodec.encodeScreenshotResponseBody(cmdReqId, jpeg),
             ),
         )
-        output.flush()
     }
 
     private fun lpStringBody(value: String): ByteArray {
@@ -654,10 +829,10 @@ class FakeHost(
     fun takeScreenshot(): ByteArray? = screenshots.poll()
 
     override fun queueAppsPage(page: AppsPage) {
-        appsPages.addLast(page)
+        synchronized(appsPages) { appsPages.addLast(page) }
     }
 
-    fun takeAppsPage(): AppsPage? = appsPages.removeFirstOrNull()
+    fun takeAppsPage(): AppsPage? = synchronized(appsPages) { appsPages.removeFirstOrNull() }
 
     override fun queueProperty(
         key: String,
@@ -670,6 +845,7 @@ class FakeHost(
 
     private companion object {
         const val ACCEPTANCE_CONN_KEY = 777
+        const val APPS_MODULE = "com.yunos.idc.appstore"
         val JOYSTICK_AXES = listOf(0, 1, 2, 5)
     }
 }

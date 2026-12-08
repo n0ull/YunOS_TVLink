@@ -234,6 +234,35 @@ class IdcCodecTest {
         }
     }
 
+    @Test
+    fun launchSthBodyIsASingleLpStringWithTheServiceLaunchJson() {
+        val body =
+            IdcCodec.encodeLaunchSthBody(
+                launchType = 1,
+                action = "yunos.appstore.startprocessservice",
+            )
+        assertEquals(
+            """{"launch_type":1,"action":"yunos.appstore.startprocessservice","extra_str":""}""",
+            lpStringOf(body),
+        )
+        assertEquals(
+            LaunchSthRequest(launchType = 1, action = "yunos.appstore.startprocessservice", extraStr = ""),
+            IdcCodec.decodeLaunchSthBody(body),
+        )
+    }
+
+    @Test
+    fun launchSthRoundTripsEscapedStringsAndRejectsTruncation() {
+        val body = IdcCodec.encodeLaunchSthBody(0, "a\"b", "x\ny")
+        val decoded = IdcCodec.decodeLaunchSthBody(body)
+        assertEquals(0, decoded.launchType)
+        assertEquals("a\"b", decoded.action)
+        assertEquals("x\ny", decoded.extraStr)
+        assertFailsWith<IllegalArgumentException> {
+            IdcCodec.decodeLaunchSthBody(ByteBuffer.allocate(4).putInt(50).array())
+        }
+    }
+
     private fun lpStringBody(value: String): ByteArray {
         val bytes = value.toByteArray(Charsets.UTF_8)
         val body = ByteBuffer.allocate(4 + bytes.size)

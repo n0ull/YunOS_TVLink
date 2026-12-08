@@ -121,6 +121,15 @@ class DeviceSelection internal constructor(
             lateinit var transport: IdcTransport
             val modules = mutableMapOf<Int, ModuleInstance>()
 
+            /**
+             * Set in the acceptance turn once the accepted state has been published
+             * to the application. Inbound events built before this point only update
+             * the module directory; they are replayed as the initial directory
+             * instead of being delivered ahead of the session they belong to.
+             */
+            @Volatile
+            var isAcceptedPublished: Boolean = false
+
             /** Actual socket endpoints of this session, captured when its login was accepted. */
             @Volatile
             var endpoints: SessionEndpoints? = null
@@ -191,11 +200,25 @@ class DeviceSelection internal constructor(
         ) : InboundBuild
     }
 
+    private class ObserverEntry(
+        val filter: IdcInboundFilter,
+        val observer: IdcInboundObserver,
+    )
+
+    private data class AcceptedSnapshot(
+        val selectionId: Long,
+        val idcSessionId: Long,
+        val moduleRefs: List<IdcModuleRef>,
+    )
+
     private val lock = Any()
     private var ibSessionCounter = 0L
     private var idcSessionCounter = 0L
     private var moduleInstanceCounter = 0L
-    private val idcObservers = mutableListOf<IdcInboundObserver>()
+    private val idcObservers = mutableListOf<ObserverEntry>()
+
+    /** The most recent control this owner was handed; late subscriptions replay through it. */
+    private var lastControl: ControlAccess? = null
     private val idcHandshakeLock = Any()
     private val inboundQuota = InboundQuota()
     private val idc = Lane(Channel.IDC)
@@ -496,14 +519,112 @@ class DeviceSelection internal constructor(
      * Subscribes to inbound IDC events (module lifetimes, module payloads and command
      * frames) for the current and future sessions. Events are delivered synchronously
      * inside the control turn while the frame holds one global inbound quota slot.
+     * A module broadcast that arrives before its session is accepted is not lost:
+     * it lands in the session directory and is replayed right after the accepted
+     * state is published, in the same turn.
      */
     fun observeIdcInbound(observer: IdcInboundObserver): AutoCloseable {
+        val entry = ObserverEntry(IdcInboundFilter(), observer)
         synchronized(lock) {
             check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
-            idcObservers += observer
+            idcObservers += entry
         }
         return AutoCloseable {
-            synchronized(lock) { idcObservers.remove(observer) }
+            synchronized(lock) { idcObservers.remove(entry) }
+        }
+    }
+
+    /**
+     * Subscribes to the inbound events matching [filter]. Registration and the
+     * initial directory replay happen inside one control turn, in this order:
+     * the accepted session (when one is already live), then every module of the
+     * filter that is already online on it. Live events follow after the replay,
+     * so a late subscriber cannot miss a module that was broadcast only once,
+     * before it subscribed. When no session has ever been selected there is no
+     * turn to replay through yet; the acceptance delivery covers the subscription
+     * instead. A caller already inside a turn replays inline in that same turn.
+     */
+    fun observeIdcInboundFiltered(
+        filter: IdcInboundFilter,
+        observer: IdcInboundObserver,
+    ): AutoCloseable {
+        val entry = ObserverEntry(filter, observer)
+        val control =
+            synchronized(lock) {
+                check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
+                lastControl
+            }
+        if (control == null) {
+            synchronized(lock) {
+                check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
+                idcObservers += entry
+            }
+            return AutoCloseable {
+                synchronized(lock) { idcObservers.remove(entry) }
+            }
+        }
+        val registerAndReplay: () -> Unit = {
+            val snapshot =
+                synchronized(lock) {
+                    check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
+                    if (isClosed) {
+                        null
+                    } else {
+                        idcObservers += entry
+                        acceptedSnapshotLocked()
+                    }
+                }
+            if (snapshot != null) {
+                deliverAccepted(entry, snapshot)
+            }
+        }
+        try {
+            control.turn { registerAndReplay() }
+        } catch (error: IllegalStateException) {
+            // The real control loop rejects nested turns; the caller is already
+            // inside its turn, so registering and replaying inline keeps the
+            // same order without a second turn.
+            val isRegistered = synchronized(lock) { entry in idcObservers }
+            if (isRegistered) throw error
+            registerAndReplay()
+        }
+        return AutoCloseable {
+            synchronized(lock) { idcObservers.remove(entry) }
+        }
+    }
+
+    /** The live accepted IDC session and its online modules, or null outside one. Caller holds [lock]. */
+    private fun acceptedSnapshotLocked(): AcceptedSnapshot? {
+        if (isClosed || state.phase != LanePhase.CONNECTED) return null
+        val session = idc.current as? Session.Idc ?: return null
+        if (session.isRetiring || !session.transport.isOpen) return null
+        return AcceptedSnapshot(
+            selectionId = session.attempt.selectionId,
+            idcSessionId = session.sessionId,
+            moduleRefs =
+                session.modules.values
+                    .filter { !it.isRevoked }
+                    .map { it.ref },
+        )
+    }
+
+    /**
+     * Delivers one accepted session and its initial directory to one subscriber,
+     * in that order. Must run inside the control turn; the frame quota of the
+     * events that built the directory has already been returned by their turns.
+     */
+    private fun deliverAccepted(
+        entry: ObserverEntry,
+        snapshot: AcceptedSnapshot,
+    ) {
+        entry.observer.onEvent(
+            IdcInboundEvent.SessionAccepted(snapshot.selectionId, snapshot.idcSessionId),
+        )
+        for (moduleRef in snapshot.moduleRefs) {
+            val online = IdcInboundEvent.ModuleOnline(moduleRef)
+            if (entry.filter.matches(online)) {
+                entry.observer.onEvent(online)
+            }
         }
     }
 
@@ -589,6 +710,7 @@ class DeviceSelection internal constructor(
         attempt: Attempt,
     ) {
         val phase = if (attempt.kind == AttemptKind.FIRST_CONNECTION) LanePhase.CONNECTING else LanePhase.RETRYING
+        lastControl = attempt.control
         updateLaneLocked(lane, phase)
         if (lane === ib) state = state.copy(ibVersionCode = null, ibVersionText = null)
         if (lane.slots.size >= MAX_RETAINED_TRANSPORTS) {
@@ -736,11 +858,44 @@ class DeviceSelection internal constructor(
                             }
                         state to retry
                     }
+                // The application publishes the accepted selection first, so its
+                // domain owners already track this session when the directory
+                // lands. The directory delivery still belongs to this same turn,
+                // ahead of every live event the reader thread queued behind it.
                 attempt.onChange(settled)
+                if (connected != null) {
+                    publishAcceptedSession(session)
+                }
                 nextTimer
             }
         // An overdue timer may run immediately, so start it after this turn ends.
         timer?.start()
+    }
+
+    /**
+     * Marks an IDC session accepted-published and delivers its initial directory
+     * to every subscriber, still inside the acceptance turn. Modules broadcast
+     * between login and this point are in the directory and arrive here exactly
+     * once; live builds after this point deliver normally.
+     */
+    private fun publishAcceptedSession(session: Session) {
+        val idcSession = session as? Session.Idc ?: return
+        val prepared =
+            synchronized(lock) {
+                if (isClosed || idc.current !== idcSession || idcSession.isRetiring) {
+                    return
+                }
+                idcSession.isAcceptedPublished = true
+                val snapshot = acceptedSnapshotLocked() ?: return
+                snapshot to idcObservers.toList()
+            }
+        val (snapshot, entries) = prepared
+        for (entry in entries) {
+            val isStillSubscribed = synchronized(lock) { entry in idcObservers }
+            if (isStillSubscribed) {
+                deliverAccepted(entry, snapshot)
+            }
+        }
     }
 
     private fun loseSessionLocked(
@@ -936,11 +1091,13 @@ class DeviceSelection internal constructor(
                     }
 
                     is InboundBuild.Events -> {
-                        val observers =
+                        val entries =
                             synchronized(lock) { idcObservers.toList() }
                         for (event in build.events) {
-                            for (observer in observers) {
-                                observer.onEvent(event)
+                            for (entry in entries) {
+                                if (entry.filter.matches(event)) {
+                                    entry.observer.onEvent(event)
+                                }
                             }
                         }
                     }
@@ -964,11 +1121,13 @@ class DeviceSelection internal constructor(
                     } catch (_: Exception) {
                         return InboundBuild.Discard
                     }
-                if (availability.online) {
-                    moduleOnlineLocked(session, availability)
-                } else {
-                    moduleOfflineLocked(session, availability.moduleId)
-                }
+                val build =
+                    if (availability.online) {
+                        moduleOnlineLocked(session, availability)
+                    } else {
+                        moduleOfflineLocked(session, availability.moduleId)
+                    }
+                gateBeforeAcceptance(session, build)
             }
 
             IdcConst.ID_VCONN_FIN -> {
@@ -978,21 +1137,32 @@ class DeviceSelection internal constructor(
                     } catch (_: Exception) {
                         null
                     }
-                if (moduleId == null) InboundBuild.Discard else moduleOfflineLocked(session, moduleId)
+                if (moduleId == null) {
+                    InboundBuild.Discard
+                } else {
+                    gateBeforeAcceptance(session, moduleOfflineLocked(session, moduleId))
+                }
             }
 
             IdcConst.ID_VCONN_DATA -> {
-                val data =
-                    try {
-                        IdcCodec.decodeVConnDataBody(frame.body)
-                    } catch (_: Exception) {
-                        return InboundBuild.Discard
-                    }
-                val instance = session.modules[data.moduleId]?.takeIf { !it.isRevoked }
-                if (instance == null) {
+                if (!session.isAcceptedPublished) {
+                    // No subscriber can have written to this module before the
+                    // acceptance turn, so a payload this early belongs to no
+                    // request; the directory replay carries the module itself.
                     InboundBuild.Discard
                 } else {
-                    InboundBuild.Events(listOf(IdcInboundEvent.ModulePayload(instance.ref, data.payload)))
+                    val data =
+                        try {
+                            IdcCodec.decodeVConnDataBody(frame.body)
+                        } catch (_: Exception) {
+                            return InboundBuild.Discard
+                        }
+                    val instance = session.modules[data.moduleId]?.takeIf { !it.isRevoked }
+                    if (instance == null) {
+                        InboundBuild.Discard
+                    } else {
+                        InboundBuild.Events(listOf(IdcInboundEvent.ModulePayload(instance.ref, data.payload)))
+                    }
                 }
             }
 
@@ -1001,18 +1171,37 @@ class DeviceSelection internal constructor(
             }
 
             else -> {
-                InboundBuild.Events(
-                    listOf(
-                        IdcInboundEvent.Command(
-                            selectionId = session.attempt.selectionId,
-                            idcSessionId = session.sessionId,
-                            packetId = frame.packetId,
-                            body = frame.body.copyOf(),
+                if (!session.isAcceptedPublished) {
+                    // Replies can only arrive after a request, and no request can
+                    // precede acceptance; dropping here keeps the early window
+                    // to the module directory alone.
+                    InboundBuild.Discard
+                } else {
+                    InboundBuild.Events(
+                        listOf(
+                            IdcInboundEvent.Command(
+                                selectionId = session.attempt.selectionId,
+                                idcSessionId = session.sessionId,
+                                packetId = frame.packetId,
+                                body = frame.body.copyOf(),
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
             }
         }
+
+    /**
+     * Before acceptance, a lifetime build has already updated the directory; only
+     * its delivery waits for the replay. A fault is a fault at any point.
+     */
+    private fun gateBeforeAcceptance(
+        session: Session.Idc,
+        build: InboundBuild,
+    ): InboundBuild {
+        if (session.isAcceptedPublished || build is InboundBuild.Fault) return build
+        return InboundBuild.Discard
+    }
 
     private fun moduleOnlineLocked(
         session: Session.Idc,

@@ -175,7 +175,7 @@ private fun ConnectedScreen(
             }
 
             mainScreen.more == MorePage.APPS -> {
-                Text("应用管理：即将推出", modifier = Modifier.padding(top = 16.dp))
+                AppsPanel(app = app, apps = snapshot.apps, deviceName = settings.deviceName)
             }
 
             mainScreen.tab == Tab.CAST && mainScreen.more == null -> {

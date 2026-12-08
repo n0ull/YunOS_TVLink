@@ -90,6 +90,20 @@ internal class AppControl(
             notify = { text -> addNotice(text) },
             onStateChanged = { syncCastView() },
         )
+    private val apps =
+        AppsService(
+            scope = scope,
+            clock = services.clock,
+            control = controlLoop,
+            requireTurn = { controlLoop.requireTurn() },
+            observeInboundFiltered = selection::observeIdcInboundFiltered,
+            writeFrame = { selectionId, idcSessionId, packetId, body ->
+                selection.writeIdcFrame(selectionId, idcSessionId, packetId, body)
+            },
+            writeModule = { module, payload -> selection.writeIdcModule(module, payload) },
+            notify = { text -> addNotice(text) },
+            onStateChanged = { syncAppsView() },
+        )
     private val history =
         HistoryStore(
             control = controlLoop,
@@ -121,6 +135,13 @@ internal class AppControl(
 
     private var isStarted = false
     private var isClosed = false
+
+    /**
+     * Above zero while one selection merge owns the next publish: domain owners
+     * still update their own state and queue notices, but their sync callbacks
+     * stay silent so no observer can read a half-merged snapshot in this turn.
+     */
+    private var snapshotBatchDepth = 0
     private var canRestoreOnStartup = true
     private var closeDeferred: CompletableDeferred<CloseReport>? = null
     private val mdnsNoticedScanIds = mutableSetOf<Long>()
@@ -262,7 +283,7 @@ internal class AppControl(
         controlLoop.turn {
             if (isClosed) return@turn
             if (mutableState.value.screen is Screen.Main) {
-                mutableState.value = mutableState.value.copy(screen = Screen.Main(tab))
+                publishScreen(Screen.Main(tab))
             }
         }
     }
@@ -271,7 +292,7 @@ internal class AppControl(
         controlLoop.turn {
             if (isClosed) return@turn
             if (mutableState.value.screen is Screen.Main) {
-                mutableState.value = mutableState.value.copy(screen = Screen.Main(Tab.MORE, page))
+                publishScreen(Screen.Main(Tab.MORE, page))
             }
         }
     }
@@ -279,16 +300,37 @@ internal class AppControl(
     override fun back() {
         controlLoop.turn {
             if (isClosed) return@turn
-            val current = mutableState.value
-            val main = current.screen as? Screen.Main ?: return@turn
+            val main = mutableState.value.screen as? Screen.Main ?: return@turn
             val next =
                 when {
                     main.more != null -> Screen.Main(Tab.MORE)
                     main.tab != Tab.REMOTE -> Screen.Main(Tab.REMOTE)
                     else -> return@turn
                 }
-            mutableState.value = current.copy(screen = next)
+            publishScreen(next)
         }
+    }
+
+    /**
+     * Publishes one navigation step together with the apps-page activation it
+     * causes, so the screen and the apps view in one snapshot always agree
+     * about whether the application page is showing.
+     */
+    private fun publishScreen(nextScreen: Screen) {
+        controlLoop.requireTurn()
+        val isAppsPage = (nextScreen as? Screen.Main)?.more == MorePage.APPS
+        snapshotBatchDepth++
+        try {
+            apps.setPageActive(isAppsPage)
+        } finally {
+            snapshotBatchDepth--
+        }
+        mutableState.value =
+            mutableState.value.copy(
+                screen = nextScreen,
+                apps = apps.view,
+                notices = noticeQueue.snapshot(),
+            )
     }
 
     override fun setRemoteMode(mode: RemoteMode) {
@@ -334,6 +376,7 @@ internal class AppControl(
     /** Publishes Remote-owned mode/readiness state into the snapshot; runs only in the turn. */
     private fun syncRemoteView() {
         controlLoop.requireTurn()
+        if (snapshotBatchDepth > 0) return
         val remoteView = buildRemoteView()
         if (mutableState.value.remote != remoteView) {
             mutableState.value = mutableState.value.copy(remote = remoteView)
@@ -453,6 +496,7 @@ internal class AppControl(
     /** Publishes Cast-owned playback/preparation state; runs only in the turn. */
     private fun syncCastView() {
         controlLoop.requireTurn()
+        if (snapshotBatchDepth > 0) return
         val castView = castFeature.view
         val current = mutableState.value
         if (current.cast != castView || current.settings.mediaServerUrl != castView.mediaServerUrl ||
@@ -501,22 +545,57 @@ internal class AppControl(
     /** Publishes Screenshot-owned capture state; runs only in the turn. */
     private fun syncScreenshotView() {
         controlLoop.requireTurn()
+        if (snapshotBatchDepth > 0) return
         val screenshotView = screenshot.view
         if (mutableState.value.screenshot != screenshotView) {
             mutableState.value = mutableState.value.copy(screenshot = screenshotView)
         }
     }
 
-    override fun apps(action: AppsAction) = Unit
+    override fun apps(action: AppsAction) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            apps.action(action, mutableState.value.idc.selectionId)
+            syncAppsView()
+        }
+    }
 
-    override fun openInstallDialog() = Unit
+    override fun openInstallDialog() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            apps.openInstallDialog()
+            syncAppsView()
+        }
+    }
 
     override fun submitInstall(
         packageName: String,
         url: String,
-    ) = Unit
+    ) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            apps.submitInstall(packageName, url, mutableState.value.idc.selectionId)
+            syncAppsView()
+        }
+    }
 
-    override fun dismissInstallDialog() = Unit
+    override fun dismissInstallDialog() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            apps.dismissInstallDialog()
+            syncAppsView()
+        }
+    }
+
+    /** Publishes Apps-owned readiness, list and operation state; runs only in the turn. */
+    private fun syncAppsView() {
+        controlLoop.requireTurn()
+        if (snapshotBatchDepth > 0) return
+        val appsView = apps.view
+        if (mutableState.value.apps != appsView) {
+            mutableState.value = mutableState.value.copy(apps = appsView)
+        }
+    }
 
     override fun queryProperty(key: String) {
         controlLoop.turn {
@@ -532,6 +611,7 @@ internal class AppControl(
     /** Publishes the system-property result owned by SysPropService; runs only in the turn. */
     private fun syncPropertyView() {
         controlLoop.requireTurn()
+        if (snapshotBatchDepth > 0) return
         val propertyView = buildPropertyView()
         if (mutableState.value.propertyView != propertyView) {
             mutableState.value = mutableState.value.copy(property = propertyView.result, propertyView = propertyView)
@@ -555,6 +635,7 @@ internal class AppControl(
         sysProp.reset()
         screenshot.beginClose(deadlineMillis)
         castFeature.beginClose(deadlineMillis)
+        apps.beginClose(deadlineMillis)
         mutableState.value = mutableState.value.copy(closing = true)
         val historyDone = history.beginClose(deadlineMillis)
         val deferred = CompletableDeferred<CloseReport>()
@@ -588,6 +669,7 @@ internal class AppControl(
                 "DeviceLink" to selection.closeResult(),
                 "Screenshot" to screenshot.closeResult(),
                 "Cast" to castFeature.closeResult(),
+                "Apps" to apps.closeResult(),
             )
         if (!isDeadlineReached && reports.any { (_, report) -> report == null }) return null
         val failures =
@@ -643,17 +725,16 @@ internal class AppControl(
 
     private fun applyDisconnected(settled: DeviceSelection.State) {
         controlLoop.requireTurn()
-        applySelection(settled)
-        val current = mutableState.value
+        val merged = mergedSelectionSnapshot(settled, screenOverride = Screen.DevicePicker)
         mutableState.value =
-            current.copy(
+            merged.copy(
                 screen = Screen.DevicePicker,
                 idc = ChannelView(selectionId = settled.selectionId),
                 ib = ChannelView(selectionId = settled.selectionId),
                 remote = buildRemoteView(),
                 property = sysProp.result,
                 propertyView = buildPropertyView(),
-                settings = SettingsView(appVersion = current.settings.appVersion),
+                settings = SettingsView(appVersion = merged.settings.appVersion),
             )
     }
 
@@ -698,51 +779,77 @@ internal class AppControl(
     private fun applySelection(settled: DeviceSelection.State) {
         controlLoop.requireTurn()
         if (isClosed) return
-        val current = mutableState.value
-        val target = settled.target
-        val deviceName =
-            settled.deviceName
-                .ifBlank { target?.name.orEmpty() }
-                .ifBlank { target?.ip.orEmpty() }
-        val isSelectionChanged = settled.selectionId != current.idc.selectionId
-        remote.onSelectionState(
-            selectionId = settled.selectionId,
-            ibSessionId = settled.ibSessionId,
-            ibConnected = settled.ibPhase == LanePhase.CONNECTED,
-        )
-        asrText.onSelectionState(
-            selectionId = settled.selectionId,
-            idcSessionId = settled.idcSessionId,
-            connected = settled.phase == LanePhase.CONNECTED,
-        )
-        sysProp.onSelectionState(
-            selectionId = settled.selectionId,
-            idcSessionId = settled.idcSessionId,
-            connected = settled.phase == LanePhase.CONNECTED,
-        )
-        screenshot.onSelectionState(
-            selectionId = settled.selectionId,
-            idcSessionId = settled.idcSessionId,
-            connected = settled.phase == LanePhase.CONNECTED,
-            version = settled.rcsVersion,
-        )
-        castFeature.onSelectionState(
-            selectionId = settled.selectionId,
-            idcSessionId = settled.idcSessionId,
-            connected = settled.phase == LanePhase.CONNECTED,
-            route = selection.effectiveRoute(),
-        )
-        notifyExhaustedLanes(settled, current, isSelectionChanged)
-        val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
-        val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
-        if (hasConnectedLane && target != null) {
-            history.remember(settled.selectionId, target.toHistoryTarget())
-        }
-        val isEnteringMain = hasConnectedLane && current.screen == Screen.DevicePicker
-        val remoteView = buildRemoteView()
-        mutableState.value =
-            current.copy(
-                screen = if (isEnteringMain) Screen.Main(Tab.REMOTE) else current.screen,
+        mutableState.value = mergedSelectionSnapshot(settled)
+    }
+
+    /**
+     * Runs every domain owner's selection update for [settled] and returns the
+     * one snapshot that carries them all. Domain sync callbacks stay silent
+     * while the batch depth is raised, so the caller can publish this result
+     * exactly once: no observer ever reads a new domain view beside the old
+     * channel view, or the reverse.
+     */
+    private fun mergedSelectionSnapshot(
+        settled: DeviceSelection.State,
+        screenOverride: Screen? = null,
+    ): AppSnapshot {
+        controlLoop.requireTurn()
+        snapshotBatchDepth++
+        try {
+            val current = mutableState.value
+            val target = settled.target
+            val deviceName =
+                settled.deviceName
+                    .ifBlank { target?.name.orEmpty() }
+                    .ifBlank { target?.ip.orEmpty() }
+            val isSelectionChanged = settled.selectionId != current.idc.selectionId
+            val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
+            val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
+            val isEnteringMain = hasConnectedLane && current.screen == Screen.DevicePicker
+            val mergedScreen =
+                screenOverride
+                    ?: if (isEnteringMain) Screen.Main(Tab.REMOTE) else current.screen
+            val isAppsPage = (mergedScreen as? Screen.Main)?.more == MorePage.APPS
+            remote.onSelectionState(
+                selectionId = settled.selectionId,
+                ibSessionId = settled.ibSessionId,
+                ibConnected = settled.ibPhase == LanePhase.CONNECTED,
+            )
+            asrText.onSelectionState(
+                selectionId = settled.selectionId,
+                idcSessionId = settled.idcSessionId,
+                connected = settled.phase == LanePhase.CONNECTED,
+            )
+            sysProp.onSelectionState(
+                selectionId = settled.selectionId,
+                idcSessionId = settled.idcSessionId,
+                connected = settled.phase == LanePhase.CONNECTED,
+            )
+            screenshot.onSelectionState(
+                selectionId = settled.selectionId,
+                idcSessionId = settled.idcSessionId,
+                connected = settled.phase == LanePhase.CONNECTED,
+                version = settled.rcsVersion,
+            )
+            castFeature.onSelectionState(
+                selectionId = settled.selectionId,
+                idcSessionId = settled.idcSessionId,
+                connected = settled.phase == LanePhase.CONNECTED,
+                route = selection.effectiveRoute(),
+            )
+            apps.onSelectionState(
+                selectionId = settled.selectionId,
+                idcSessionId = settled.idcSessionId,
+                connected = settled.phase == LanePhase.CONNECTED,
+                pageActive = isAppsPage,
+            )
+            notifyExhaustedLanes(settled, current, isSelectionChanged)
+            if (hasConnectedLane && target != null) {
+                history.remember(settled.selectionId, target.toHistoryTarget())
+            }
+            val remoteView = buildRemoteView()
+            return current.copy(
+                screen = mergedScreen,
                 idc = settled.phase.toChannelView(settled.retryAtMillis, settled.failure, settled.selectionId),
                 ib = settled.ibPhase.toChannelView(settled.ibRetryAtMillis, settled.ibFailure, settled.selectionId),
                 remote = remoteView,
@@ -750,6 +857,7 @@ internal class AppControl(
                 propertyView = buildPropertyView(),
                 screenshot = screenshot.view,
                 cast = castFeature.view,
+                apps = apps.view,
                 history = history.record,
                 notices = noticeQueue.snapshot(),
                 settings =
@@ -766,6 +874,9 @@ internal class AppControl(
                         serverInfo = castFeature.view.serverInfo,
                     ),
             )
+        } finally {
+            snapshotBatchDepth--
+        }
     }
 
     private fun notifyExhaustedLanes(
@@ -855,6 +966,7 @@ internal class AppControl(
     ) {
         controlLoop.requireTurn()
         noticeQueue.push(text, severity)
+        if (snapshotBatchDepth > 0) return
         mutableState.value = mutableState.value.copy(notices = noticeQueue.snapshot())
     }
 

@@ -31,6 +31,7 @@ object IdcConst {
     const val ID_CMD_SYSPROP_RESP = 21200
     const val ID_CMD_SCREENSHOT_REQ = 20900
     const val ID_CMD_SCREENSHOT_RESP = 21000
+    const val ID_CMD_LAUNCH_STH = 20400
 
     /** Largest payload one VConn data frame may carry; larger payloads are never written. */
     const val MAX_VCONN_PAYLOAD_BYTES = 65_536
@@ -40,6 +41,17 @@ object IdcConst {
     const val KEY_OP_DOWN = 1
     const val KEY_OP_UP = 2
 }
+
+/**
+ * One decoded Cmd_LaunchSth request. [launchType] is the wire ordinal (0 activity,
+ * 1 service, 2 activity under a newer form); [extraStr] is an intent data string on
+ * the TV side, never a package name to launch directly.
+ */
+data class LaunchSthRequest(
+    val launchType: Int,
+    val action: String,
+    val extraStr: String = "",
+)
 
 /** Login type ordinal goes on the wire; NORMAL and DETECT are the only values this client sends. */
 enum class IdcLoginType { UNKNOWN, NORMAL, DETECT, QRCODE }
@@ -231,6 +243,32 @@ object IdcCodec {
         body.putLPString(request)
         body.putLPString(params)
         return body.array()
+    }
+
+    /**
+     * Cmd_LaunchSth body: a single LPString JSON object, the one exception to the
+     * CmdReqBase two-string form. Service launches (type 1) carry no version gate.
+     */
+    fun encodeLaunchSthBody(
+        launchType: Int,
+        action: String,
+        extraStr: String = "",
+    ): ByteArray {
+        val json =
+            """{"launch_type":$launchType,"action":"${jsonEscape(action)}","extra_str":"${jsonEscape(extraStr)}"}"""
+        val body = ByteBuffer.allocate(lpStringSize(json))
+        body.putLPString(json)
+        return body.array()
+    }
+
+    /** Cmd_LaunchSth body decoded; truncated bodies throw, like the other LPString readers. */
+    fun decodeLaunchSthBody(body: ByteArray): LaunchSthRequest {
+        val fields = parseJsonObject(ByteBuffer.wrap(body).getLPString())
+        return LaunchSthRequest(
+            launchType = fields.int("launch_type"),
+            action = fields.text("action"),
+            extraStr = fields.text("extra_str"),
+        )
     }
 
     /**

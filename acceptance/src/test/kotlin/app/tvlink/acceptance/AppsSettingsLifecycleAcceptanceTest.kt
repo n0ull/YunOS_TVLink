@@ -29,11 +29,12 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 apps require the appstore module`() =
         runTest {
             withAcceptanceApp { env, app ->
-                connect(app, env)
+                connect(app, env, ib = false)
 
                 app.openMore(MorePage.APPS)
                 advance(10_000)
 
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
                 assertTrue(
                     app.state.value.apps.apps
                         .isEmpty(),
@@ -50,7 +51,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 apps pages are merged and sorted by display name`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += appStoreModule }
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(
                     AppsPage(listOf(TvApp("b.pkg", "Beta"), TvApp("a.pkg", "Alpha")), isFinished = false),
                 )
@@ -72,7 +73,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 actions are not sent before the module is ready`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += appStoreModule }
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
                 app.openMore(MorePage.APPS)
 
                 app.apps(Open("a.pkg"))
@@ -87,7 +88,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 the uninstall confirmation expires after thirty seconds`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += appStoreModule }
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(AppsPage(listOf(TvApp("a.pkg", "Alpha")), isFinished = true))
                 app.openMore(MorePage.APPS)
                 awaitCondition {
@@ -113,7 +114,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 invalid install input keeps the dialog open`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += appStoreModule }
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
                 app.openMore(MorePage.APPS)
                 app.openInstallDialog()
 
@@ -131,7 +132,7 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 a successful install request reports download started`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env) { modules += appStoreModule }
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
                 app.openMore(MorePage.APPS)
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
@@ -144,6 +145,86 @@ class AppsSettingsLifecycleAcceptanceTest {
                     app.state.value.apps.operations
                         .lastOrNull { it.kind == AppsOperationKind.INSTALL }
                 assertEquals(AppsStage.DOWNLOAD_STARTED, install?.stage)
+            }
+        }
+
+    /** S12 应用管理：切换电视后，旧电视的卸载确认令牌不能在新电视上使用。 */
+    @Test
+    fun `S12 switching TV invalidates an uninstall confirmation`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val first = connect(app, env, ib = false) { modules += appStoreModule }
+                first.queueAppsPage(AppsPage(listOf(TvApp("a.pkg", "Alpha")), isFinished = true))
+                app.openMore(MorePage.APPS)
+                awaitCondition {
+                    app.state.value.apps.apps
+                        .isNotEmpty() &&
+                        app.state.value.apps.readiness == AppsReadiness.READY
+                }
+                app.apps(AskUninstall("a.pkg"))
+                advance(10)
+                val confirmation = assertNotNull(app.state.value.apps.confirmation)
+
+                val second = connect(app, env, ip = "192.168.1.21", ib = false) { modules += appStoreModule }
+                advance(100)
+
+                assertNull(app.state.value.apps.confirmation)
+                app.apps(ConfirmUninstall(confirmation.id))
+                advance(100)
+
+                assertTrue(first.received.none { it is TvMessage.AppsFrame && it.type == 11 })
+                assertTrue(second.received.none { it is TvMessage.AppsFrame && it.type == 11 })
+            }
+        }
+
+    /** S12 应用管理：安装推送按包名合并为最新一条，相同内容重复推送不去重，旧页被丢弃。 */
+    @Test
+    fun `S12 install status pushes merge by package and stale pages are discarded`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
+                host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
+                app.openMore(MorePage.APPS)
+                awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
+
+                app.openInstallDialog()
+                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk")
+                advance(1_000)
+                val installed =
+                    app.state.value.apps.operations.filter {
+                        it.kind == AppsOperationKind.INSTALL && it.packageName == "a.pkg"
+                    }
+                assertEquals(AppsStage.DOWNLOAD_STARTED, installed.singleOrNull()?.stage)
+
+                host.pushAppsStatus("a.pkg", 18)
+                awaitCondition {
+                    app.state.value.apps.operations.any {
+                        it.kind == AppsOperationKind.INSTALL &&
+                            it.packageName == "a.pkg" &&
+                            it.stage == AppsStage.CONFIRMED
+                    }
+                }
+                host.pushAppsStatus("a.pkg", 18)
+                advance(200)
+
+                val merged =
+                    app.state.value.apps.operations.filter {
+                        it.kind == AppsOperationKind.INSTALL && it.packageName == "a.pkg"
+                    }
+                assertEquals(1, merged.size)
+                assertEquals(AppsStage.CONFIRMED, merged.single().stage)
+
+                host.pushAppsPayload(
+                    type = 5,
+                    requestId = 999_999,
+                    bodyJson = """{"apps":[{"packageName":"stale.pkg","appName":"Stale"}],"isFinished":true}""",
+                )
+                advance(200)
+
+                assertTrue(
+                    app.state.value.apps.apps
+                        .none { it.packageName == "stale.pkg" },
+                )
             }
         }
 

@@ -102,6 +102,20 @@ interface Host {
         key: String,
         value: String?,
     )
+
+    /** Pushes one RPM install-status frame (type 9, request 0) on the appstore module. */
+    fun pushAppsStatus(
+        packageName: String,
+        appStatus: Int,
+        errorCode: Int = 0,
+    ) = Unit
+
+    /** Pushes one raw RPM payload on the appstore module, for stale-frame checks. */
+    fun pushAppsPayload(
+        type: Int,
+        requestId: Int,
+        bodyJson: String,
+    ) = Unit
 }
 
 /** The platform file picker. [next] is what the next pick returns; null means the user cancelled. */
@@ -266,6 +280,13 @@ sealed interface TvMessage {
         val type: Int,
         val requestId: Int,
         val body: String,
+    ) : TvMessage
+
+    /** A Cmd_LaunchSth wake frame (20400) the app sent to wake a TV service. */
+    data class LaunchSth(
+        val launchType: Int,
+        val action: String,
+        val extraStr: String,
     ) : TvMessage
 
     data class PropertyRequest(

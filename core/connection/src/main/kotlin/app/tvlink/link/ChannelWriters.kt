@@ -84,6 +84,17 @@ sealed interface IdcInboundEvent {
     val selectionId: Long
     val idcSessionId: Long
 
+    /**
+     * The IDC session was accepted. This is delivered before the initial module
+     * directory of that session, in the same control turn that publishes the
+     * accepted selection, so a subscriber first learns the session identity and
+     * only then sees which modules were already online when it was accepted.
+     */
+    data class SessionAccepted(
+        override val selectionId: Long,
+        override val idcSessionId: Long,
+    ) : IdcInboundEvent
+
     data class ModuleOnline(
         val module: IdcModuleRef,
     ) : IdcInboundEvent {
@@ -113,6 +124,39 @@ sealed interface IdcInboundEvent {
         val packetId: Int,
         val body: ByteArray,
     ) : IdcInboundEvent
+}
+
+/**
+ * Subscription filter for inbound IDC events. A null field leaves that family
+ * unrestricted: with both fields null every event matches, a module key alone
+ * admits only that module's lifetime and payload events, and a packet id alone
+ * admits only that command. [IdcInboundEvent.SessionAccepted] matches every
+ * filter, because it carries the session identity the following events belong to.
+ */
+data class IdcInboundFilter(
+    val moduleKey: ModuleKey? = null,
+    val packetId: Int? = null,
+) {
+    fun matches(event: IdcInboundEvent): Boolean =
+        when (event) {
+            is IdcInboundEvent.SessionAccepted -> true
+            is IdcInboundEvent.Command -> matchesCommand(event)
+            is IdcInboundEvent.ModuleOnline -> matchesModule(event.module.key)
+            is IdcInboundEvent.ModuleOffline -> matchesModule(event.module.key)
+            is IdcInboundEvent.ModulePayload -> matchesModule(event.module.key)
+        }
+
+    private fun matchesCommand(command: IdcInboundEvent.Command): Boolean {
+        val wantsCommandEvents = packetId != null || moduleKey == null
+        val isPacketMatch = packetId == null || command.packetId == packetId
+        return wantsCommandEvents && isPacketMatch
+    }
+
+    private fun matchesModule(eventModuleKey: ModuleKey): Boolean {
+        val wantsModuleEvents = moduleKey != null || packetId == null
+        val isModuleKeyMatch = moduleKey == null || moduleKey == eventModuleKey
+        return wantsModuleEvents && isModuleKeyMatch
+    }
 }
 
 /** Receives inbound IDC events; always invoked inside the control turn. */

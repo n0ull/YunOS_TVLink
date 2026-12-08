@@ -352,7 +352,14 @@ enum class Severity { NORMAL, ERROR }
 
 enum class CaptureAvailability { NO_CONNECTION, UNSUPPORTED, UNKNOWN, AVAILABLE }
 
-enum class AppsReadiness { NO_CONNECTION, WAITING_FOR_MODULE, WAITING_FOR_SYSTEM_INFO, READY }
+enum class AppsReadiness {
+    NO_CONNECTION,
+    WAITING_FOR_MODULE,
+    WAITING_FOR_SYSTEM_INFO,
+    LOADING,
+    UNSUPPORTED,
+    READY,
+}
 
 enum class AppsStage {
     SENDING,
