@@ -52,6 +52,57 @@ interface PlatformServices {
      */
     val screenshotImages: ScreenshotImages
         get() = MarkerOnlyScreenshotImages
+
+    /**
+     * System media selection (SAF on Android, a scripted source in tests). Suspending until
+     * the user picks or cancels; null means the pick was cancelled or is unavailable.
+     */
+    val mediaPicker: MediaPicker
+        get() = NoopMediaPicker
+
+    /**
+     * Cast media cache: the on-disk copies the TV pulls from. Clearing, storing, opening
+     * segmented readers and deleting all stay behind this interface; no platform file type
+     * crosses the contract.
+     */
+    val castCache: CastCache
+        get() = NoopCastCache
+
+    /**
+     * Per-write deadline for the embedded cast HTTP server: one header or body chunk that
+     * cannot be written within this budget gets its connection closed (slow-client guard).
+     */
+    val castWriteTimeoutMillis: Long
+        get() = DEFAULT_CAST_WRITE_TIMEOUT_MS
+}
+
+internal const val DEFAULT_CAST_WRITE_TIMEOUT_MS = 3_000L
+
+internal object NoopMediaPicker : MediaPicker {
+    override suspend fun pick(kind: MediaKind): MediaSource? = null
+}
+
+internal object NoopCastCache : CastCache {
+    override suspend fun clearOnStartup(): Boolean = true
+
+    override fun begin(): CastCacheWriter =
+        object : CastCacheWriter {
+            override fun write(
+                buffer: ByteArray,
+                offset: Int,
+                length: Int,
+            ) = Unit
+
+            override fun commit(): StoredMedia? = null
+
+            override fun discard() = Unit
+
+            override fun close() = discard()
+        }
+
+    override fun open(entryId: String): CastCacheReader? = null
+
+    override fun delete(entryId: String): Boolean = true
 }
 
 /** Outcome of writing one screenshot to platform storage; never inferred from a local cache. */
@@ -100,6 +151,136 @@ interface ScreenshotImageLease : AutoCloseable {
     val jpeg: ByteArray
 
     override fun close()
+}
+
+/**
+ * One picked medium as a segmented, closeable byte stream. [read] copies into the caller's
+ * buffer at [offset] and returns the count, or -1 at end of stream. Implementations block;
+ * callers run them off the main thread. Pure Kotlin so the contract stays portable.
+ */
+interface MediaInput : AutoCloseable {
+    fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int
+
+    override fun close()
+}
+
+/**
+ * A picked medium that can be opened for segmented reading more than once. [mimeType] is
+ * the system-provided type when known (preferred over extension inference); [totalBytes]
+ * is the full size when known, for preparation progress. [cover] is an optional embedded
+ * cover (audio art, still image), itself a [MediaSource] without a further cover.
+ */
+interface MediaSource {
+    val displayName: String
+    val mimeType: String?
+    val totalBytes: Long?
+    val cover: MediaSource?
+        get() = null
+
+    fun open(): MediaInput
+}
+
+/** In-memory [MediaSource] for test doubles and extracted covers; each [open] starts over. */
+class BytesMediaSource(
+    override val displayName: String,
+    override val mimeType: String?,
+    private val bytes: ByteArray,
+    override val cover: MediaSource? = null,
+) : MediaSource {
+    override val totalBytes: Long = bytes.size.toLong()
+
+    override fun open(): MediaInput =
+        object : MediaInput {
+            private var position = 0
+
+            @Synchronized
+            override fun read(
+                buffer: ByteArray,
+                offset: Int,
+                length: Int,
+            ): Int {
+                require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
+                if (length == 0) return 0
+                if (position >= bytes.size) return -1
+                val count = minOf(length, bytes.size - position)
+                bytes.copyInto(buffer, destinationOffset = offset, startIndex = position, endIndex = position + count)
+                position += count
+                return count
+            }
+
+            override fun close() = Unit
+        }
+}
+
+/** System media selection; see [PlatformServices.mediaPicker]. */
+interface MediaPicker {
+    suspend fun pick(kind: MediaKind): MediaSource?
+}
+
+/** One committed cache copy: an opaque entry id plus its exact byte size. */
+data class StoredMedia(
+    val id: String,
+    val size: Long,
+)
+
+/**
+ * Streaming writer for one cache copy. [write] appends one chunk (blocking; call off the
+ * main thread), [commit] settles the copy as servable, [discard] drops the partial file.
+ * [close] without a prior settle discards.
+ */
+interface CastCacheWriter : AutoCloseable {
+    fun write(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    )
+
+    fun commit(): StoredMedia?
+
+    fun discard()
+
+    override fun close()
+}
+
+/**
+ * Random-access reader over one committed cache copy, for HTTP range serving. Each handle
+ * has its own positionless [readAt]; closing is idempotent. Blocking; call off main.
+ */
+interface CastCacheReader : AutoCloseable {
+    val size: Long
+
+    /** Copies up to [length] bytes at [position] into [buffer]; -1 when [position] is at end. */
+    fun readAt(
+        position: Long,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int
+
+    override fun close()
+}
+
+/**
+ * The cast cache directory behind the contract: startup clearing, streaming store, on-demand
+ * random-access readers and deletion of individual copies. All operations block on I/O and
+ * must run off the main thread; ids are opaque and never expose a platform file type.
+ */
+interface CastCache {
+    /** Deletes every leftover copy from a previous run. False when anything survived. */
+    suspend fun clearOnStartup(): Boolean
+
+    /** Begins streaming one new copy towards [CastCacheWriter.commit]. */
+    fun begin(): CastCacheWriter
+
+    /** Opens a random-access reader for a committed copy, or null when it is gone. */
+    fun open(entryId: String): CastCacheReader?
+
+    /** Deletes one copy; true when it is gone afterwards. */
+    fun delete(entryId: String): Boolean
 }
 
 /** Access to the single history file. The app serializes the calls and runs them off the UI thread. */
@@ -251,8 +432,19 @@ data class RemoteView(
     val modeEpoch: Long = 0,
 )
 
+/** The TV cast service's self-description from `GET /server-info`, shown on the about page. */
+data class CastServerInfo(
+    val features: String = "",
+    val protocolVers: String = "",
+    val serverVers: String = "",
+    val serverCode: String = "",
+    val displayName: String = "",
+)
+
 data class CastView(
     val preparingBytes: Long? = null,
+    /** Total bytes of the in-flight preparation when the source reported its size. */
+    val preparingTotalBytes: Long? = null,
     val canCancelPreparation: Boolean = false,
     val title: String? = null,
     val playState: String? = null,
@@ -261,6 +453,8 @@ data class CastView(
     val volume: Int = 0,
     val rate: Int = 1,
     val mediaServerUrl: String? = null,
+    /** Cast server description, kept in sync for the settings/about page. */
+    val serverInfo: CastServerInfo? = null,
 )
 
 data class ScreenshotView(
@@ -327,6 +521,8 @@ data class SettingsView(
     val ibVersion: String? = null,
     val mediaServerUrl: String? = null,
     val appVersion: String = "",
+    /** Cast server description mirrored from the cast view for the about page. */
+    val serverInfo: CastServerInfo? = null,
 )
 
 data class GamepadAxes(

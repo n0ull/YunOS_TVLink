@@ -102,7 +102,12 @@ fun TvLinkHost() {
         mainScreen != null && (mainScreen.more != null || mainScreen.tab != Tab.REMOTE)
     BackHandler(enabled = canGoBack) { app.back() }
     if (mainScreen != null) {
-        ConnectedScreen(snapshot = snapshot, app = app, clock = services.clock)
+        ConnectedScreen(
+            snapshot = snapshot,
+            app = app,
+            clock = services.clock,
+            castPicker = services.androidMediaPicker,
+        )
     } else {
         DevicePickerScreen(app)
     }
@@ -114,6 +119,7 @@ private fun ConnectedScreen(
     snapshot: AppSnapshot,
     app: TvLinkApp,
     clock: MonotonicClock,
+    castPicker: AndroidMediaPicker,
 ) {
     val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
@@ -145,6 +151,7 @@ private fun ConnectedScreen(
                 ibVersion = settings.ibVersion,
                 mediaServerUrl = settings.mediaServerUrl,
                 appVersion = settings.appVersion,
+                serverInfo = settings.serverInfo,
             )
             Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
                 Column(modifier = Modifier.padding(12.dp)) {
@@ -172,7 +179,7 @@ private fun ConnectedScreen(
             }
 
             mainScreen.tab == Tab.CAST && mainScreen.more == null -> {
-                Text("投屏：即将推出", modifier = Modifier.padding(top = 16.dp))
+                CastHostPanel(app = app, cast = snapshot.cast, picker = castPicker)
             }
 
             mainScreen.tab == Tab.REMOTE && mainScreen.more == null -> {
@@ -838,6 +845,7 @@ private fun SettingsSection(
     ibVersion: String?,
     mediaServerUrl: String?,
     appVersion: String,
+    serverInfo: app.tvlink.app.CastServerInfo?,
 ) {
     Column(modifier = Modifier.padding(top = 12.dp)) {
         Text("已连接设备")
@@ -848,6 +856,7 @@ private fun SettingsSection(
         Text("IB 版本：${ibVersion ?: "未知"}")
         Text("媒体服务：${mediaServerUrl ?: "不可用"}")
         Text("版本：$appVersion")
+        CastServerInfoLines(serverInfo = serverInfo)
     }
 }
 

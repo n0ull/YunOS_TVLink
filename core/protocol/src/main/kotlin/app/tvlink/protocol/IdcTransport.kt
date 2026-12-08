@@ -10,6 +10,16 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 
+/**
+ * The actual endpoints of an accepted session socket, in canonical IP text form. [isIpv6]
+ * describes the remote (TV) address family, which the local address shares on a LAN link.
+ */
+data class SessionEndpoints(
+    val localHost: String,
+    val remoteHost: String,
+    val isIpv6: Boolean,
+)
+
 data class IdcDeviceInfo(
     val ip: String,
     val name: String = "",
@@ -144,6 +154,16 @@ class IdcTransport internal constructor(
     var isOpen: Boolean = false
         private set
 
+    @Volatile
+    private var acceptedEndpoints: SessionEndpoints? = null
+
+    /**
+     * The accepted socket's actual local and remote endpoints, or null while this transport
+     * has no live session. Captured from the admitted socket at login, never from the
+     * configured dial string, so a loopback alias in tests reports the real address.
+     */
+    fun sessionEndpoints(): SessionEndpoints? = if (isOpen) acceptedEndpoints else null
+
     fun connectAndLogin(
         timeoutMs: Int,
         loginType: IdcLoginType,
@@ -183,6 +203,12 @@ class IdcTransport internal constructor(
                         false
                     } else {
                         connKey = info.connKey
+                        acceptedEndpoints =
+                            SessionEndpoints(
+                                localHost = IpAddresses.canonical(established.localAddress),
+                                remoteHost = IpAddresses.canonical(established.inetAddress),
+                                isIpv6 = established.inetAddress is java.net.Inet6Address,
+                            )
                         isOpen = true
                         if (startSession) startSessionThreads(established)
                         true
@@ -363,6 +389,7 @@ class IdcTransport internal constructor(
             if (isTerminated) return
             isTerminated = true
             isOpen = false
+            acceptedEndpoints = null
             sendExecutor = writer
             currentSocket = socket
             socket = null

@@ -103,6 +103,7 @@
 - **隐藏知识**：ddh 端口优先、13520/13521 兜底；`/rate` 整数；不推 `/event` 时轮询、完成即停；严格 `Content-Length`、短正文/超长正文处理；先武装再写；10 秒判死；`setmedia` 四类结果；HTTP 注册表、Range/416、来源 IP、HEAD/404/405/query、写超时；读者租约；2 份内容容量与 `uncertain`；双控制会话；MIME 优先级；缓存清理。
 - **完成标准**：S10 的测试通过；另加两项验收：写超时（客户端打开响应后停止读取，服务器在超时后关闭连接并归还读取额度）；IPv6 选台后电视能回拉媒体（URL 使用对应地址族，来源按规范化地址校验）。只需 IDC 的用例显式使用 `ib = false`；需要双通道的用例注明前置切片 3。
 - **前置**为切片 2 的 IDC 连接；开工先落实复盘 #2 **C5**（Protocol 从已接纳 Socket 提供实际本地/对端端点，DeviceLink 交付带选台、IDC 会话身份与地址族的有效路由，Cast 的 IPv4/IPv6 验收直接选对应回环地址并仅注入端口）。
+- **状态** [x] 完成。S10 的 11 项（既有 9 项加写超时、IPv6 选台回拉两项新增验收）全部通过；定向验收（S1–S11、S13–S16）88 项全过，全量验收 94 项中其余失败全为切片 9 的 S12 既有失败。受影响模块单测 Protocol 103、DeviceLink 103、AppControl 149、Android 8 全部通过，5 模块 ktlint/detekt、`checkTargetArchitecture` 与 APK 组装通过。**C5 落地**：Protocol 新增 `IpAddresses`（IPv4/IPv6 规范化文本，`::1` 与展开写法等价）与 `IdcTransport.sessionEndpoints()`（已接纳 Socket 的实际本地/对端地址与地址族）；DeviceLink 新增 `EffectiveRoute`（选台、IDC 会话、目标 IP、实际本地/对端地址、地址族、ddh 投屏端口），仅在当前已接纳 IDC 会话存活时交付，交付后随换台、断开与 Wi-Fi 失效立即失效；`ConnectionPorts` 新增 `castPort`/`castPortFor` 仅覆盖投屏控制端口，回环验收直接选 `127.0.0.1`/`::1` 不重写地址。Cast 端口策略为覆盖端口优先、ddh `projectionPort` 次之、缺省依次 `13520` → `13521`。同选台内 IDC 会话掉线重连不拆 Cast 会话：路由交付仅门控新投屏，控制操作按「重建一次」自愈，换台/断开/换网才整体退休。Cast 实现私有 HTTP/1.1 控制通道（先武装等待队列再写、`Content-Length` 严格解析含短正文判死与超长截断 64 KiB、10 秒无响应判死、`/setmedia` 四类结果且 `UNCERTAIN` 占槽不重放、替换媒体先断旧通道、`stop` 独立于普通控制门并在退休媒体后发出、`/event` 回 200、每秒轮询且 `completed`/停止/断开即停、乐观 seek 2.5 秒 ±3 秒确认窗口后回退实际进度）与内嵌 HTTP 供片（绑定路由地址族、从 8192 起试 100 端口、`type-<UUID>` 路径、仅已连接电视的规范化源 IP、GET/HEAD/405/404/query、单区间 206/416、系统 MIME 优先及扩展名推断、逐写超时关连接归还读者租约与 8 读者信号量）。选媒与缓存以纯 Kotlin `MediaInput`/`MediaSource`/`CastCache` 契约表达（主媒体 1 GiB、封面 16 MiB、启动清 `cacheDir/cast/`、最多 2 份未释放内容、`uncertain` 占槽、读者租约引用计数、删除失败只提示一次且不禁用本次会话选媒、下次启动重试）；准备进度含已复制/总字节并可取消。Host 新增投屏面板（SAF 选图/视频/音频含音频封面提取、进度与取消、播放/暂停/停止、拖动进度、倍速 1/2/3、音量 0..30、媒体地址）与设置/关于页投屏服务信息（服务器/协议版本、显示名、能力，源自 `GET /server-info` 同步进 `CastView.serverInfo`）。IPv6 异源拒绝的 socket 级证据受单回环主机限制（无法发出第二个 IPv6 源），由 IPv4 验收的真实 403 与 `MediaHttpServerTest` 的源地址谓词单测覆盖，IPv6 验收证明地址族 URL 与电视回拉的规范化来源校验。
 
 ### 切片 9：S12 应用管理
 
@@ -151,7 +152,7 @@
 
 - R6 确认独立 `:acceptance` 使用的 Android 插件与实际单测任务名。当前 JVM 入口是 `:acceptance:test`。
 - **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型（`ScreenshotImageLease` 中的 `AtomicBoolean` 已在复盘 #2 C2 迁出 `Contract.kt`；切片 8 的 `MediaSource`/`MediaInput` 须直接使用纯 Kotlin common 签名）。签收随 R6 发布门禁复核。
-- **C5（切片 8 开工落实）**：DeviceLink 交付已接纳 IDC 会话的有效路由（选台、会话、本地/对端地址与地址族），供 Cast 生成同地址族媒体 URL 与来源校验。
+- **C5（切片 8 已落实）**：DeviceLink 已交付已接纳 IDC 会话的有效路由（选台、会话、本地/对端地址与地址族），供 Cast 生成同地址族媒体 URL 与来源校验。
 - **C6（切片 9 开工落实）**：明确 IDC 订阅过滤、初始目录与上下线交付顺序，以及 `AppControl.applySelection` 的一致快照发布。
 
 ## 架构检查方案

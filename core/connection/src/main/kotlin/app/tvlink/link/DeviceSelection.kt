@@ -7,6 +7,7 @@ import app.tvlink.protocol.IdcConst
 import app.tvlink.protocol.IdcLoginType
 import app.tvlink.protocol.IdcTransport
 import app.tvlink.protocol.ModuleAvailability
+import app.tvlink.protocol.SessionEndpoints
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
@@ -119,6 +120,14 @@ class DeviceSelection internal constructor(
         ) : Session(attempt) {
             lateinit var transport: IdcTransport
             val modules = mutableMapOf<Int, ModuleInstance>()
+
+            /** Actual socket endpoints of this session, captured when its login was accepted. */
+            @Volatile
+            var endpoints: SessionEndpoints? = null
+
+            /** Cast port reported by this session's login (ddh fallback: the target's). */
+            @Volatile
+            var routeProjectionPort: Int = 0
         }
 
         class Ib(
@@ -300,6 +309,33 @@ class DeviceSelection internal constructor(
                     idcSessionId = (idc.current as? Session.Idc)?.sessionId ?: 0L,
                 )
             }
+        }
+
+    /**
+     * The effective route of the currently accepted IDC session, or null when there is none:
+     * no selection, IDC not connected, the session replaced or retiring, or DeviceLink
+     * closed. Reselection, disconnect and Wi-Fi invalidation all replace or clear the
+     * current session, so a route handed out here can never outlive its session.
+     */
+    fun effectiveRoute(): EffectiveRoute? =
+        synchronized(lock) {
+            if (isClosed || state.target == null || state.phase != LanePhase.CONNECTED) {
+                return@synchronized null
+            }
+            val session = idc.current as? Session.Idc ?: return@synchronized null
+            if (session.isRetiring || session.attempt.selectionId != selectionCounter || !session.transport.isOpen) {
+                return@synchronized null
+            }
+            val endpoints = session.endpoints ?: return@synchronized null
+            EffectiveRoute(
+                selectionId = selectionCounter,
+                idcSessionId = session.sessionId,
+                targetIp = checkNotNull(state.target).ip,
+                localHost = endpoints.localHost,
+                remoteHost = endpoints.remoteHost,
+                isIpv6 = endpoints.isIpv6,
+                projectionPort = session.routeProjectionPort,
+            )
         }
 
     /**
@@ -630,11 +666,16 @@ class DeviceSelection internal constructor(
                                 permission = canConnect,
                             )
                         }
+                    // Capture the accepted socket's actual endpoints with the login, so the
+                    // route published in this same settle turn is the real one.
+                    val endpoints = if (info == null) null else session.transport.sessionEndpoints()
                     if (info == null) {
                         null
                     } else {
                         { current ->
                             val target = checkNotNull(current.target)
+                            session.endpoints = endpoints
+                            session.routeProjectionPort = info.projectionPort ?: target.projectionPort
                             current.copy(
                                 target =
                                     target.copy(

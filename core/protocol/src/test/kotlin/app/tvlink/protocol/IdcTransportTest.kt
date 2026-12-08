@@ -52,6 +52,25 @@ class IdcTransportTest {
         }
 
     @Test
+    fun acceptedSessionExposesActualSocketEndpointsUntilClosed() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                val transport = IdcTransport("127.0.0.1", tv.port)
+                try {
+                    assertNull(transport.sessionEndpoints())
+                    assertNotNull(transport.connectAndLogin(3000, IdcLoginType.NORMAL))
+                    val endpoints = assertNotNull(transport.sessionEndpoints())
+                    assertEquals("127.0.0.1", endpoints.localHost)
+                    assertEquals("127.0.0.1", endpoints.remoteHost)
+                    assertFalse(endpoints.isIpv6)
+                } finally {
+                    transport.close()
+                }
+                assertNull(transport.sessionEndpoints())
+            }
+        }
+
+    @Test
     fun loginVersionZeroReportsNoRcsVersionAndAPositiveVersionIsPreserved() =
         runBlocking {
             ScriptedTv(loginVersion = 0).use { tv ->

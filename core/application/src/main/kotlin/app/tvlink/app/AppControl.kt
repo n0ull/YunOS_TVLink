@@ -77,6 +77,19 @@ internal class AppControl(
             notify = { text -> addNotice(text) },
             onStateChanged = { syncScreenshotView() },
         )
+    private val castFeature =
+        CastFeature(
+            scope = scope,
+            clock = services.clock,
+            control = controlLoop,
+            requireTurn = { controlLoop.requireTurn() },
+            picker = services.mediaPicker,
+            cache = services.castCache,
+            ports = services.ports,
+            writeTimeoutMillis = { services.castWriteTimeoutMillis },
+            notify = { text -> addNotice(text) },
+            onStateChanged = { syncCastView() },
+        )
     private val history =
         HistoryStore(
             control = controlLoop,
@@ -137,7 +150,10 @@ internal class AppControl(
             }
         }
         controlLoop.turn {
-            if (!isClosed) history.loadOnce()
+            if (!isClosed) {
+                castFeature.onStart()
+                history.loadOnce()
+            }
         }
     }
 
@@ -390,17 +406,69 @@ internal class AppControl(
         }
     }
 
-    override fun pickMedia(kind: MediaKind) = Unit
+    override fun pickMedia(kind: MediaKind) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            castFeature.pickMedia(kind, mutableState.value.idc.selectionId)
+        }
+    }
 
-    override fun cancelMediaPreparation() = Unit
+    override fun cancelMediaPreparation() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            castFeature.cancelPreparation()
+            syncCastView()
+        }
+    }
 
-    override fun cast(action: CastAction) = Unit
+    override fun cast(action: CastAction) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            castFeature.cast(action, mutableState.value.idc.selectionId)
+            syncCastView()
+        }
+    }
 
-    override fun seekTo(millis: Long) = Unit
+    override fun seekTo(millis: Long) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            castFeature.seekTo(millis, mutableState.value.idc.selectionId)
+        }
+    }
 
-    override fun setRate(rate: Int) = Unit
+    override fun setRate(rate: Int) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            castFeature.setRate(rate, mutableState.value.idc.selectionId)
+        }
+    }
 
-    override fun setVolume(volume: Int) = Unit
+    override fun setVolume(volume: Int) {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            castFeature.setVolume(volume, mutableState.value.idc.selectionId)
+        }
+    }
+
+    /** Publishes Cast-owned playback/preparation state; runs only in the turn. */
+    private fun syncCastView() {
+        controlLoop.requireTurn()
+        val castView = castFeature.view
+        val current = mutableState.value
+        if (current.cast != castView || current.settings.mediaServerUrl != castView.mediaServerUrl ||
+            current.settings.serverInfo != castView.serverInfo
+        ) {
+            mutableState.value =
+                current.copy(
+                    cast = castView,
+                    settings =
+                        current.settings.copy(
+                            mediaServerUrl = castView.mediaServerUrl,
+                            serverInfo = castView.serverInfo,
+                        ),
+                )
+        }
+    }
 
     override fun capture(burst: Boolean) {
         controlLoop.turn {
@@ -486,6 +554,7 @@ internal class AppControl(
         asrText.reset()
         sysProp.reset()
         screenshot.beginClose(deadlineMillis)
+        castFeature.beginClose(deadlineMillis)
         mutableState.value = mutableState.value.copy(closing = true)
         val historyDone = history.beginClose(deadlineMillis)
         val deferred = CompletableDeferred<CloseReport>()
@@ -518,6 +587,7 @@ internal class AppControl(
                 "DeviceLink" to discoveryDone.takeIf { it.isCompleted }?.await(),
                 "DeviceLink" to selection.closeResult(),
                 "Screenshot" to screenshot.closeResult(),
+                "Cast" to castFeature.closeResult(),
             )
         if (!isDeadlineReached && reports.any { (_, report) -> report == null }) return null
         val failures =
@@ -656,6 +726,12 @@ internal class AppControl(
             connected = settled.phase == LanePhase.CONNECTED,
             version = settled.rcsVersion,
         )
+        castFeature.onSelectionState(
+            selectionId = settled.selectionId,
+            idcSessionId = settled.idcSessionId,
+            connected = settled.phase == LanePhase.CONNECTED,
+            route = selection.effectiveRoute(),
+        )
         notifyExhaustedLanes(settled, current, isSelectionChanged)
         val isIbConnected = settled.ibPhase == LanePhase.CONNECTED
         val hasConnectedLane = settled.phase == LanePhase.CONNECTED || isIbConnected
@@ -673,6 +749,7 @@ internal class AppControl(
                 property = sysProp.result,
                 propertyView = buildPropertyView(),
                 screenshot = screenshot.view,
+                cast = castFeature.view,
                 history = history.record,
                 notices = noticeQueue.snapshot(),
                 settings =
@@ -685,6 +762,8 @@ internal class AppControl(
                                 .ifBlank { null },
                         mac = target?.mac?.ifBlank { null },
                         ibVersion = settled.ibVersionText,
+                        mediaServerUrl = castFeature.view.mediaServerUrl,
+                        serverInfo = castFeature.view.serverInfo,
                     ),
             )
     }

@@ -59,6 +59,39 @@ class DeviceSelectionTest {
     }
 
     @Test
+    fun effectiveRouteTracksTheAcceptedIdcSessionAndDiesWithIt() {
+        LoopbackTv(responseDelayMs = 0).use { tv ->
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val immediate =
+                object : ControlAccess {
+                    override fun <T> turn(block: () -> T): T = block()
+                }
+            try {
+                assertEquals(null, selection.effectiveRoute())
+                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediate) { }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (selection.state.phase != LanePhase.CONNECTED && System.nanoTime() < deadline) {
+                    Thread.sleep(10)
+                }
+                assertEquals(LanePhase.CONNECTED, selection.state.phase)
+                val route = selection.effectiveRoute()
+                assertTrue(route != null)
+                assertEquals(selection.state.selectionId, route.selectionId)
+                assertEquals(selection.state.idcSessionId, route.idcSessionId)
+                assertEquals("127.0.0.1", route.targetIp)
+                assertEquals("127.0.0.1", route.localHost)
+                assertEquals("127.0.0.1", route.remoteHost)
+                assertFalse(route.isIpv6)
+
+                selection.disconnect()
+                assertEquals(null, selection.effectiveRoute())
+            } finally {
+                selection.close()
+            }
+        }
+    }
+
+    @Test
     fun concurrentCloseSharesOneSettledReport() {
         LoopbackTv(responseDelayMs = 800).use { tv ->
             val selection = DeviceSelection(ConnectionPorts(idc = tv.port))

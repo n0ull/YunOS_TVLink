@@ -27,7 +27,7 @@ class CastAndScreenshotAcceptanceTest {
     fun `S10 picking media casts it and starts playback`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
                 app.openTab(Tab.CAST)
 
@@ -47,7 +47,7 @@ class CastAndScreenshotAcceptanceTest {
     fun `S10 seek keeps the target briefly and reverts when the TV does not follow`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
@@ -71,7 +71,7 @@ class CastAndScreenshotAcceptanceTest {
     fun `S10 polling stops when playback completes`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
@@ -95,7 +95,7 @@ class CastAndScreenshotAcceptanceTest {
     fun `S10 a dead cast channel is rebuilt once`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
@@ -130,7 +130,7 @@ class CastAndScreenshotAcceptanceTest {
                 Files.createDirectories(stale.parent)
                 Files.writeString(stale, "old")
 
-                val host = connect(app, env)
+                val host = connect(app, env, ib = false)
                 assertTrue(Files.notExists(stale))
 
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", ByteArray(1024) { it.toByte() })
@@ -140,11 +140,21 @@ class CastAndScreenshotAcceptanceTest {
                 app.cast(CastAction.STOP)
                 advance(1_000)
 
+                // Stop is a real write on the live channel, not a pre-write rejection.
+                assertTrue(host.received.contains(TvMessage.CastRequest("/stop")), host.received.toString())
                 val remaining =
                     Files.list(env.cacheDir.resolve("cast")).use { stream ->
                         stream.filter { it.fileName.toString().startsWith("cast-") }.count()
                     }
                 assertEquals(0, remaining)
+
+                // The same control channel stays usable: the next cast reuses it instead of
+                // being refused by a stale generation or forcing a reconnect.
+                val connectionsBefore = host.received.count { it == TvMessage.CastConnectionAttempt }
+                env.picker.next = MediaSource("again.mp4", "video/mp4", ByteArray(64) { 7 })
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.filterIsInstance<TvMessage.SetMedia>().size == 2 }
+                assertEquals(connectionsBefore, host.received.count { it == TvMessage.CastConnectionAttempt })
             }
         }
 
@@ -225,6 +235,80 @@ class CastAndScreenshotAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val reply = request(castAndGetUrl(env, app, MediaSource("clip.mp4", null, "hello".toByteArray())))
                 assertEquals("video/mp4", reply.header("Content-Type"))
+            }
+        }
+
+    /** S10 投屏（HTTP 供片）：慢客户端写超时后关连接并归还读取额度，后续请求仍正常。 */
+    @Test
+    fun `S10 the media server times out a slow reader and keeps serving`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                env.castWriteTimeoutMillis = 300
+                val media =
+                    MediaSource("clip.mp4", "video/mp4", ByteArray(8 * 1024 * 1024) { (it % 251).toByte() })
+                val url = castAndGetUrl(env, app, media)
+                val uri = URI(url)
+                val drained =
+                    Socket().use { socket ->
+                        socket.receiveBufferSize = 64 * 1024
+                        socket.connect(InetSocketAddress(uri.host, uri.port))
+                        socket.soTimeout = 10_000
+                        val input = socket.getInputStream()
+                        socket.getOutputStream().write(
+                            "GET ${uri.path} HTTP/1.1\r\nHost: ${uri.host}\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.ISO_8859_1),
+                        )
+                        // Read only the response headers, then stop reading entirely: the
+                        // server blocks on a body write and its write deadline must close it.
+                        var tail = ""
+                        while (!tail.endsWith("\r\n\r\n")) {
+                            val next = input.read()
+                            check(next >= 0) { "response headers never arrived" }
+                            tail = (tail + next.toChar()).takeLast(4)
+                        }
+                        Thread.sleep(2_000)
+                        var count = 0L
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            count += read
+                        }
+                        count
+                    }
+
+                assertTrue(drained < media.bytes.size, "slow reader drained $drained of ${media.bytes.size}")
+                val reply = request(url)
+                assertEquals(200, reply.code)
+                assertContentEquals(media.bytes, reply.body)
+            }
+        }
+
+    /** S10 投屏：IPv6 选台后媒体 URL 走 IPv6 地址族，电视回拉成功（异源拒绝见单测说明）。 */
+    @Test
+    fun `S10 an IPv6 selection casts over IPv6 and the TV pulls media back`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val media = MediaSource("clip.mp4", "video/mp4", ByteArray(64) { (it + 3).toByte() })
+                val host = connect(app, env, ip = "::1", ib = false)
+                env.picker.next = media
+                app.openTab(Tab.CAST)
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                val setMedia = host.received.filterIsInstance<TvMessage.SetMedia>().single()
+                assertTrue(setMedia.url.startsWith("http://[::1]:"), setMedia.url)
+
+                val pulled = request(setMedia.url)
+                assertEquals(200, pulled.code)
+                assertContentEquals(media.bytes, pulled.body)
+
+                // A non-TV source cannot be originated over a real socket here: the host
+                // has a single IPv6 loopback address, so no second source can reach the
+                // server. The mismatch half is verified against the server's source
+                // predicate in :application unit tests (MediaHttpServerTest), and the
+                // socket-level 403 is covered by the IPv4 acceptance test above. What
+                // this run proves over IPv6 is the family-faithful URL and the TV's own
+                // pullback (its expanded peer spelling must canonicalize to ::1).
             }
         }
 
@@ -396,7 +480,7 @@ class CastAndScreenshotAcceptanceTest {
         app: TvLinkApp,
         media: MediaSource,
     ): String {
-        val host = connect(app, env)
+        val host = connect(app, env, ib = false)
         env.picker.next = media
         app.openTab(Tab.CAST)
         app.pickMedia(MediaKind.VIDEO)

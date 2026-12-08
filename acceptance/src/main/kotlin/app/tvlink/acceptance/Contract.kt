@@ -1,5 +1,7 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.BytesMediaSource
+import app.tvlink.app.FileCastCache
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.ScreenshotImages
 import app.tvlink.app.ScreenshotSaveResult
@@ -60,6 +62,9 @@ interface Lan {
     /** Loopback port of the host's scripted IB server, when it has one. */
     fun ibPortFor(ip: String): Int? = null
 
+    /** Loopback port of the host's scripted cast control server, when it has one. */
+    fun castPortFor(ip: String): Int? = null
+
     fun removeHost(ip: String)
 
     fun clearHosts()
@@ -79,6 +84,11 @@ interface Host {
     var playbackState: String
     var playbackVolume: Int
     var playbackRate: Int
+
+    /** Loopback port of the scripted cast control server, when it has one. */
+    val castPort: Int?
+        get() = null
+
     val modules: MutableSet<String>
     val received: List<TvMessage>
 
@@ -116,6 +126,10 @@ interface AcceptanceEnvironment : AutoCloseable {
     val lan: Lan
     val picker: MediaPicker
     val appVersion: String
+
+    /** Per-write deadline of the cast HTTP server; tests shrink it to keep runs fast. */
+    val castWriteTimeoutMillis: Long
+        get() = 3_000L
 }
 
 // COMPAT(R6 旧代码整体删除时): acceptance harness keeps its AcceptanceEnvironment entry;
@@ -165,11 +179,28 @@ fun createApp(
             override val ports: ConnectionPorts =
                 ConnectionPorts(
                     sessionEndpoint = { ip, defaultPort -> sessionRoute(environment, ip, defaultPort) },
+                    castPortFor = { ip -> environment.lan.castPortFor(ip) },
                 )
+            override val mediaPicker: app.tvlink.app.MediaPicker =
+                object : app.tvlink.app.MediaPicker {
+                    override suspend fun pick(kind: app.tvlink.app.MediaKind): app.tvlink.app.MediaSource? {
+                        val next = environment.picker.next ?: return null
+                        environment.picker.next = null
+                        return BytesMediaSource(next.displayName, next.mimeType, next.bytes)
+                    }
+                }
+            override val castCache: app.tvlink.app.CastCache =
+                FileCastCache(environment.cacheDir.resolve("cast").toFile())
+            override val castWriteTimeoutMillis: Long
+                get() = environment.castWriteTimeoutMillis
         },
     )
 
-/** Routes each lane to its own scripted loopback server; the target identity stays put. */
+/**
+ * Routes each lane to its own scripted loopback server; the target identity stays put.
+ * An IPv6 target keeps its own address (only the port is overridden); an IPv4 LAN target
+ * dials the IPv4 loopback alias of its scripted server.
+ */
 private fun sessionRoute(
     environment: AcceptanceEnvironment,
     ip: String,
@@ -180,8 +211,9 @@ private fun sessionRoute(
             IdcConst.TCP_PORT -> environment.lan.idcPortFor(ip)
             IbConst.PORT -> environment.lan.ibPortFor(ip)
             else -> null
-        }
-    return scriptedPort?.let { port -> "127.0.0.1" to port } ?: (ip to defaultPort)
+        } ?: return ip to defaultPort
+    val dialHost = if (':' in ip) ip else "127.0.0.1"
+    return dialHost to scriptedPort
 }
 
 // ---------------------------------------------------------------------------

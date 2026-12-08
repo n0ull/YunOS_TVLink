@@ -7,6 +7,9 @@ import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -97,6 +100,9 @@ class FakeHost(
         dropped = true
         dropConnection(Channel.IDC)
         dropConnection(Channel.IB)
+        val cast =
+            synchronized(castSockets) { castSockets.toList() }
+        cast.forEach { runCatching { it.close() } }
     }
 
     fun dropConnection(channel: Channel) {
@@ -108,7 +114,7 @@ class FakeHost(
     // The product dials real sockets; the fake LAN address is routed to this port by the
     // acceptance adapter, so each host answers IDC logins like a TV would.
 
-    private val idcServerSocket = ServerSocket(0)
+    private val idcServerSocket = scriptedServerSocket(ip)
 
     val idcPort: Int = idcServerSocket.localPort
     private val idcServerRunning = AtomicBoolean(true)
@@ -338,7 +344,7 @@ class FakeHost(
     // Answers HELLO like a real TV (negative sid, zero downstream reserve/checksum),
     // then records the key and change-type frames the product sends.
 
-    private val ibServerSocket = ServerSocket(0)
+    private val ibServerSocket = scriptedServerSocket(ip)
 
     val ibPort: Int = ibServerSocket.localPort
     private val ibServerRunning = AtomicBoolean(true)
@@ -358,6 +364,171 @@ class FakeHost(
             runCatching { currentIbSocket?.close() }
             ibServerThread.interrupt()
         }
+    }
+
+    // --- Scripted cast control server on loopback ------------------------------
+    // Speaks the YunOS private HTTP/1.1 control protocol: records setmedia and the
+    // play/pause/stop/seek/volume/rate requests, answers playback-info from the scripted
+    // fields and server-info like the tested firmware.
+
+    private val castServerSocket = scriptedServerSocket(ip)
+
+    override val castPort: Int = castServerSocket.localPort
+    private val castServerRunning = AtomicBoolean(true)
+    private val castSockets = mutableSetOf<Socket>()
+
+    private val castServerThread =
+        Thread({ serveCast() }, "acceptance-tv-cast-$ip").apply {
+            isDaemon = true
+            start()
+        }
+
+    fun closeCastServer() {
+        if (castServerRunning.compareAndSet(true, false)) {
+            runCatching { castServerSocket.close() }
+            synchronized(castSockets) { castSockets.toList() }.forEach { runCatching { it.close() } }
+            castServerThread.interrupt()
+        }
+    }
+
+    private fun scriptedServerSocket(ip: String): ServerSocket =
+        if (':' in ip) {
+            ServerSocket(0, 50, InetAddress.getByName(ip))
+        } else {
+            ServerSocket(0)
+        }
+
+    private fun serveCast() {
+        while (castServerRunning.get()) {
+            val socket =
+                try {
+                    castServerSocket.accept()
+                } catch (_: Exception) {
+                    return
+                }
+            record(TvMessage.CastConnectionAttempt)
+            synchronized(castSockets) { castSockets += socket }
+            Thread({
+                try {
+                    handleCastSession(socket)
+                } catch (_: Exception) {
+                    // Client disconnect is an expected way for a cast session to end.
+                } finally {
+                    synchronized(castSockets) { castSockets.remove(socket) }
+                    runCatching { socket.close() }
+                }
+            }, "acceptance-tv-cast-io-$ip").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private data class CastRequestData(
+        val target: String,
+        val headers: Map<String, String>,
+        val bodyText: String,
+    )
+
+    private fun handleCastSession(socket: Socket) {
+        val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.ISO_8859_1))
+        val output = socket.outputStream
+        while (true) {
+            val request = readCastRequest(reader) ?: break
+            val body = castResponseBody(request).toByteArray(Charsets.UTF_8)
+            output.write(
+                "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray(Charsets.ISO_8859_1) + body,
+            )
+            output.flush()
+        }
+    }
+
+    private fun readCastRequest(reader: BufferedReader): CastRequestData? {
+        var requestLine = reader.readLine() ?: return null
+        while (requestLine.isBlank()) {
+            requestLine = reader.readLine() ?: return null
+        }
+        val parts = requestLine.split(' ')
+        if (parts.size < 2) return null
+        val (headers, contentLength) = readCastHeaders(reader) ?: return null
+        return CastRequestData(parts[1], headers, readCastBody(reader, contentLength))
+    }
+
+    private fun readCastHeaders(reader: BufferedReader): Pair<Map<String, String>, Int>? {
+        val headers = mutableMapOf<String, String>()
+        var contentLength = 0
+        while (true) {
+            val line = reader.readLine() ?: return null
+            if (line.isEmpty()) return headers to contentLength
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val key = line.substring(0, colon).trim().lowercase()
+            val value = line.substring(colon + 1).trim()
+            headers[key] = value
+            if (key == "content-length") contentLength = value.toIntOrNull() ?: 0
+        }
+    }
+
+    private fun castResponseBody(request: CastRequestData): String {
+        val path = request.target.substringBefore('?')
+        return when (path) {
+            "/setmedia" -> {
+                record(
+                    TvMessage.SetMedia(
+                        url = castJsonString(request.bodyText, "content_url"),
+                        name = castJsonString(request.bodyText, "content_name"),
+                        mediaType = request.headers["yunos-mediatype"],
+                    ),
+                )
+                "{}"
+            }
+
+            "/playback-info" -> {
+                record(TvMessage.CastRequest(request.target))
+                """{"name":"clip","duration":"$playbackDurationMs","position":"$playbackPositionMs",""" +
+                    """"volume":$playbackVolume,"rate":$playbackRate,"state":${jsonString(playbackState)}}"""
+            }
+
+            "/server-info" -> {
+                record(TvMessage.CastRequest(request.target))
+                """{"features":"127","protocol_vers":"1.0","server_vers":"3.2.0",""" +
+                    """"server_code":"2100302020","display_name":${jsonString(name)}}"""
+            }
+
+            else -> {
+                record(TvMessage.CastRequest(request.target))
+                "{}"
+            }
+        }
+    }
+
+    private fun readCastBody(
+        reader: BufferedReader,
+        contentLength: Int,
+    ): String {
+        if (contentLength <= 0) return ""
+        val chars = CharArray(contentLength)
+        var read = 0
+        while (read < contentLength) {
+            val count = reader.read(chars, read, contentLength - read)
+            if (count < 0) break
+            read += count
+        }
+        // The reader decodes ISO-8859-1, so one char is one wire byte; re-decode as UTF-8.
+        return String(String(chars, 0, read).toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
+    }
+
+    private fun castJsonString(
+        body: String,
+        key: String,
+    ): String {
+        val raw =
+            Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""")
+                .find(body)
+                ?.groupValues
+                ?.get(1)
+                ?: return ""
+        return raw.replace("\\/", "/").replace("\\\"", "\"").replace("\\\\", "\\")
     }
 
     private fun serveIb() {
@@ -521,10 +692,13 @@ class FakeLan : Lan {
 
     override fun ibPortFor(ip: String): Int? = hostsByIp[ip]?.ibPort
 
+    override fun castPortFor(ip: String): Int? = hostsByIp[ip]?.castPort
+
     override fun removeHost(ip: String) {
         hostsByIp.remove(ip)?.let { host ->
             host.closeIdcServer()
             host.closeIbServer()
+            host.closeCastServer()
         }
     }
 
@@ -532,6 +706,7 @@ class FakeLan : Lan {
         hostsByIp.values.forEach { host ->
             host.closeIdcServer()
             host.closeIbServer()
+            host.closeCastServer()
         }
         hostsByIp.clear()
     }
@@ -540,6 +715,7 @@ class FakeLan : Lan {
         hostsByIp.values.forEach { host ->
             host.closeIdcServer()
             host.closeIbServer()
+            host.closeCastServer()
         }
     }
 
@@ -564,6 +740,8 @@ class TestEnvironment(
     override val lan = FakeLan()
     override val picker = FakeMediaPicker()
     override val appVersion = "2.0.0-test"
+
+    override var castWriteTimeoutMillis: Long = 3_000L
 
     override fun close() {
         lan.closeServers()
