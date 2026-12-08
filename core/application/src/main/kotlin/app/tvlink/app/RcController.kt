@@ -108,7 +108,11 @@ internal class RcController(
     private val control: ControlAccess,
     private val requireTurn: () -> Unit,
     private val laneContext: (selectionId: Long) -> DeviceSelection.LaneContext,
-    private val writeIbBatch: (selectionId: Long, commands: List<IbCommand>) -> IbBatchAdmission,
+    private val writeIbBatch: (
+        selectionId: Long,
+        ibSessionId: Long,
+        commands: List<IbCommand>,
+    ) -> IbBatchAdmission,
     private val writeIdcKey: (selectionId: Long, keyCode: Int) -> IdcWriteAdmission,
     private val vibrateKeyPress: () -> Unit,
     private val notify: (text: String) -> Unit,
@@ -117,7 +121,8 @@ internal class RcController(
     private class HeldKey(
         val key: RemoteKey,
         val selectionId: Long,
-        val sessionId: Long,
+        /** IB session the press belongs to; a late settlement may never release onto another. */
+        val ibSessionId: Long,
     ) {
         var downSequence = 0
         var ibDownSent = false
@@ -139,6 +144,25 @@ internal class RcController(
     private var transition: Transition? = null
     private var currentSelectionId = 0L
     private var currentIbSessionId = 0L
+
+    /**
+     * Whether the TV end of the *current* IB session still sits on non-neutral stick axes,
+     * as settled by actual written frames. An [InputSession] that terminates early (for
+     * example a release refused QUEUE_FULL) reports this at settlement; Remote keeps it
+     * bound to the session so a later mode switch still re-centres before CHANGETYPE even
+     * when no stream is alive any more. Cleared on session/selection change, disconnect,
+     * and once a neutral frame has actually been written.
+     */
+    private var sessionHasNonNeutralAxes = false
+
+    private var epochCounter = 0L
+
+    /** Gesture generation published into [RemoteView.modeEpoch]; see Contract for the bump rules. */
+    val modeEpoch: Long get() = epochCounter
+
+    private fun bumpModeEpoch() {
+        epochCounter++
+    }
 
     /**
      * The IB session whose wire mode is known to match the published intent, and that wire
@@ -179,8 +203,8 @@ internal class RcController(
             return
         }
         if (heldKey != null) return
-        val sessionId = laneContext(selectionId).ibSessionId
-        val held = HeldKey(key, selectionId, sessionId)
+        val ibSessionId = laneContext(selectionId).ibSessionId
+        val held = HeldKey(key, selectionId, ibSessionId)
         heldKey = held
         vibrateKeyPress()
         dispatchKeyEvent(held)
@@ -222,7 +246,7 @@ internal class RcController(
         if (isIbUsable(spec, context)) {
             vibrateKeyPress()
             val click = listOf(keyCommand(spec, pressed = true), keyCommand(spec, pressed = false))
-            when (val admission = writeIbBatch(selectionId, click)) {
+            when (val admission = writeIbBatch(selectionId, context.ibSessionId, click)) {
                 is IbBatchAdmission.Accepted -> settleIbWrite(admission.handle)
                 IbBatchAdmission.Busy -> notify(BUSY_TEXT)
                 IbBatchAdmission.Unavailable -> notify(UNAVAILABLE_TEXT)
@@ -273,11 +297,14 @@ internal class RcController(
             onStateChanged()
             return
         }
-        if (ibSessionId != currentIbSessionId) {
+        val wasIbReady = ibReady
+        val isSessionChanged = ibSessionId != currentIbSessionId
+        if (isSessionChanged) {
             currentIbSessionId = ibSessionId
             clearConfiguredSession()
             transition = null
             cancelHeldKey()
+            sessionHasNonNeutralAxes = false
             val previousStream = stream
             stream = null
             previousStream?.abort()
@@ -292,6 +319,14 @@ internal class RcController(
             val previousStream = stream
             stream = null
             previousStream?.abort()
+            if (wasIbReady || isSessionChanged) {
+                // Clear after aborting the stream so a synchronous abort settlement on the
+                // same session id cannot restore the old non-neutral axis state.
+                sessionHasNonNeutralAxes = false
+            }
+        }
+        if (isSessionChanged || (wasIbReady && !ibConnected)) {
+            bumpModeEpoch()
         }
         onStateChanged()
     }
@@ -370,6 +405,7 @@ internal class RcController(
             // Keypad and touchpad are local intents that need no IB session yet.
             desiredMode = mode
             publishedMode = mode
+            bumpModeEpoch()
             clearConfiguredSession()
             val previousStream = stream
             stream = null
@@ -394,9 +430,17 @@ internal class RcController(
                 deadlineMillis = clock.nowMillis() + TRANSITION_TIMEOUT_MS,
             )
         transition = operation
+        // A mode switch starts a new gesture generation: samples captured for the old mode
+        // or the old session must not be submitted any more.
+        bumpModeEpoch()
         val activeStream = stream
         if (activeStream != null) {
             activeStream.finish(operation.deadlineMillis)
+        } else if (sessionHasNonNeutralAxes) {
+            // The previous stream already terminated (for example its release was refused
+            // QUEUE_FULL) but the TV still holds non-neutral axes: re-centre first, exactly
+            // as the drained-stream path below would, instead of jumping to CHANGETYPE.
+            writeRequiredNeutral(operation, drained = null)
         } else {
             continueTransition(operation, drained = null)
         }
@@ -412,6 +456,10 @@ internal class RcController(
             completed.selectionId == currentSelectionId && completed.sessionId == currentIbSessionId
         // A settlement from a replaced session or selection never advances the new stream.
         if (!isCurrentSession) return
+        // The settlement's last-written axes state is bound to this session from now on:
+        // even with no transition running, a later mode switch must re-centre first while
+        // the TV still holds non-neutral axes.
+        sessionHasNonNeutralAxes = settlement.hasNonNeutralAxes
         val operation = transition ?: return
         if (settlement.failure == InputFailureReason.UNCONFIRMED || settlement.end == InputEnd.REVOKED) {
             settleTransition(operation, settlement.failure, sessionLost = true)
@@ -426,7 +474,7 @@ internal class RcController(
 
     private fun writeRequiredNeutral(
         operation: Transition,
-        drained: InputSettlement,
+        drained: InputSettlement?,
     ) {
         val timeLeftMillis = operation.deadlineMillis - clock.nowMillis()
         if (timeLeftMillis <= 0) {
@@ -437,6 +485,8 @@ internal class RcController(
         writeTransitionBatch(operation, listOf(neutral), timeLeftMillis) { outcome ->
             when (outcome) {
                 is IbTransport.WriteResult.Written -> {
+                    // The neutral frame actually landed: the session is centred again.
+                    sessionHasNonNeutralAxes = false
                     continueTransition(operation, drained)
                 }
 
@@ -524,6 +574,7 @@ internal class RcController(
         }
         if (sessionLost) {
             ibReady = false
+            sessionHasNonNeutralAxes = false
             clearConfiguredSession()
             val activeStream = stream
             stream = null
@@ -541,7 +592,7 @@ internal class RcController(
         settle: (IbTransport.WriteResult) -> Unit,
     ) {
         requireTurn()
-        when (val admission = writeIbBatch(operation.selectionId, commands)) {
+        when (val admission = writeIbBatch(operation.selectionId, operation.sessionId, commands)) {
             IbBatchAdmission.Busy -> {
                 settle(IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL))
             }
@@ -571,18 +622,27 @@ internal class RcController(
 
     // ------------------------------------------------------------ continuous input
 
+    /** True only for a gesture captured under the current generation; stale samples are dropped. */
+    private fun isEpochCurrent(modeEpoch: Long): Boolean = modeEpoch == epochCounter
+
     fun touchpadMove(
         dx: Int,
         dy: Int,
         selectionId: Long,
+        modeEpoch: Long,
     ) {
         requireTurn()
+        if (!isEpochCurrent(modeEpoch)) return
         if (desiredMode != RemoteMode.TOUCHPAD) return
         streamForContinuous(selectionId)?.submit(ContinuousSample.Pointer(dx, dy))
     }
 
-    fun touchpadClick(selectionId: Long) {
+    fun touchpadClick(
+        selectionId: Long,
+        modeEpoch: Long,
+    ) {
         requireTurn()
+        if (!isEpochCurrent(modeEpoch)) return
         if (desiredMode != RemoteMode.TOUCHPAD) return
         submitMouseClick(selectionId)
     }
@@ -591,15 +651,21 @@ internal class RcController(
         dx: Int,
         dy: Int,
         selectionId: Long,
+        modeEpoch: Long,
     ) {
         requireTurn()
+        if (!isEpochCurrent(modeEpoch)) return
         if (desiredMode != RemoteMode.WHEEL) return
         // The steering wheel drags the cursor opposite to the finger motion.
         streamForContinuous(selectionId)?.submit(ContinuousSample.Pointer(-dx, -dy))
     }
 
-    fun wheelClick(selectionId: Long) {
+    fun wheelClick(
+        selectionId: Long,
+        modeEpoch: Long,
+    ) {
         requireTurn()
+        if (!isEpochCurrent(modeEpoch)) return
         if (desiredMode != RemoteMode.WHEEL) return
         submitMouseClick(selectionId)
     }
@@ -608,8 +674,10 @@ internal class RcController(
         axes: GamepadAxes,
         release: Boolean,
         selectionId: Long,
+        modeEpoch: Long,
     ) {
         requireTurn()
+        if (!isEpochCurrent(modeEpoch)) return
         if (desiredMode != RemoteMode.JOYSTICK) return
         // Until CHANGETYPE [1] has been written on this IB session the TV is still in the
         // handshake's default type, so no 296 joystick frame may reach it yet.
@@ -630,8 +698,10 @@ internal class RcController(
             }
             return
         }
-        if (selectionId != currentSelectionId || !laneContext(selectionId).ibReady) return
-        when (val admission = writeIbBatch(selectionId, listOf(MOUSE_LEFT_DOWN, MOUSE_LEFT_UP))) {
+        if (selectionId != currentSelectionId) return
+        val context = laneContext(selectionId)
+        if (!context.ibReady) return
+        when (val admission = writeIbBatch(selectionId, context.ibSessionId, listOf(MOUSE_LEFT_DOWN, MOUSE_LEFT_UP))) {
             is IbBatchAdmission.Accepted -> settleIbWrite(admission.handle)
             IbBatchAdmission.Busy -> notify(BUSY_TEXT)
             IbBatchAdmission.Unavailable -> Unit
@@ -691,20 +761,28 @@ internal class RcController(
             }
     }
 
-    /** Sends one press event for [held]: an IB down, or one IDC click when IB cannot take the key. */
+    /**
+     * Sends one press event for [held]: an IB down, or one IDC click when IB cannot take the
+     * key. Keys pressed in joystick (gamepad) mode are gamepad keys: they are IB-only and
+     * never fall back to an IDC click when IB is unavailable.
+     */
     private fun dispatchKeyEvent(held: HeldKey) {
         val spec = KeySpec.of(held.key)
         val context = laneContext(held.selectionId)
         if (isIbUsable(spec, context)) {
             held.downSequence++
-            when (val admission = writeIbBatch(held.selectionId, listOf(keyCommand(spec, pressed = true)))) {
+            when (
+                val admission =
+                    writeIbBatch(held.selectionId, held.ibSessionId, listOf(keyCommand(spec, pressed = true)))
+            ) {
                 is IbBatchAdmission.Accepted -> settleKeyDown(held, admission.handle)
                 IbBatchAdmission.Busy -> notify(BUSY_TEXT)
                 IbBatchAdmission.Unavailable -> notify(UNAVAILABLE_TEXT)
             }
             return
         }
-        val canFallBackToIdc = spec.androidCode != 0 && context.idcReady
+        val isGamepadKey = desiredMode == RemoteMode.JOYSTICK
+        val canFallBackToIdc = !isGamepadKey && spec.androidCode != 0 && context.idcReady
         if (canFallBackToIdc) {
             dispatchIdcClick(held.selectionId, spec)
             return
@@ -730,10 +808,19 @@ internal class RcController(
         }
     }
 
-    /** Sends the release half of a held IB key once a written down is known to have landed. */
+    /**
+     * Sends the release half of a held IB key once a written down is known to have landed.
+     * The release is addressed with the press's own selection and IB session, and only while
+     * both are still current: a late release belonging to a replaced session is dropped
+     * instead of landing on the new session under the same selection.
+     */
     private fun sendKeyUp(held: HeldKey) {
+        if (held.selectionId != currentSelectionId || held.ibSessionId != currentIbSessionId) return
         val spec = KeySpec.of(held.key)
-        when (val admission = writeIbBatch(held.selectionId, listOf(keyCommand(spec, pressed = false)))) {
+        when (
+            val admission =
+                writeIbBatch(held.selectionId, held.ibSessionId, listOf(keyCommand(spec, pressed = false)))
+        ) {
             is IbBatchAdmission.Accepted -> settleIbWrite(admission.handle)
             IbBatchAdmission.Busy -> notify(BUSY_TEXT)
             IbBatchAdmission.Unavailable -> Unit
@@ -755,6 +842,13 @@ internal class RcController(
             control.turn {
                 requireTurn()
                 if (held.cancelled) return@turn
+                // A down admitted on a previous IB session may settle only after the same
+                // selection reconnected on a new one; its release must never be sent there.
+                val isHeldSessionCurrent =
+                    held.selectionId == currentSelectionId &&
+                        held.ibSessionId == currentIbSessionId &&
+                        handle.sessionId == currentIbSessionId
+                if (!isHeldSessionCurrent) return@turn
                 when (outcome) {
                     is IbTransport.WriteResult.Written -> {
                         when {
@@ -847,6 +941,8 @@ internal class RcController(
 
     private fun resetInternal() {
         cancelHeldKey()
+        bumpModeEpoch()
+        sessionHasNonNeutralAxes = false
         powerConfirmationPending = false
         desiredMode = RemoteMode.KEYPAD
         publishedMode = RemoteMode.KEYPAD

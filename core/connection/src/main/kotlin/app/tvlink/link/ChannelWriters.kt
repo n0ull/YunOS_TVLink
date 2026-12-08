@@ -47,18 +47,33 @@ class IbWriterHandle internal constructor(
 }
 
 /**
+ * Structured identity of a module kind: [name] and [category] stay separate fields, as the
+ * wire carries them. They are never joined into a `name:category` string for identity, so a
+ * bare name containing a colon ([ModuleKey] with an empty category) can never collide with a
+ * structured name/category pair.
+ */
+data class ModuleKey(
+    val name: String,
+    val category: String = "",
+)
+
+/**
  * Identity of one live IDC module instance. A module id alone is not an identity: the TV
  * reuses ids, so a replacement instance gets a new [instanceId] and writes addressed to an
- * older instance are refused. [name] is the normalized module key (`name:category` when the
- * broadcast carried a category, otherwise the bare name unchanged).
+ * older instance are refused. The module kind is the structured [key]; [name] and [category]
+ * are read-only projections of it for callers that only display or compare one field.
  */
 data class IdcModuleRef(
     val selectionId: Long,
     val idcSessionId: Long,
     val moduleId: Int,
     val instanceId: Long,
-    val name: String,
-)
+    val key: ModuleKey,
+) {
+    val name: String get() = key.name
+
+    val category: String get() = key.category
+}
 
 /**
  * One inbound IDC event, delivered to observers inside the application's control turn.
@@ -115,24 +130,37 @@ sealed interface IdcFrameAdmission {
 }
 
 /**
- * One admitted IDC frame write. [result] settles with the transport outcome; [revoke]
- * before the write keeps the frame off the wire; [release] is idempotent and returns the
- * module SYN claim when this write owned it but never wrote the SYN.
+ * The one admitted IDC frame write port, exposed by DeviceLink to its in-module consumers
+ * and to test doubles. [result] settles with the transport's three-state outcome
+ * (Written / NotWritten / Uncertain); [revoke] before the write keeps the frame off the
+ * wire and never disturbs a SYN another queued task still needs; [release] is idempotent.
+ * There is no second forwarding handle type: services consume this contract directly.
  */
-class IdcFrameWriterHandle internal constructor(
-    val result: Deferred<IdcTransport.WriteResult>,
+interface IdcFrameWriterHandle {
+    val result: Deferred<IdcTransport.WriteResult>
+    val selectionId: Long
+    val idcSessionId: Long
+
+    fun revoke()
+
+    fun release()
+}
+
+/** DeviceLink's own [IdcFrameWriterHandle]; the transport settles [result] and frees its slot. */
+internal class DeviceIdcFrameWriterHandle internal constructor(
+    override val result: Deferred<IdcTransport.WriteResult>,
     private val revoked: AtomicBoolean,
-    val selectionId: Long,
-    val idcSessionId: Long,
-    private val onRelease: () -> Unit,
-) {
+    override val selectionId: Long,
+    override val idcSessionId: Long,
+    private val onRelease: () -> Unit = {},
+) : IdcFrameWriterHandle {
     private val released = AtomicBoolean()
 
-    fun revoke() {
+    override fun revoke() {
         revoked.set(true)
     }
 
-    fun release() {
+    override fun release() {
         if (released.compareAndSet(false, true)) onRelease()
     }
 }

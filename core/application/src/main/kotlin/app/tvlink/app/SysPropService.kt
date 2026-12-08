@@ -1,6 +1,8 @@
 package app.tvlink.app
 
 import app.tvlink.link.ControlAccess
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.MonotonicClock
@@ -34,7 +36,7 @@ internal class SysPropService(
         idcSessionId: Long,
         packetId: Int,
         body: ByteArray,
-    ) -> PendingIdcAdmission,
+    ) -> IdcFrameAdmission,
     private val notify: (text: String) -> Unit,
     private val onStateChanged: () -> Unit = {},
 ) {
@@ -43,7 +45,7 @@ internal class SysPropService(
         val idcSessionId: Long,
         val wireId: Int,
         val key: String,
-        val handle: PendingIdcWrite,
+        val handle: IdcFrameWriterHandle,
         val reply: CompletableDeferred<String> = CompletableDeferred(),
     ) {
         var job: Job? = null
@@ -52,6 +54,10 @@ internal class SysPropService(
     private val subscription = observeInbound { event -> onInbound(event) }
 
     var result: PropertyResult? = null
+        private set
+
+    /** Inline validation error for the settings card; set only by a locally rejected key. */
+    var errorText: String? = null
         private set
 
     private var trackedSelectionId = 0L
@@ -68,8 +74,15 @@ internal class SysPropService(
         requireTurn()
         if (isClosed) return
         if (!key.isValidKey()) {
+            // Inline error in the card itself, in addition to the transient notice.
+            errorText = INVALID_KEY_TEXT
+            onStateChanged()
             notify(INVALID_KEY_TEXT)
             return
+        }
+        if (errorText != null) {
+            errorText = null
+            onStateChanged()
         }
         if (selectionId != trackedSelectionId || !isConnected || trackedIdcSessionId == 0L) {
             notify(UNAVAILABLE_TEXT)
@@ -89,11 +102,11 @@ internal class SysPropService(
             writeFrame(trackedSelectionId, trackedIdcSessionId, IdcConst.ID_CMD_SYSPROP_REQ, body)
         val handle =
             when (admission) {
-                is PendingIdcAdmission.Accepted -> {
+                is IdcFrameAdmission.Accepted -> {
                     admission.handle
                 }
 
-                PendingIdcAdmission.Unavailable -> {
+                IdcFrameAdmission.Unavailable -> {
                     notify(UNAVAILABLE_TEXT)
                     return
                 }
@@ -119,8 +132,9 @@ internal class SysPropService(
         isConnected = connected
         if (isIdentityChanged || (wasConnected && !connected)) {
             cancelPending()
-            if (result != null) {
+            if (result != null || errorText != null) {
                 result = null
+                errorText = null
                 onStateChanged()
             }
         }
@@ -131,6 +145,7 @@ internal class SysPropService(
         isClosed = true
         cancelPending()
         result = null
+        errorText = null
         subscription.close()
         onStateChanged()
     }

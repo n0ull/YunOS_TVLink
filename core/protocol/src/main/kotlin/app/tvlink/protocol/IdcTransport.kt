@@ -56,6 +56,13 @@ class IdcTransport internal constructor(
         monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     ) : this(host, port, onFrame, onStopped, monotonicMillis, HEARTBEAT_INTERVAL_MS)
 
+    /**
+     * Settlement of one write, in three states: [Written] is certain to have reached the
+     * wire, [NotWritten] is certain never to have been written (revoked before the write,
+     * queue full, oversized here, or the session already closed), and [Uncertain] covers a
+     * write that failed or timed out while it may already be on the wire. An [Uncertain]
+     * outcome must never be replayed automatically.
+     */
     sealed interface WriteResult {
         data class Written(
             val completedAtMillis: Long,
@@ -65,9 +72,22 @@ class IdcTransport internal constructor(
             val reason: String,
         ) : WriteResult
 
-        data class Failed(
+        data class Uncertain(
             val reason: String,
         ) : WriteResult
+    }
+
+    /**
+     * SYN state of one module instance, owned by DeviceLink and consulted by the single
+     * writer thread at execution time. [isWritten] flips only after this transport has
+     * actually written the instance's VConnSyn, so a task revoked before writing leaves it
+     * false for the next queued task to compensate, while a task whose SYN write already
+     * started can never cause a second SYN.
+     */
+    class ModuleSynState {
+        @Volatile
+        var isWritten: Boolean = false
+            internal set
     }
 
     private class WriteTask(
@@ -78,7 +98,7 @@ class IdcTransport internal constructor(
         private val settled = AtomicBoolean()
 
         override fun run() {
-            var outcome: WriteResult = WriteResult.Failed("Stopped")
+            var outcome: WriteResult = WriteResult.Uncertain("Stopped")
             try {
                 outcome = write()
             } finally {
@@ -201,23 +221,95 @@ class IdcTransport internal constructor(
         permission: () -> Boolean = { true },
     ): CompletableDeferred<WriteResult> = enqueueFrames(listOf(PendingFrame(packetId, body)), management, permission)
 
+    /** VConn packet ids that only the module-write path may emit; the generic command path refuses them. */
+    fun isVConnPacket(packetId: Int): Boolean =
+        packetId == IdcConst.ID_VCONN_SYN || packetId == IdcConst.ID_VCONN_DATA || packetId == IdcConst.ID_VCONN_FIN
+
     /**
-     * Queues several frames as one FIFO task so a module SYN and its first data frame stay
-     * adjacent. [permission] is re-checked before every frame; [onFrameWritten] runs on the
-     * writer thread after the frame at that index was actually written. One ordinary quota
-     * slot covers the whole task, released when the task settles or is discarded.
+     * Queues several frames as one FIFO task. [permission] is re-checked before every frame.
+     * One ordinary quota slot covers the whole task, released when the task settles or is
+     * discarded. VConn packet ids are refused here: they must go through [enqueueModuleData],
+     * which owns the SYN edge, never the generic command entry.
      */
     fun enqueueFrames(
         frames: List<PendingFrame>,
         management: Boolean = false,
         permission: () -> Boolean = { true },
-        onFrameWritten: (index: Int) -> Unit = {},
+    ): CompletableDeferred<WriteResult> {
+        if (frames.any { isVConnPacket(it.packetId) }) {
+            return CompletableDeferred(WriteResult.NotWritten("VConnModuleOnly"))
+        }
+        if (frames.isEmpty()) {
+            return CompletableDeferred(WriteResult.NotWritten("EmptyWrite"))
+        }
+        val payloads = frames.map { it.packetId to it.body.copyOf() }
+        return enqueueTask(management) task@{
+            var outcome: WriteResult = WriteResult.Written(monotonicMillis())
+            var index = 0
+            while (index < payloads.size && outcome is WriteResult.Written) {
+                val frame = payloads[index]
+                outcome =
+                    if (permission()) {
+                        writeFrame(frame.first, frame.second)
+                    } else if (index == 0) {
+                        WriteResult.NotWritten("Revoked")
+                    } else {
+                        WriteResult.Uncertain("RevokedAfterPartialWrite")
+                    }
+                index++
+            }
+            outcome
+        }
+    }
+
+    /**
+     * Queues one module payload as a single FIFO task whose SYN edge is settled at execution
+     * time, on the writer thread. Permission is checked first: a task revoked before it runs
+     * writes zero frames and leaves [synState] untouched, so the next queued task for the same
+     * instance still sends the SYN when its own turn comes. When permission holds and the SYN
+     * has not been written yet, the SYN is written first and [synState] flips only after that
+     * write lands; a revocation landing after the SYN but before the data leaves the payload
+     * [WriteResult.NotWritten] while the SYN stays consumed, so no later task repeats it.
+     */
+    fun enqueueModuleData(
+        moduleId: Int,
+        payload: ByteArray,
+        permission: () -> Boolean = { true },
+        synState: ModuleSynState,
+    ): CompletableDeferred<WriteResult> {
+        val payloadCopy = payload.copyOf()
+        val synBody = IdcCodec.encodeVConnSynBody(moduleId)
+        val dataBody = IdcCodec.encodeVConnDataBody(moduleId, payloadCopy)
+        return enqueueTask(management = false) {
+            if (!permission()) {
+                WriteResult.NotWritten("Revoked")
+            } else {
+                var outcome: WriteResult = WriteResult.Written(monotonicMillis())
+                if (!synState.isWritten) {
+                    outcome = writeFrame(IdcConst.ID_VCONN_SYN, synBody)
+                    if (outcome is WriteResult.Written) {
+                        synState.isWritten = true
+                    }
+                }
+                if (outcome is WriteResult.Written) {
+                    outcome =
+                        if (permission()) {
+                            writeFrame(IdcConst.ID_VCONN_DATA, dataBody)
+                        } else {
+                            WriteResult.NotWritten("Revoked")
+                        }
+                }
+                outcome
+            }
+        }
+    }
+
+    /** Queues one FIFO task on the writer thread; quota and lifecycle refusals settle as NotWritten. */
+    private fun enqueueTask(
+        management: Boolean,
+        write: () -> WriteResult,
     ): CompletableDeferred<WriteResult> {
         val result = CompletableDeferred<WriteResult>()
-        if (frames.isEmpty()) {
-            result.complete(WriteResult.NotWritten("EmptyWrite"))
-            return result
-        }
         val slots = if (management) managementWrites else ordinaryWrites
         val sendExecutor =
             synchronized(lifecycleLock) {
@@ -230,25 +322,18 @@ class IdcTransport internal constructor(
             result.complete(WriteResult.NotWritten("QueueFull"))
             return result
         }
-        val payloads = frames.map { it.packetId to it.body.copyOf() }
         val task =
-            WriteTask(result, { slots.release() }) {
-                var outcome: WriteResult = WriteResult.Written(monotonicMillis())
-                var index = 0
-                while (index < payloads.size && outcome is WriteResult.Written) {
-                    val frame = payloads[index]
-                    outcome =
-                        if (result.isCancelled || !permission()) {
-                            WriteResult.NotWritten("Revoked")
-                        } else {
-                            writeFrame(frame.first, frame.second).also { written ->
-                                if (written is WriteResult.Written) onFrameWritten(index)
-                            }
-                        }
-                    index++
-                }
-                outcome
-            }
+            WriteTask(
+                result,
+                { slots.release() },
+                {
+                    if (result.isCancelled) {
+                        WriteResult.NotWritten("Revoked")
+                    } else {
+                        write()
+                    }
+                },
+            )
         try {
             sendExecutor.execute(task)
         } catch (_: RejectedExecutionException) {
@@ -304,8 +389,9 @@ class IdcTransport internal constructor(
             }
             WriteResult.Written(monotonicMillis())
         } catch (error: Exception) {
+            // The frame may already be partly on the wire; the caller must not replay it.
             close()
-            WriteResult.Failed(error.javaClass.simpleName)
+            WriteResult.Uncertain(error.javaClass.simpleName)
         }
     }
 

@@ -64,6 +64,7 @@ import app.tvlink.app.ChannelView
 import app.tvlink.app.GamepadAxes
 import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
+import app.tvlink.app.PropertyView
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
@@ -169,7 +170,7 @@ private fun ConnectedScreen(
                     }
                 }
             }
-            SystemPropertyCard(app = app, property = snapshot.property)
+            SystemPropertyCard(app = app, propertyView = snapshot.propertyView)
         } else {
             Button(
                 onClick = { app.openMore(MorePage.SETTINGS) },
@@ -215,10 +216,29 @@ private fun RemotePanels(
     var isTextCommandShown by remember { mutableStateOf(false) }
     RemoteModeSwitcher(mode = snapshot.remote.mode, app = app)
     when (snapshot.remote.mode) {
-        RemoteMode.KEYPAD -> KeypadPanel(app)
-        RemoteMode.TOUCHPAD -> TouchpadPanel(app = app, pointerEnabled = snapshot.remote.pointerEnabled)
-        RemoteMode.JOYSTICK -> JoystickPanel(app)
-        RemoteMode.WHEEL -> WheelPanel(app = app, pointerEnabled = snapshot.remote.pointerEnabled)
+        RemoteMode.KEYPAD -> {
+            KeypadPanel(app)
+        }
+
+        RemoteMode.TOUCHPAD -> {
+            TouchpadPanel(
+                app = app,
+                pointerEnabled = snapshot.remote.pointerEnabled,
+                modeEpoch = snapshot.remote.modeEpoch,
+            )
+        }
+
+        RemoteMode.JOYSTICK -> {
+            JoystickPanel(app = app, modeEpoch = snapshot.remote.modeEpoch)
+        }
+
+        RemoteMode.WHEEL -> {
+            WheelPanel(
+                app = app,
+                pointerEnabled = snapshot.remote.pointerEnabled,
+                modeEpoch = snapshot.remote.modeEpoch,
+            )
+        }
     }
     Button(
         onClick = { isTextCommandShown = true },
@@ -309,6 +329,7 @@ private fun ModeButton(
 private fun TouchpadPanel(
     app: TvLinkApp,
     pointerEnabled: Boolean,
+    modeEpoch: Long,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Box(
@@ -317,16 +338,18 @@ private fun TouchpadPanel(
                     .fillMaxWidth()
                     .height(170.dp)
                     .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-                    .pointerInput(pointerEnabled) {
+                    // modeEpoch is the gesture key: a generation change cancels the gesture
+                    // in flight, and every sample is sent with the epoch it was captured under.
+                    .pointerInput(pointerEnabled, modeEpoch) {
                         if (pointerEnabled) {
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
-                                app.touchpadMove(dragAmount.x.toInt(), dragAmount.y.toInt())
+                                app.touchpadMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
                             }
                         }
-                    }.pointerInput(pointerEnabled) {
+                    }.pointerInput(pointerEnabled, modeEpoch) {
                         if (pointerEnabled) {
-                            detectTapGestures(onTap = { app.touchpadClick() })
+                            detectTapGestures(onTap = { app.touchpadClick(modeEpoch) })
                         }
                     },
             contentAlignment = Alignment.Center,
@@ -343,6 +366,7 @@ private fun TouchpadPanel(
 private fun WheelPanel(
     app: TvLinkApp,
     pointerEnabled: Boolean,
+    modeEpoch: Long,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Box(
@@ -351,16 +375,16 @@ private fun WheelPanel(
                     .fillMaxWidth()
                     .height(170.dp)
                     .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-                    .pointerInput(pointerEnabled) {
+                    .pointerInput(pointerEnabled, modeEpoch) {
                         if (pointerEnabled) {
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
-                                app.wheelMove(dragAmount.x.toInt(), dragAmount.y.toInt())
+                                app.wheelMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
                             }
                         }
-                    }.pointerInput(pointerEnabled) {
+                    }.pointerInput(pointerEnabled, modeEpoch) {
                         if (pointerEnabled) {
-                            detectTapGestures(onTap = { app.wheelClick() })
+                            detectTapGestures(onTap = { app.wheelClick(modeEpoch) })
                         }
                     },
             contentAlignment = Alignment.Center,
@@ -395,16 +419,20 @@ private fun DPadCluster(app: TvLinkApp) {
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming", "LongMethod") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun JoystickPanel(app: TvLinkApp) {
-    var leftX by remember { mutableStateOf(0f) }
-    var leftY by remember { mutableStateOf(0f) }
-    var rightX by remember { mutableStateOf(0f) }
-    var rightY by remember { mutableStateOf(0f) }
+private fun JoystickPanel(
+    app: TvLinkApp,
+    modeEpoch: Long,
+) {
+    var leftX by remember(modeEpoch) { mutableStateOf(0f) }
+    var leftY by remember(modeEpoch) { mutableStateOf(0f) }
+    var rightX by remember(modeEpoch) { mutableStateOf(0f) }
+    var rightY by remember(modeEpoch) { mutableStateOf(0f) }
 
     fun emitAxes(release: Boolean) {
         app.joystick(
             GamepadAxes(leftX = leftX, leftY = leftY, rightX = rightX, rightY = rightY),
             release = release,
+            modeEpoch = modeEpoch,
         )
     }
 
@@ -426,6 +454,7 @@ private fun JoystickPanel(app: TvLinkApp) {
         Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
             StickArea(
                 label = "左摇杆",
+                modeEpoch = modeEpoch,
                 onValue = { x, y ->
                     leftX = x
                     leftY = y
@@ -440,6 +469,7 @@ private fun JoystickPanel(app: TvLinkApp) {
             Spacer(modifier = Modifier.width(16.dp))
             StickArea(
                 label = "右摇杆",
+                modeEpoch = modeEpoch,
                 onValue = { x, y ->
                     rightX = x
                     rightY = y
@@ -452,6 +482,8 @@ private fun JoystickPanel(app: TvLinkApp) {
                 },
             )
         }
+        // The gamepad cross rows below are gamepad keys, not the generic remote direction
+        // cluster: in joystick mode Remote routes them IB-only and never to an IDC click.
         Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
             KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.weight(1f))
             Spacer(modifier = Modifier.width(12.dp))
@@ -484,10 +516,13 @@ private fun JoystickPanel(app: TvLinkApp) {
 @Composable
 private fun StickArea(
     label: String,
+    modeEpoch: Long,
     onValue: (x: Float, y: Float) -> Unit,
     onRelease: () -> Unit,
 ) {
-    var offset by remember(label) { mutableStateOf(Offset.Zero) }
+    // A new generation resets the stick: the drag in flight is cancelled and its release
+    // is never sent under the old epoch.
+    var offset by remember(label, modeEpoch) { mutableStateOf(Offset.Zero) }
     val currentOffset by rememberUpdatedState(offset)
     val currentOnValue by rememberUpdatedState(onValue)
     val currentOnRelease by rememberUpdatedState(onRelease)
@@ -498,7 +533,7 @@ private fun StickArea(
                 Modifier
                     .fillMaxSize()
                     .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
-                    .pointerInput(label, radiusPx) {
+                    .pointerInput(label, radiusPx, modeEpoch) {
                         detectDragGestures(
                             onDragEnd = {
                                 offset = Offset.Zero
@@ -841,9 +876,10 @@ private fun ScreenshotProgress(
 @Composable
 private fun SystemPropertyCard(
     app: TvLinkApp,
-    property: PropertyResult?,
+    propertyView: PropertyView,
 ) {
     var key by remember { mutableStateOf("") }
+    val property = propertyView.result
     Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text("系统属性")
@@ -853,12 +889,21 @@ private fun SystemPropertyCard(
                     onValueChange = { key = it },
                     label = { Text("属性键，如 ro.product.model") },
                     singleLine = true,
+                    isError = propertyView.errorText != null,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Button(onClick = { app.queryProperty(key) }) {
                     Text("查询")
                 }
+            }
+            // A locally rejected key is reported here in the card, not only via Snackbar.
+            propertyView.errorText?.let { errorText ->
+                Text(
+                    text = errorText,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
             }
             when (property) {
                 is PropertyResult.Value -> {

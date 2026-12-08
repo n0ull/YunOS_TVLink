@@ -1,9 +1,12 @@
 package app.tvlink.app
 
 import app.tvlink.link.ControlAccess
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.IdcModuleRef
+import app.tvlink.link.ModuleKey
 import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IdcConst
 import app.tvlink.protocol.IdcTransport
@@ -22,9 +25,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * recognition happen here; the text is forwarded as-is.
  *
  * A command that does not finish within 5 seconds still gets one best-effort
- * `record_stop` when the session was started but the stop frame never went out, so the
- * TV's listening card cannot stick. The outcome is reported to the user as written,
- * unconfirmed, or not submitted; a retired session or module suppresses the report.
+ * `record_stop` only when the start frame certainly went out and the stop frame certainly
+ * never did, so the TV's listening card cannot stick; a stop that may already be on the
+ * wire is never replayed. The outcome is reported to the user as written, unconfirmed, or
+ * not submitted; a retired session or module suppresses the report.
  * Downstream module payloads are discarded on arrival (their inbound quota slot is
  * returned by DeviceLink right after this delivery).
  */
@@ -35,20 +39,21 @@ internal class AsrTextService(
     private val requireTurn: () -> Unit,
     observeInbound: (IdcInboundObserver) -> AutoCloseable,
     private val writeModule: (
-        selectionId: Long,
-        idcSessionId: Long,
         module: IdcModuleRef,
         payload: ByteArray,
-    ) -> PendingIdcAdmission,
+    ) -> IdcFrameAdmission,
     private val notify: (text: String) -> Unit,
 ) {
+    /** Three-state settlement of one frame write: certain written, certain not, or maybe on the wire. */
+    private enum class FrameOutcome { WRITTEN, NOT_WRITTEN, UNCERTAIN }
+
     private class Operation(
         val module: IdcModuleRef,
     ) {
         var job: Job? = null
 
         @Volatile
-        var currentHandle: PendingIdcWrite? = null
+        var currentHandle: IdcFrameWriterHandle? = null
 
         @Volatile
         var isCancelled: Boolean = false
@@ -132,7 +137,11 @@ internal class AsrTextService(
         if (event.selectionId != trackedSelectionId || event.idcSessionId != trackedIdcSessionId) return
         when (event) {
             is IdcInboundEvent.ModuleOnline -> {
-                if (event.module.name == MODULE_NAME) module = event.module
+                // Structured key first; the bare `name:category` broadcast (empty category)
+                // names the same module on firmware that never splits it into JSON fields.
+                if (event.module.key == MODULE_KEY || event.module.key == BARE_MODULE_KEY) {
+                    module = event.module
+                }
             }
 
             is IdcInboundEvent.ModuleOffline -> {
@@ -178,10 +187,12 @@ internal class AsrTextService(
 
     /**
      * The full frame sequence within [deadlineMillis]. True only when every frame was
-     * written. Whenever the session was started but its stop frame definitively never
-     * went out (failed or timed-out streaming write, a gap crossing the deadline, or
-     * the final stop itself revoked on timeout), one bounded compensating stop is
-     * attempted and the result stays unconfirmed.
+     * written. One bounded compensating `record_stop` is attempted only when the start frame
+     * is certain to have been written and the stop frame is certain never to have gone out:
+     * a failed streaming write, a gap crossing the deadline, a stop that never got attempted,
+     * or a final stop revoked before its write. A final stop whose outcome is uncertain (it
+     * entered the native write and timed out or failed mid-write, so it may be on the wire)
+     * is never replayed; the session is reported unconfirmed instead.
      */
     private suspend fun runSession(
         operation: Operation,
@@ -189,9 +200,9 @@ internal class AsrTextService(
         deadlineMillis: Long,
     ): Boolean {
         val startPayload = simpleJson("record_start").toByteArray(Charsets.UTF_8)
-        if (!writeOnce(operation, startPayload, deadlineMillis)) return false
+        if (writeOnce(operation, startPayload, deadlineMillis) != FrameOutcome.WRITTEN) return false
         clock.sleep(SESSION_GAP_MS)
-        if (!writeOnce(operation, streamingPayload, deadlineMillis)) {
+        if (writeOnce(operation, streamingPayload, deadlineMillis) != FrameOutcome.WRITTEN) {
             compensateStop(operation)
             return false
         }
@@ -201,9 +212,9 @@ internal class AsrTextService(
             compensateStop(operation)
             return false
         }
-        val isSubmitted = writeOnce(operation, stopPayload, deadlineMillis)
-        if (!isSubmitted) compensateStop(operation)
-        return isSubmitted
+        val stopOutcome = writeOnce(operation, stopPayload, deadlineMillis)
+        if (stopOutcome == FrameOutcome.NOT_WRITTEN) compensateStop(operation)
+        return stopOutcome == FrameOutcome.WRITTEN
     }
 
     /** Best-effort closing stop with its own bounded wait; skipped for a cancelled operation. */
@@ -217,35 +228,40 @@ internal class AsrTextService(
     private fun compensationDeadlineMillis(): Long = clock.nowMillis() + COMPENSATION_TIMEOUT_MS
 
     /**
-     * Writes one payload and awaits its settlement within [deadlineMillis]; a timeout
-     * revokes the queued frame so it definitively never reaches the wire at that point.
-     * A cancelled operation writes nothing.
+     * Writes one payload and awaits its settlement within [deadlineMillis] as a three-state
+     * outcome. On timeout the queued frame is revoked and its definitive settlement is given
+     * a short bounded chance to land: a frame revoked before its write settles NotWritten, a
+     * frame already in its native write settles Written or Uncertain, and a frame that still
+     * has not settled is Uncertain (it may be on the wire and must not be replayed). A
+     * cancelled operation writes nothing.
      */
     private suspend fun writeOnce(
         operation: Operation,
         payload: ByteArray,
         deadlineMillis: Long,
-    ): Boolean {
-        if (operation.isCancelled) return false
+    ): FrameOutcome {
+        if (operation.isCancelled) return FrameOutcome.NOT_WRITTEN
         val timeoutMillis = deadlineMillis - clock.nowMillis()
-        if (timeoutMillis <= 0) return false
-        val admission =
-            writeModule(
-                operation.module.selectionId,
-                operation.module.idcSessionId,
-                operation.module,
-                payload,
-            )
+        if (timeoutMillis <= 0) return FrameOutcome.NOT_WRITTEN
+        val admission = writeModule(operation.module, payload)
         val handle =
             when (admission) {
-                is PendingIdcAdmission.Accepted -> admission.handle
-                PendingIdcAdmission.Unavailable -> return false
+                is IdcFrameAdmission.Accepted -> admission.handle
+                IdcFrameAdmission.Unavailable -> return FrameOutcome.NOT_WRITTEN
             }
         operation.currentHandle = handle
         try {
-            val outcome = withTimeoutOrNull(timeoutMillis) { handle.result.await() }
-            if (outcome == null) handle.revoke()
-            return outcome is IdcTransport.WriteResult.Written
+            val outcome =
+                withTimeoutOrNull(timeoutMillis) { handle.result.await() } ?: run {
+                    handle.revoke()
+                    withTimeoutOrNull(SETTLE_GRACE_MS) { handle.result.await() }
+                        ?: return FrameOutcome.UNCERTAIN
+                }
+            return when (outcome) {
+                is IdcTransport.WriteResult.Written -> FrameOutcome.WRITTEN
+                is IdcTransport.WriteResult.NotWritten -> FrameOutcome.NOT_WRITTEN
+                is IdcTransport.WriteResult.Uncertain -> FrameOutcome.UNCERTAIN
+            }
         } catch (error: CancellationException) {
             handle.revoke()
             throw error
@@ -257,9 +273,17 @@ internal class AsrTextService(
 
     companion object {
         const val MODULE_NAME = "com.yunos.tv.asr:etao"
+
+        /** Structured module key for the ASR module as split on the wire. */
+        val MODULE_KEY = ModuleKey(name = "com.yunos.tv.asr", category = "etao")
+
+        /** The same module when a broadcast carries the bare `name:category` string unsplit. */
+        val BARE_MODULE_KEY = ModuleKey(name = MODULE_NAME, category = "")
+
         private const val SESSION_GAP_MS = 150L
         private const val SESSION_TIMEOUT_MS = 5_000L
         private const val COMPENSATION_TIMEOUT_MS = 1_000L
+        private const val SETTLE_GRACE_MS = 1_000L
         private const val INVALID_TEXT = "语音指令为空或过长"
         private const val UNAVAILABLE_TEXT = "当前电视的语音模块不可用"
         private const val BUSY_TEXT = "上一条语音指令仍在发送"

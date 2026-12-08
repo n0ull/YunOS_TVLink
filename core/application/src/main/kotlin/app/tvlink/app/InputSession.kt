@@ -89,7 +89,7 @@ internal class InputSession(
     private val requireTurn: () -> Unit,
     val selectionId: Long,
     val sessionId: Long,
-    private val writeIb: (selectionId: Long, commands: List<IbCommand>) -> IbBatchAdmission,
+    private val writeIb: (selectionId: Long, ibSessionId: Long, commands: List<IbCommand>) -> IbBatchAdmission,
     private val isSessionCurrent: () -> Boolean,
     private val onStopped: (InputSession, InputSettlement) -> Unit,
 ) {
@@ -259,7 +259,7 @@ internal class InputSession(
     }
 
     private fun startWrite(write: DrainWrite) {
-        when (val admission = writeIb(selectionId, write.commands)) {
+        when (val admission = writeIb(selectionId, sessionId, write.commands)) {
             IbBatchAdmission.Busy -> {
                 settleOutcome(write, queueFullOutcome())
             }
@@ -448,16 +448,40 @@ internal class InputSession(
     private fun gamepadWrite(
         axes: GamepadAxes,
         role: Role,
-    ): DrainWrite =
-        DrainWrite(
+    ): DrainWrite {
+        // The 0.10 stick deadband is a Remote input semantic: magnitudes inside it are
+        // neutral here, before the pure wire quantization in IbCodec ever sees them.
+        val effective = axes.withDeadband()
+        return DrainWrite(
             commands =
                 listOf(
-                    IbCodec.joystickCommand(axes.leftX, axes.leftY, axes.rightX, axes.rightY),
+                    IbCodec.joystickCommand(
+                        effective.leftX,
+                        effective.leftY,
+                        effective.rightX,
+                        effective.rightY,
+                    ),
                 ),
             role = role,
             hasNonNeutralAxesAfterWrite =
-                !IbCodec.areAxesNeutral(axes.leftX, axes.leftY, axes.rightX, axes.rightY),
+                !IbCodec.areAxesNeutral(
+                    effective.leftX,
+                    effective.leftY,
+                    effective.rightX,
+                    effective.rightY,
+                ),
         )
+    }
+
+    private fun GamepadAxes.withDeadband(): GamepadAxes =
+        GamepadAxes(
+            leftX = leftX.deadbanded(),
+            leftY = leftY.deadbanded(),
+            rightX = rightX.deadbanded(),
+            rightY = rightY.deadbanded(),
+        )
+
+    private fun Float.deadbanded(): Float = if (kotlin.math.abs(this) < GAMEPAD_DEADBAND) 0f else this
 
     private fun merge(
         old: ContinuousSample?,
@@ -486,6 +510,9 @@ internal class InputSession(
     private companion object {
         const val CAPACITY = 64
         const val WRITE_TIMEOUT_MILLIS = 3_000L
+
+        /** Stick deadband of the Remote input semantic; IbCodec stays a pure wire mapping. */
+        const val GAMEPAD_DEADBAND = 0.10f
     }
 }
 

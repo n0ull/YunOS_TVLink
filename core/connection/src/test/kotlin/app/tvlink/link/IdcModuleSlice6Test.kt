@@ -48,7 +48,7 @@ class IdcModuleSlice6Test {
                 tv.sendModuleAvailability(7, "com.yunos.tv.asr:etao", online = true)
                 awaitCondition { observer.online(7).size == 1 }
                 val firstRef = observer.online(7).single().module
-                assertEquals("com.yunos.tv.asr:etao", firstRef.name)
+                assertEquals(ModuleKey("com.yunos.tv.asr:etao", ""), firstRef.key)
 
                 tv.sendModuleAvailability(7, "com.yunos.tv.asr:etao", online = true)
                 Thread.sleep(300)
@@ -93,14 +93,14 @@ class IdcModuleSlice6Test {
 
                 val first =
                     assertIs<IdcFrameAdmission.Accepted>(
-                        selection.writeIdcModule(state.selectionId, state.idcSessionId, ref, "one".toByteArray()),
+                        selection.writeIdcModule(ref, "one".toByteArray()),
                     )
                 awaitCondition { tv.frames().count { it.packetId == IdcConst.ID_VCONN_DATA } == 1 }
                 awaitWritten(first.handle)
 
                 val second =
                     assertIs<IdcFrameAdmission.Accepted>(
-                        selection.writeIdcModule(state.selectionId, state.idcSessionId, ref, "two".toByteArray()),
+                        selection.writeIdcModule(ref, "two".toByteArray()),
                     )
                 awaitCondition { tv.frames().count { it.packetId == IdcConst.ID_VCONN_DATA } == 2 }
                 awaitWritten(second.handle)
@@ -120,7 +120,7 @@ class IdcModuleSlice6Test {
                 }
                 assertEquals(
                     IdcFrameAdmission.Unavailable,
-                    selection.writeIdcModule(state.selectionId, state.idcSessionId, ref, "three".toByteArray()),
+                    selection.writeIdcModule(ref, "three".toByteArray()),
                 )
             } finally {
                 subscription.close()
@@ -145,8 +145,6 @@ class IdcModuleSlice6Test {
                 val admission =
                     assertIs<IdcFrameAdmission.Accepted>(
                         selection.writeIdcModule(
-                            state.selectionId,
-                            state.idcSessionId,
                             ref,
                             ByteArray(IdcConst.MAX_VCONN_PAYLOAD_BYTES + 1),
                         ),
@@ -293,6 +291,42 @@ class IdcModuleSlice6Test {
                 }
                 tv.sendModuleAvailability(65, "mod.65", online = true)
                 awaitCondition { selection.state.phase != LanePhase.CONNECTED }
+            } finally {
+                subscription.close()
+                selection.close()
+            }
+        }
+    }
+
+    @Test
+    fun structuredModuleKeysNeverCollideWithBareColonNames() {
+        // The identity is the pair, never a joined string: a bare name containing a colon
+        // is a different module kind from the name/category pair it spells when joined.
+        assertEquals(ModuleKey("a:b", ""), ModuleKey(name = "a:b", category = ""))
+        assertTrue(ModuleKey("a:b", "") != ModuleKey("a", "b"))
+        assertTrue(ModuleKey("com.yunos.tv.asr", "etao") != ModuleKey("com.yunos.tv.asr:etao", ""))
+    }
+
+    @Test
+    fun genericCommandEntryRefusesVConnPacketIds() {
+        LoopbackTv().use { tv ->
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val observer = RecordingObserver()
+            val subscription = selection.observeIdcInbound(observer)
+            try {
+                selectConnected(selection, tv)
+                val state = selection.state
+                // VConn traffic must enter through the module path, which owns the SYN edge;
+                // the generic command entry refuses every VConn packet id synchronously.
+                for (packetId in listOf(IdcConst.ID_VCONN_SYN, IdcConst.ID_VCONN_DATA, IdcConst.ID_VCONN_FIN)) {
+                    assertEquals(
+                        IdcFrameAdmission.Unavailable,
+                        selection.writeIdcFrame(state.selectionId, state.idcSessionId, packetId, byteArrayOf(1)),
+                        "packetId $packetId must be refused by the generic entry",
+                    )
+                }
+                Thread.sleep(200)
+                assertTrue(tv.frames().isEmpty(), "a refused VConn frame reached the wire: ${tv.frames()}")
             } finally {
                 subscription.close()
                 selection.close()

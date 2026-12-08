@@ -157,15 +157,19 @@ class DeviceSelection internal constructor(
         var report: CloseReport? = null
     }
 
-    /** One live module instance on an IDC session; [isSynWritten] flips only after the SYN lands. */
+    /**
+     * One live module instance on an IDC session. Its [synState] is consulted and flipped by
+     * Protocol's single writer thread at execution time, never claimed at enqueue time, so a
+     * write revoked before it runs cannot consume the SYN and a write already sending it
+     * cannot cause a duplicate.
+     */
     private class ModuleInstance(
         val ref: IdcModuleRef,
     ) {
         @Volatile
         var isRevoked: Boolean = false
 
-        var isSynWritten: Boolean = false
-        var synClaimToken: Any? = null
+        val synState = IdcTransport.ModuleSynState()
     }
 
     private sealed interface InboundBuild {
@@ -299,16 +303,22 @@ class DeviceSelection internal constructor(
         }
 
     /**
-     * Admits one IB batch on the current IB session. The batch permission is evaluated at
-     * write time from volatile session state, so a revocation landing while the batch waits
-     * in the transport queue still keeps it off the wire.
+     * Admits one IB batch on the exact IB session the caller observed. Both identities are
+     * checked explicitly: a batch addressed to a replaced session under the same selection
+     * is refused here instead of silently landing on the new session. The batch permission
+     * is evaluated at write time from volatile session state, so a revocation landing while
+     * the batch waits in the transport queue still keeps it off the wire.
      */
     fun writeIb(
         selectionId: Long,
+        ibSessionId: Long,
         commands: List<IbCommand>,
     ): IbWriteAdmission =
         synchronized(lock) {
-            val session = (ib.current as? Session.Ib)?.takeIf { state.ibPhase == LanePhase.CONNECTED }
+            val session =
+                (ib.current as? Session.Ib)?.takeIf {
+                    state.ibPhase == LanePhase.CONNECTED && it.sessionId == ibSessionId
+                }
             val transport = session?.transport?.takeIf { it.isOpen }
             val isSelectionCurrent = !isClosed && selectionCounter == selectionId && state.target != null
             if (!isSelectionCurrent || session == null || transport == null) {
@@ -366,6 +376,8 @@ class DeviceSelection internal constructor(
     /**
      * Admits one raw IDC command frame on the current IDC session. The body is encoded by
      * Protocol at the caller; permission is re-evaluated at write time like every other lane.
+     * VConn packet ids are refused outright: SYN, DATA and FIN are module-instance traffic
+     * and must enter through [writeIdcModule], which owns the SYN edge.
      */
     fun writeIdcFrame(
         selectionId: Long,
@@ -374,6 +386,9 @@ class DeviceSelection internal constructor(
         body: ByteArray,
     ): IdcFrameAdmission =
         synchronized(lock) {
+            if (transportIsVConnPacket(packetId)) {
+                return@synchronized IdcFrameAdmission.Unavailable
+            }
             val (session, transport) =
                 writableIdcSessionLocked(selectionId, idcSessionId)
                     ?: return@synchronized IdcFrameAdmission.Unavailable
@@ -383,59 +398,52 @@ class DeviceSelection internal constructor(
                     !revoked.get() && !session.isRetiring && transport.isOpen
                 }
             IdcFrameAdmission.Accepted(
-                IdcFrameWriterHandle(deferred, revoked, selectionId, session.sessionId) { },
+                DeviceIdcFrameWriterHandle(deferred, revoked, selectionId, session.sessionId),
             )
         }
 
+    private fun transportIsVConnPacket(packetId: Int): Boolean =
+        packetId == IdcConst.ID_VCONN_SYN || packetId == IdcConst.ID_VCONN_DATA || packetId == IdcConst.ID_VCONN_FIN
+
     /**
-     * Admits one module payload on the exact module instance the caller observed. The first
-     * payload of an instance is preceded, in the same FIFO task, by its one VConnSyn; the
-     * SYN claim is held until the SYN is actually written, so a write revoked before the
-     * SYN lands does not consume it. A replaced or offline instance refuses the write.
+     * Admits one module payload on the exact module instance the caller observed; the
+     * selection and session identities come from the ref itself, never from parallel
+     * parameters that could disagree with it. The SYN edge is settled inside Protocol's
+     * FIFO task at execution time against the instance's syn state: a task revoked before
+     * it runs writes zero frames and leaves the SYN for the next queued task, and a task
+     * whose SYN already landed never causes a second one. A replaced or offline instance
+     * refuses the write.
      */
     fun writeIdcModule(
-        selectionId: Long,
-        idcSessionId: Long,
         module: IdcModuleRef,
         payload: ByteArray,
     ): IdcFrameAdmission =
         synchronized(lock) {
             val (session, transport) =
-                writableIdcSessionLocked(selectionId, idcSessionId)
+                writableIdcSessionLocked(module.selectionId, module.idcSessionId)
                     ?: return@synchronized IdcFrameAdmission.Unavailable
             val instance =
                 session.modules[module.moduleId]?.takeIf { it.ref == module && !it.isRevoked }
                     ?: return@synchronized IdcFrameAdmission.Unavailable
             if (payload.size > IdcConst.MAX_VCONN_PAYLOAD_BYTES) {
                 return@synchronized IdcFrameAdmission.Accepted(
-                    oversizedModuleHandle(selectionId, session.sessionId),
+                    oversizedModuleHandle(module.selectionId, session.sessionId),
                 )
             }
-            val plan = moduleWritePlanLocked(instance, module.moduleId, payload)
             val revoked = AtomicBoolean()
-            lateinit var handle: IdcFrameWriterHandle
             val deferred =
-                transport.enqueueFrames(
-                    plan.frames,
-                    permission = moduleWritePermission(revoked, session, instance, transport),
-                    onFrameWritten = { index ->
-                        if (index == plan.synIndex) completeSynClaim(instance, plan.claimToken)
+                transport.enqueueModuleData(
+                    moduleId = module.moduleId,
+                    payload = payload,
+                    permission = {
+                        !revoked.get() && !session.isRetiring && !instance.isRevoked && transport.isOpen
                     },
+                    synState = instance.synState,
                 )
-            handle =
-                IdcFrameWriterHandle(deferred, revoked, selectionId, session.sessionId) {
-                    releaseSynClaim(instance, plan.claimToken)
-                }
-            deferred.invokeOnCompletion { handle.release() }
-            IdcFrameAdmission.Accepted(handle)
+            IdcFrameAdmission.Accepted(
+                DeviceIdcFrameWriterHandle(deferred, revoked, module.selectionId, session.sessionId),
+            )
         }
-
-    /** One module write's frames plus the SYN claim token that owns the optional SYN frame. */
-    private class ModuleWritePlan(
-        val frames: List<IdcTransport.PendingFrame>,
-        val synIndex: Int,
-        val claimToken: Any,
-    )
 
     private fun oversizedModuleHandle(
         selectionId: Long,
@@ -445,54 +453,7 @@ class DeviceSelection internal constructor(
             CompletableDeferred<IdcTransport.WriteResult>().apply {
                 complete(IdcTransport.WriteResult.NotWritten("PayloadTooLarge"))
             }
-        return IdcFrameWriterHandle(deferred, AtomicBoolean(true), selectionId, idcSessionId) { }
-    }
-
-    private fun moduleWritePlanLocked(
-        instance: ModuleInstance,
-        moduleId: Int,
-        payload: ByteArray,
-    ): ModuleWritePlan {
-        val claimToken = Any()
-        val includeSyn = !instance.isSynWritten && instance.synClaimToken == null
-        if (includeSyn) instance.synClaimToken = claimToken
-        val frames = mutableListOf<IdcTransport.PendingFrame>()
-        if (includeSyn) {
-            frames += IdcTransport.PendingFrame(IdcConst.ID_VCONN_SYN, IdcCodec.encodeVConnSynBody(moduleId))
-        }
-        frames += IdcTransport.PendingFrame(IdcConst.ID_VCONN_DATA, IdcCodec.encodeVConnDataBody(moduleId, payload))
-        return ModuleWritePlan(frames, if (includeSyn) 0 else -1, claimToken)
-    }
-
-    private fun moduleWritePermission(
-        revoked: AtomicBoolean,
-        session: Session.Idc,
-        instance: ModuleInstance,
-        transport: IdcTransport,
-    ): () -> Boolean =
-        {
-            !revoked.get() && !session.isRetiring && !instance.isRevoked && transport.isOpen
-        }
-
-    private fun completeSynClaim(
-        instance: ModuleInstance,
-        claimToken: Any,
-    ) {
-        synchronized(lock) {
-            instance.isSynWritten = true
-            if (instance.synClaimToken === claimToken) instance.synClaimToken = null
-        }
-    }
-
-    private fun releaseSynClaim(
-        instance: ModuleInstance,
-        claimToken: Any,
-    ) {
-        synchronized(lock) {
-            if (!instance.isSynWritten && instance.synClaimToken === claimToken) {
-                instance.synClaimToken = null
-            }
-        }
+        return DeviceIdcFrameWriterHandle(deferred, AtomicBoolean(true), selectionId, idcSessionId)
     }
 
     /**
@@ -812,7 +773,6 @@ class DeviceSelection internal constructor(
         if (session is Session.Idc) {
             session.modules.values.forEach { instance ->
                 instance.isRevoked = true
-                instance.synClaimToken = null
             }
             session.modules.clear()
         }
@@ -1017,27 +977,23 @@ class DeviceSelection internal constructor(
         session: Session.Idc,
         availability: ModuleAvailability,
     ): InboundBuild {
-        val normalizedName =
-            if (availability.category.isEmpty()) {
-                availability.name
-            } else {
-                "${availability.name}:${availability.category}"
-            }
+        // The structured key is the identity: a bare name containing a colon stays a bare
+        // name with an empty category and never merges with a name/category pair.
+        val moduleKey = ModuleKey(availability.name, availability.category)
         val metadataSize = availability.name.length + availability.category.length + availability.extProp.length
         val existing = session.modules[availability.moduleId]
-        val isNewModule = existing == null || existing.ref.name != normalizedName
+        val isNewModule = existing == null || existing.ref.key != moduleKey
         if (metadataSize > MAX_MODULE_METADATA_CHARS) return InboundBuild.Fault
         if (isNewModule && existing == null && session.modules.size >= MAX_MODULES_PER_SESSION) {
             return InboundBuild.Fault
         }
-        if (existing != null && !existing.isRevoked && existing.ref.name == normalizedName) {
+        if (existing != null && !existing.isRevoked && existing.ref.key == moduleKey) {
             // A repeated broadcast of the same instance keeps its SYN state and identity.
             return InboundBuild.Discard
         }
         val events = mutableListOf<IdcInboundEvent>()
         if (existing != null) {
             existing.isRevoked = true
-            existing.synClaimToken = null
             events += IdcInboundEvent.ModuleOffline(existing.ref)
         }
         val instance =
@@ -1047,7 +1003,7 @@ class DeviceSelection internal constructor(
                     idcSessionId = session.sessionId,
                     moduleId = availability.moduleId,
                     instanceId = ++moduleInstanceCounter,
-                    name = normalizedName,
+                    key = moduleKey,
                 ),
             )
         session.modules[availability.moduleId] = instance
@@ -1061,7 +1017,6 @@ class DeviceSelection internal constructor(
     ): InboundBuild {
         val instance = session.modules.remove(moduleId) ?: return InboundBuild.Discard
         instance.isRevoked = true
-        instance.synClaimToken = null
         return InboundBuild.Events(listOf(IdcInboundEvent.ModuleOffline(instance.ref)))
     }
 

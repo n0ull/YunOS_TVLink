@@ -61,9 +61,11 @@ class InputSessionTest {
 
         fun write(
             selectionId: Long,
+            ibSessionId: Long,
             commands: List<IbCommand>,
         ): IbBatchAdmission {
             require(selectionId == SELECTION_ID)
+            require(ibSessionId == SESSION_ID)
             if (isBusy) return IbBatchAdmission.Busy
             batches += commands
             val handle = FakeHandle(handleSessionId)
@@ -311,6 +313,36 @@ class InputSessionTest {
             assertEquals(
                 listOf(InputSettlement(InputEnd.DRAINED, null, false)),
                 settlements,
+            )
+        }
+
+    @Test
+    fun gamepadDeadbandIsAppliedInRemoteBeforeTheWireCodec() =
+        runTest {
+            val writer = FakeWriter()
+            val settlements = mutableListOf<InputSettlement>()
+            val session = newSession(writer, settlements)
+
+            // 0.09 is inside Remote's 0.10 deadband, so the wire frame is centred even
+            // though the pure IbCodec quantization alone would map it to 139.
+            session.submit(
+                ContinuousSample.Gamepad(GamepadAxes(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f)),
+            )
+            assertEquals(
+                listOf(
+                    """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                ),
+                writer.bodies(),
+            )
+            writer.handles[0].completeWritten(atMillis = 0)
+            runCurrent()
+
+            // 0.10 sits on the edge (not inside) and maps through the linear scale.
+            advanceTimeBy(40)
+            session.submit(ContinuousSample.Gamepad(GamepadAxes(leftX = 0.1f, leftY = 0f, rightX = 0f, rightY = 0f)))
+            assertEquals(
+                """[{"axis":0,"value":140},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                writer.bodies()[1],
             )
         }
 

@@ -2,6 +2,8 @@ package app.tvlink.app
 
 import app.tvlink.link.CloseReport
 import app.tvlink.link.ControlAccess
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.MonotonicClock
@@ -35,9 +37,11 @@ import kotlinx.coroutines.test.runTest
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ScreenshotServiceTest {
-    private class FakeHandle : PendingIdcWrite {
+    private class FakeHandle : IdcFrameWriterHandle {
         val outcome = CompletableDeferred<IdcTransport.WriteResult>()
         override val result = outcome
+        override val selectionId: Long = 1L
+        override val idcSessionId: Long = 10L
         var revoked = false
         var released = false
 
@@ -66,14 +70,14 @@ class ScreenshotServiceTest {
             idcSessionId: Long,
             packetId: Int,
             body: ByteArray,
-        ): PendingIdcAdmission {
+        ): IdcFrameAdmission {
             calls += selectionId to idcSessionId
             packetIds += packetId
             bodies += body.copyOf()
             val handle = FakeHandle()
             autoOutcome?.let { handle.outcome.complete(it) }
             handles += handle
-            return PendingIdcAdmission.Accepted(handle)
+            return IdcFrameAdmission.Accepted(handle)
         }
 
         fun wireIds(): List<Int> =

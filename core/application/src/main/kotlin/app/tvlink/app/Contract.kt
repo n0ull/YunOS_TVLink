@@ -250,6 +250,12 @@ data class RemoteView(
     val ibReady: Boolean = false,
     val pointerEnabled: Boolean = false,
     val pendingPowerConfirmation: Boolean = false,
+    /**
+     * Gesture generation owned by Remote: it increases on every selection change, IB
+     * session change, mode switch and disconnect. Continuous actions carry the epoch they
+     * were captured under; a stale epoch is dropped instead of landing on a new session.
+     */
+    val modeEpoch: Long = 0,
 )
 
 data class CastView(
@@ -310,6 +316,16 @@ sealed interface PropertyResult {
     data object Unconfirmed : PropertyResult
 }
 
+/**
+ * The settings-page property card's published state: the last query [result] plus an inline
+ * [errorText] for a locally rejected key, shown in the card itself instead of only as a
+ * transient notice.
+ */
+data class PropertyView(
+    val result: PropertyResult? = null,
+    val errorText: String? = null,
+)
+
 data class SettingsView(
     val ip: String = "",
     val deviceName: String = "",
@@ -345,6 +361,8 @@ data class AppSnapshot(
     val screenshot: ScreenshotView = ScreenshotView(),
     val apps: AppsView = AppsView(),
     val property: PropertyResult? = null,
+    /** Inline property-card state; [PropertyView.result] mirrors [property]. */
+    val propertyView: PropertyView = PropertyView(),
     val settings: SettingsView = SettingsView(),
     val history: DeviceTarget? = null,
     /** Notice queue, newest policy order: the first entry is the one being shown. */
@@ -421,24 +439,33 @@ interface TvLinkApp {
 
     fun dismissPower()
 
+    /**
+     * Continuous-input actions carry the [RemoteView.modeEpoch] the gesture was captured
+     * under. The default (-1) means "the epoch current when the action executes" for
+     * callers that do not bind a gesture (existing call sites and acceptance); the Host
+     * always passes its captured epoch so a stale drag, sample or release is dropped.
+     */
     fun touchpadMove(
         dx: Int,
         dy: Int,
+        modeEpoch: Long = -1L,
     )
 
-    fun touchpadClick()
+    fun touchpadClick(modeEpoch: Long = -1L)
 
     fun joystick(
         axes: GamepadAxes,
         release: Boolean = false,
+        modeEpoch: Long = -1L,
     )
 
     fun wheelMove(
         dx: Int,
         dy: Int,
+        modeEpoch: Long = -1L,
     )
 
-    fun wheelClick()
+    fun wheelClick(modeEpoch: Long = -1L)
 
     fun textCommand(text: String)
 

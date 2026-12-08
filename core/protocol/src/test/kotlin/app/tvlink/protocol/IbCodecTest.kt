@@ -31,12 +31,14 @@ class IbCodecTest {
     }
 
     @Test
-    fun joystickDeadbandCollapsesSmallMagnitudesToCentre() {
-        // 0.09 is inside the 0.10 deadband; 0.10 itself maps through the linear scale.
-        val inside = IbCodec.joystickCommand(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f)
+    fun joystickQuantizationIsPurelyLinearWithNoCodecDeadband() {
+        // The codec holds no deadband: 0.09 maps through the same linear scale as every
+        // other magnitude (the 0.10 deadband is Remote's input semantic, applied before
+        // a frame reaches this codec).
+        val small = IbCodec.joystickCommand(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f)
         assertEquals(
-            """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
-            inside.body,
+            """[{"axis":0,"value":139},{"axis":1,"value":116},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+            small.body,
         )
         val atEdge = IbCodec.joystickCommand(leftX = 0.1f, leftY = 0f, rightX = 0f, rightY = 0f)
         assertEquals(
@@ -66,9 +68,12 @@ class IbCodecTest {
 
     @Test
     fun neutralDetectionFollowsTheWireCentre() {
-        assertTrue(IbCodec.areAxesNeutral(0f, 0.05f, -0.09f, 0f))
-        assertFalse(IbCodec.areAxesNeutral(0f, 0f, 0f, 0.5f))
+        // With no codec deadband, neutrality is exactly the centre value: only an axis
+        // that quantizes to 128 counts as neutral.
         assertTrue(IbCodec.areAxesNeutral(0f, 0f, 0f, 0f))
+        assertFalse(IbCodec.areAxesNeutral(0f, 0.05f, 0f, 0f))
+        assertFalse(IbCodec.areAxesNeutral(0f, 0f, -0.09f, 0f))
+        assertFalse(IbCodec.areAxesNeutral(0f, 0f, 0f, 0.5f))
     }
 
     @Test

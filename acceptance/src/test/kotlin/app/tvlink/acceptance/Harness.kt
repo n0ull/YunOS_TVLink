@@ -634,6 +634,30 @@ fun TestScope.awaitCondition(
     }
 }
 
+/**
+ * Waits for a real-IO condition without advancing virtual time: the test thread parks in
+ * short real-time rounds, running the scheduler at the current virtual instant each
+ * round, until the condition holds and scheduled work has drained at that instant. Used
+ * where the virtual clock itself is the thing being measured afterwards (S9 gaps), so
+ * the wait must not consume any of it (ADR 0006).
+ */
+fun TestScope.awaitConditionWithoutAdvancingTime(condition: () -> Boolean) {
+    var rounds = 0
+    while (!condition()) {
+        check(rounds < 5_000) { "condition was not met in time" }
+        runCurrent()
+        LockSupport.parkNanos(1_000_000)
+        rounds++
+    }
+    // Drain whatever the condition's arrival unblocked at this same virtual instant
+    // (write settlements resuming on the test dispatcher) before returning.
+    repeat(10) {
+        runCurrent()
+        LockSupport.parkNanos(1_000_000)
+    }
+    runCurrent()
+}
+
 fun AcceptanceEnvironment.sendWifi(observation: WifiObservation) {
     (network as FakeNetworkMonitor).emit(observation)
 }

@@ -140,14 +140,20 @@ class IbLaneSlice3Test {
                 val mouseDown = IbCodec.keyDownCommand(103)
 
                 repeat(8) {
-                    val admission = selection.writeIb(selectionId, listOf(mouseDown))
+                    val admission = selection.writeIb(selectionId, selection.state.ibSessionId, listOf(mouseDown))
                     assertTrue(admission is IbWriteAdmission.Accepted, "writer ${it + 1} should be admitted")
                     handles += admission.handle
                 }
-                assertTrue(selection.writeIb(selectionId, listOf(mouseDown)) is IbWriteAdmission.Busy)
+                assertTrue(
+                    selection.writeIb(
+                        selectionId,
+                        selection.state.ibSessionId,
+                        listOf(mouseDown),
+                    ) is IbWriteAdmission.Busy,
+                )
 
                 handles.first().release()
-                val readmission = selection.writeIb(selectionId, listOf(mouseDown))
+                val readmission = selection.writeIb(selectionId, selection.state.ibSessionId, listOf(mouseDown))
                 assertTrue(readmission is IbWriteAdmission.Accepted)
                 handles += readmission.handle
             } finally {
@@ -173,7 +179,12 @@ class IbLaneSlice3Test {
                 assertTrue(firstContext.ibSessionId > 0)
                 assertEquals(firstContext.ibSessionId, selection.state.ibSessionId)
 
-                val admission = selection.writeIb(selectionId, listOf(IbCodec.keyDownCommand(103)))
+                val admission =
+                    selection.writeIb(
+                        selectionId,
+                        firstContext.ibSessionId,
+                        listOf(IbCodec.keyDownCommand(103)),
+                    )
                 val accepted = admission as IbWriteAdmission.Accepted
                 assertEquals(firstContext.ibSessionId, accepted.handle.sessionId)
                 accepted.handle.release()
@@ -187,6 +198,12 @@ class IbLaneSlice3Test {
                     selection.state.ibPhase == LanePhase.CONNECTED &&
                         selection.laneContext(selectionId).ibSessionId > firstContext.ibSessionId
                 }
+                // A batch addressed to the replaced IB session is refused outright, even
+                // though the selection id is still current.
+                assertEquals(
+                    IbWriteAdmission.Unavailable,
+                    selection.writeIb(selectionId, firstContext.ibSessionId, listOf(IbCodec.keyDownCommand(103))),
+                )
             } finally {
                 selection.close()
             }
@@ -404,7 +421,7 @@ class IbLaneSlice3Test {
         }
         clock.gate.set(gate)
         val mouse = IbCodec.keyDownCommand(103)
-        assertIs<IbWriteAdmission.Accepted>(selection.writeIb(chosen.selectionId, listOf(mouse)))
+        assertIs<IbWriteAdmission.Accepted>(selection.writeIb(chosen.selectionId, chosen.ibSessionId, listOf(mouse)))
         assertTrue(gate.entered.await(3, TimeUnit.SECONDS))
     }
 

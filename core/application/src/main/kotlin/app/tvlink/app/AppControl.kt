@@ -6,8 +6,6 @@ import app.tvlink.link.DeviceSelection
 import app.tvlink.link.DiscoveredDevice
 import app.tvlink.link.DiscoveredSource
 import app.tvlink.link.Discovery
-import app.tvlink.link.IdcFrameAdmission
-import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.LaneFailure
 import app.tvlink.link.LanePhase
 import app.tvlink.link.RetryOutcome
@@ -23,23 +21,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 fun createApp(services: PlatformServices): TvLinkApp = AppControl(services)
-
-/** Adapts DeviceLink's IDC frame admission to the pending-write port the services consume. */
-private class DevicePendingIdcWrite(
-    private val handle: IdcFrameWriterHandle,
-) : PendingIdcWrite {
-    override val result get() = handle.result
-
-    override fun revoke() = handle.revoke()
-
-    override fun release() = handle.release()
-}
-
-private fun adaptIdcAdmission(admission: IdcFrameAdmission): PendingIdcAdmission =
-    when (admission) {
-        is IdcFrameAdmission.Accepted -> PendingIdcAdmission.Accepted(DevicePendingIdcWrite(admission.handle))
-        IdcFrameAdmission.Unavailable -> PendingIdcAdmission.Unavailable
-    }
 
 /**
  * Serial application turn over DeviceLink state.
@@ -66,9 +47,7 @@ internal class AppControl(
             control = controlLoop,
             requireTurn = { controlLoop.requireTurn() },
             observeInbound = selection::observeIdcInbound,
-            writeModule = { selectionId, idcSessionId, module, payload ->
-                adaptIdcAdmission(selection.writeIdcModule(selectionId, idcSessionId, module, payload))
-            },
+            writeModule = { module, payload -> selection.writeIdcModule(module, payload) },
             notify = { text -> addNotice(text) },
         )
     private val sysProp =
@@ -79,7 +58,7 @@ internal class AppControl(
             requireTurn = { controlLoop.requireTurn() },
             observeInbound = selection::observeIdcInbound,
             writeFrame = { selectionId, idcSessionId, packetId, body ->
-                adaptIdcAdmission(selection.writeIdcFrame(selectionId, idcSessionId, packetId, body))
+                selection.writeIdcFrame(selectionId, idcSessionId, packetId, body)
             },
             notify = { text -> addNotice(text) },
             onStateChanged = { syncPropertyView() },
@@ -92,7 +71,7 @@ internal class AppControl(
             requireTurn = { controlLoop.requireTurn() },
             observeInbound = selection::observeIdcInbound,
             writeFrame = { selectionId, idcSessionId, packetId, body ->
-                adaptIdcAdmission(selection.writeIdcFrame(selectionId, idcSessionId, packetId, body))
+                selection.writeIdcFrame(selectionId, idcSessionId, packetId, body)
             },
             screenshotImages = services.screenshotImages,
             notify = { text -> addNotice(text) },
@@ -114,8 +93,8 @@ internal class AppControl(
             control = controlLoop,
             requireTurn = { controlLoop.requireTurn() },
             laneContext = { selectionId -> selection.laneContext(selectionId) },
-            writeIbBatch = { selectionId, commands ->
-                adaptIbAdmission(selection.writeIb(selectionId, commands))
+            writeIbBatch = { selectionId, ibSessionId, commands ->
+                adaptIbAdmission(selection.writeIb(selectionId, ibSessionId, commands))
             },
             writeIdcKey = { selectionId, keyCode -> selection.writeIdcKey(selectionId, keyCode) },
             vibrateKeyPress = services.keyVibrate,
@@ -351,49 +330,56 @@ internal class AppControl(
             ibReady = remote.ibReady,
             pointerEnabled = remote.pointerEnabled,
             pendingPowerConfirmation = remote.powerConfirmationPending,
+            modeEpoch = remote.modeEpoch,
         )
+
+    /** The caller's captured epoch, or Remote's current one when the caller passed the default. */
+    private fun resolveModeEpoch(modeEpoch: Long): Long = if (modeEpoch == -1L) remote.modeEpoch else modeEpoch
 
     override fun touchpadMove(
         dx: Int,
         dy: Int,
+        modeEpoch: Long,
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.touchpadMove(dx, dy, mutableState.value.idc.selectionId)
+            remote.touchpadMove(dx, dy, mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
         }
     }
 
-    override fun touchpadClick() {
+    override fun touchpadClick(modeEpoch: Long) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.touchpadClick(mutableState.value.idc.selectionId)
+            remote.touchpadClick(mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
         }
     }
 
     override fun joystick(
         axes: GamepadAxes,
         release: Boolean,
+        modeEpoch: Long,
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.joystick(axes, release, mutableState.value.idc.selectionId)
+            remote.joystick(axes, release, mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
         }
     }
 
     override fun wheelMove(
         dx: Int,
         dy: Int,
+        modeEpoch: Long,
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.wheelMove(dx, dy, mutableState.value.idc.selectionId)
+            remote.wheelMove(dx, dy, mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
         }
     }
 
-    override fun wheelClick() {
+    override fun wheelClick(modeEpoch: Long) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.wheelClick(mutableState.value.idc.selectionId)
+            remote.wheelClick(mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
         }
     }
 
@@ -472,12 +458,15 @@ internal class AppControl(
         }
     }
 
+    /** The property card view owned by SysPropService: last result plus its inline error. */
+    private fun buildPropertyView(): PropertyView = PropertyView(result = sysProp.result, errorText = sysProp.errorText)
+
     /** Publishes the system-property result owned by SysPropService; runs only in the turn. */
     private fun syncPropertyView() {
         controlLoop.requireTurn()
-        val property = sysProp.result
-        if (mutableState.value.property != property) {
-            mutableState.value = mutableState.value.copy(property = property)
+        val propertyView = buildPropertyView()
+        if (mutableState.value.propertyView != propertyView) {
+            mutableState.value = mutableState.value.copy(property = propertyView.result, propertyView = propertyView)
         }
     }
 
@@ -593,6 +582,7 @@ internal class AppControl(
                 ib = ChannelView(selectionId = settled.selectionId),
                 remote = buildRemoteView(),
                 property = sysProp.result,
+                propertyView = buildPropertyView(),
                 settings = SettingsView(appVersion = current.settings.appVersion),
             )
     }
@@ -681,6 +671,7 @@ internal class AppControl(
                 ib = settled.ibPhase.toChannelView(settled.ibRetryAtMillis, settled.ibFailure, settled.selectionId),
                 remote = remoteView,
                 property = sysProp.result,
+                propertyView = buildPropertyView(),
                 screenshot = screenshot.view,
                 history = history.record,
                 notices = noticeQueue.snapshot(),

@@ -1,9 +1,12 @@
 package app.tvlink.app
 
 import app.tvlink.link.ControlAccess
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.IdcModuleRef
+import app.tvlink.link.ModuleKey
 import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IdcConst
 import app.tvlink.protocol.IdcTransport
@@ -27,14 +30,26 @@ import kotlinx.coroutines.test.runTest
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AsrSysPropServiceTest {
-    private class FakeHandle : PendingIdcWrite {
+    private class FakeHandle : IdcFrameWriterHandle {
         val outcome = CompletableDeferred<IdcTransport.WriteResult>()
         override val result = outcome
+        override val selectionId: Long = SELECTION_ID
+        override val idcSessionId: Long = IDC_SESSION_ID
         var revoked = false
         var released = false
 
+        /**
+         * Whether a revocation settles the outcome as certainly-not-written, the way a
+         * queued transport write does. A handle whose native write already started clears
+         * this so the test can settle it Uncertain instead.
+         */
+        var completeNotWrittenOnRevoke = true
+
         override fun revoke() {
             revoked = true
+            if (completeNotWrittenOnRevoke && !outcome.isCompleted) {
+                outcome.complete(IdcTransport.WriteResult.NotWritten("Revoked"))
+            }
         }
 
         override fun release() {
@@ -48,26 +63,30 @@ class AsrSysPropServiceTest {
         fun completeNotWritten(reason: String = "QueueFull") {
             outcome.complete(IdcTransport.WriteResult.NotWritten(reason))
         }
+
+        fun completeUncertain(reason: String = "Timeout") {
+            outcome.complete(IdcTransport.WriteResult.Uncertain(reason))
+        }
     }
 
     private class FakeModuleWriter {
         var autoComplete = true
+        var completeNotWrittenOnRevoke = true
         val payloads = mutableListOf<String>()
-        val calls = mutableListOf<Triple<Long, Long, IdcModuleRef>>()
+        val calls = mutableListOf<IdcModuleRef>()
         val handles = mutableListOf<FakeHandle>()
 
         fun write(
-            selectionId: Long,
-            idcSessionId: Long,
             module: IdcModuleRef,
             payload: ByteArray,
-        ): PendingIdcAdmission {
-            calls += Triple(selectionId, idcSessionId, module)
+        ): IdcFrameAdmission {
+            calls += module
             payloads += String(payload, Charsets.UTF_8)
             val handle = FakeHandle()
+            handle.completeNotWrittenOnRevoke = completeNotWrittenOnRevoke
             if (autoComplete) handle.completeWritten()
             handles += handle
-            return PendingIdcAdmission.Accepted(handle)
+            return IdcFrameAdmission.Accepted(handle)
         }
     }
 
@@ -83,14 +102,14 @@ class AsrSysPropServiceTest {
             idcSessionId: Long,
             packetId: Int,
             body: ByteArray,
-        ): PendingIdcAdmission {
+        ): IdcFrameAdmission {
             calls += selectionId to idcSessionId
             packetIds += packetId
             bodies += body.copyOf()
             val handle = FakeHandle()
             autoOutcome?.let { handle.outcome.complete(it) }
             handles += handle
-            return PendingIdcAdmission.Accepted(handle)
+            return IdcFrameAdmission.Accepted(handle)
         }
     }
 
@@ -336,7 +355,7 @@ class AsrSysPropServiceTest {
         }
 
     @Test
-    fun stopWithheldUntilTimeoutTriggersOneBoundedCompensatingRecordStop() =
+    fun stopRevokedBeforeWriteOnTimeoutTriggersOneBoundedCompensatingRecordStop() =
         runTest {
             val fixture = Fixture(this)
             fixture.moduleWriter.autoComplete = false
@@ -356,8 +375,9 @@ class AsrSysPropServiceTest {
             assertEquals(3, fixture.moduleWriter.payloads.size)
             assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
 
-            // Withhold the final stop past the 5s session deadline: it is revoked
-            // without ever completing, and exactly one compensating stop follows.
+            // Withhold the final stop past the 5s session deadline: the timeout revokes
+            // it before its write, it settles certainly-not-written, and exactly one
+            // compensating stop follows.
             advanceTimeBy(4_700)
             runCurrent()
             assertTrue(fixture.moduleWriter.handles[2].revoked)
@@ -376,6 +396,81 @@ class AsrSysPropServiceTest {
             runCurrent()
             assertEquals(5, fixture.moduleWriter.payloads.size)
             assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+        }
+
+    @Test
+    fun finalStopSettledNotWrittenBeforeTheDeadlineIsCompensatedOnce() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            fixture.moduleWriter.handles[0].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            fixture.moduleWriter.handles[1].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
+
+            // The final stop is revoked before its write and settles certainly-not-written:
+            // exactly one compensating stop is attempted.
+            fixture.moduleWriter.handles[2].completeNotWritten("Revoked")
+            runCurrent()
+            assertEquals(4, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[3].contains("\"pk_type\":\"record_stop\""))
+
+            fixture.moduleWriter.handles[3].completeWritten()
+            runCurrent()
+            assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+        }
+
+    @Test
+    fun finalStopUncertainMidWriteIsNeverReplayed() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            // A revocation now settles nothing: the writes are modelled as already inside
+            // their native write, so only an explicit settlement can close them.
+            fixture.moduleWriter.completeNotWrittenOnRevoke = false
+            fixture.connected()
+            fixture.onlineModule()
+
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            fixture.moduleWriter.handles[0].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            fixture.moduleWriter.handles[1].completeWritten()
+            runCurrent()
+            advanceTimeBy(150)
+            runCurrent()
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertTrue(fixture.moduleWriter.payloads[2].contains("\"pk_type\":\"record_stop\""))
+
+            // The final stop enters its native write and the session deadline passes: it is
+            // revoked, but a possibly-written frame must never be replayed as a second stop.
+            advanceTimeBy(4_700)
+            runCurrent()
+            assertTrue(fixture.moduleWriter.handles[2].revoked)
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+
+            fixture.moduleWriter.handles[2].completeUncertain("Timeout")
+            runCurrent()
+            assertEquals(3, fixture.moduleWriter.payloads.size)
+            assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
+
+            // The operation has ended unconfirmed instead of pinning single-flight.
+            fixture.asr.send("打开优酷", SELECTION_ID)
+            runCurrent()
+            assertEquals(4, fixture.moduleWriter.payloads.size)
         }
 
     @Test
@@ -485,6 +580,13 @@ class AsrSysPropServiceTest {
             assertEquals(List(invalidKeys.size) { "属性键无效" }, fixture.notices)
             assertTrue(fixture.commandWriter.bodies.isEmpty())
             assertNull(fixture.sysProp.result)
+            // The rejection is also published inline for the settings card.
+            assertEquals("属性键无效", fixture.sysProp.errorText)
+
+            // A valid query clears the inline error again.
+            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            runCurrent()
+            assertNull(fixture.sysProp.errorText)
         }
 
     @Test
@@ -593,7 +695,7 @@ class AsrSysPropServiceTest {
                 idcSessionId = IDC_SESSION_ID,
                 moduleId = 7,
                 instanceId = 1L,
-                name = AsrTextService.MODULE_NAME,
+                key = ModuleKey(name = "com.yunos.tv.asr", category = "etao"),
             )
     }
 }

@@ -193,6 +193,9 @@ class AppsSettingsLifecycleAcceptanceTest {
                 advance(100)
 
                 assertTrue(host.received.none { it is TvMessage.PropertyRequest })
+                // The rejection is published inline on the property card state as well.
+                assertEquals("属性键无效", app.state.value.propertyView.errorText)
+                assertNull(app.state.value.property)
             }
         }
 

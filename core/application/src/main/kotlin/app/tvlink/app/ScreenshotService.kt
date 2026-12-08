@@ -2,6 +2,8 @@ package app.tvlink.app
 
 import app.tvlink.link.CloseReport
 import app.tvlink.link.ControlAccess
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.MonotonicClock
@@ -44,7 +46,7 @@ internal class ScreenshotService(
         idcSessionId: Long,
         packetId: Int,
         body: ByteArray,
-    ) -> PendingIdcAdmission,
+    ) -> IdcFrameAdmission,
     private val screenshotImages: ScreenshotImages,
     private val notify: (text: String) -> Unit,
     private val onStateChanged: () -> Unit = {},
@@ -76,7 +78,7 @@ internal class ScreenshotService(
         var endReason: String? = null
 
         @Volatile
-        var currentHandle: PendingIdcWrite? = null
+        var currentHandle: IdcFrameWriterHandle? = null
 
         var job: Job? = null
         var deadlineJob: Job? = null
@@ -393,11 +395,11 @@ internal class ScreenshotService(
             writeFrame(group.selectionId, group.idcSessionId, IdcConst.ID_CMD_SCREENSHOT_REQ, body)
         val handle =
             when (admission) {
-                is PendingIdcAdmission.Accepted -> {
+                is IdcFrameAdmission.Accepted -> {
                     admission.handle
                 }
 
-                PendingIdcAdmission.Unavailable -> {
+                IdcFrameAdmission.Unavailable -> {
                     control.turn {
                         frame.state = FrameState.NOT_WRITTEN
                         group.frames

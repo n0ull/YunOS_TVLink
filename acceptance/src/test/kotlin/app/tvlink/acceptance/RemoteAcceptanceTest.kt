@@ -194,6 +194,23 @@ class RemoteAcceptanceTest {
             }
         }
 
+    /** S8 手柄：摇杆 UI 死区 0.10 在 Remote 侧生效，区内值在电视端为中立。 */
+    @Test
+    fun `S8 joystick input inside the deadband reads neutral on the wire`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.JOYSTICK }
+
+                app.joystick(GamepadAxes(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f))
+                advance(50)
+
+                val last = host.received.filterIsInstance<TvMessage.Joystick>().last()
+                assertEquals(listOf(128, 128, 128, 128), last.axes)
+            }
+        }
+
     /** S8 模式切换：先排空并回中，再发送 CHANGETYPE。 */
     @Test
     fun `S8 a mode change drains and recenters before changing type`() =
@@ -269,9 +286,10 @@ class RemoteAcceptanceTest {
                 val host = connect(app, env, ib = false) { modules += asrModule }
 
                 app.textCommand("打开优酷")
-                // The first frame lands on real socket threads; advance(0) waits for the
-                // loopback recording instead of asserting straight after runCurrent().
-                advance(0)
+                // The first frame lands on real socket threads; wait deterministically for
+                // its recording itself, without consuming any virtual time, so the 149ms+1ms
+                // gap assertions below measure the ASR session gaps exactly.
+                awaitConditionWithoutAdvancingTime { host.modulePayloads(asrModule).size == 1 }
                 assertEquals(1, host.modulePayloads(asrModule).size)
                 advance(149)
                 assertEquals(1, host.modulePayloads(asrModule).size)

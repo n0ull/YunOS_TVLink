@@ -96,6 +96,127 @@ class IdcTransportTest {
         }
 
     @Test
+    fun moduleWriteRevokedBeforeExecutionLeavesSynForTheNextQueuedTask() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                val transport = IdcTransport("127.0.0.1", tv.port)
+                val writerEntered = CountDownLatch(1)
+                val releaseWriter = CountDownLatch(1)
+                try {
+                    transport.connectAndLogin(3000, IdcLoginType.NORMAL)
+                    // The blocker occupies the single writer thread inside its permission
+                    // check, so both module tasks queue behind it deterministically.
+                    val blocker =
+                        transport.enqueue(1, byteArrayOf(1)) {
+                            writerEntered.countDown()
+                            releaseWriter.await(5, TimeUnit.SECONDS)
+                        }
+                    assertTrue(writerEntered.await(3, TimeUnit.SECONDS))
+                    val synState = IdcTransport.ModuleSynState()
+                    val revokedA = AtomicBoolean(false)
+                    val taskA =
+                        transport.enqueueModuleData(7, "a".toByteArray(), { !revokedA.get() }, synState)
+                    val taskB =
+                        transport.enqueueModuleData(7, "b".toByteArray(), { true }, synState)
+
+                    // A is revoked before the writer ever reaches it: zero frames for A, and
+                    // the SYN it would have owned is settled by B when B's turn comes.
+                    revokedA.set(true)
+                    releaseWriter.countDown()
+
+                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
+                    assertTrue(withTimeout(3000) { blocker.await() } is IdcTransport.WriteResult.Written)
+                    assertTrue(withTimeout(5000) { taskB.await() } is IdcTransport.WriteResult.Written)
+                    assertTrue(synState.isWritten)
+
+                    val received = tv.awaitFrames(3)
+                    assertEquals(
+                        listOf(1, IdcConst.ID_VCONN_SYN, IdcConst.ID_VCONN_DATA),
+                        received.map { it.packetId },
+                    )
+                    assertEquals("b", String(IdcCodec.decodeVConnDataBody(received[2].body).payload, Charsets.UTF_8))
+                } finally {
+                    releaseWriter.countDown()
+                    transport.close()
+                }
+            }
+        }
+
+    @Test
+    fun moduleSynAlreadySendingIsNeverRepeatedByTheNextTask() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                val transport = IdcTransport("127.0.0.1", tv.port)
+                try {
+                    transport.connectAndLogin(3000, IdcLoginType.NORMAL)
+                    val synState = IdcTransport.ModuleSynState()
+                    val revokedA = AtomicBoolean(false)
+                    val synCommitted = CountDownLatch(1)
+                    val releaseSyn = CountDownLatch(1)
+                    val isFirstPermissionCall = AtomicBoolean(true)
+                    // The first permission call stands in for the committed native SYN write:
+                    // it blocks there, the caller revokes and releases A, and only then does
+                    // the write proceed — too late to take the SYN back, in time for DATA.
+                    val permissionA: () -> Boolean = {
+                        if (isFirstPermissionCall.compareAndSet(true, false)) {
+                            synCommitted.countDown()
+                            releaseSyn.await(5, TimeUnit.SECONDS)
+                        } else {
+                            !revokedA.get()
+                        }
+                    }
+                    val taskA = transport.enqueueModuleData(7, "a".toByteArray(), permissionA, synState)
+                    assertTrue(synCommitted.await(3, TimeUnit.SECONDS))
+                    revokedA.set(true)
+                    releaseSyn.countDown()
+
+                    // The SYN landed and stays consumed; A's payload certainly never did.
+                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
+                    assertTrue(synState.isWritten)
+
+                    val taskB = transport.enqueueModuleData(7, "b".toByteArray(), { true }, synState)
+                    assertTrue(withTimeout(3000) { taskB.await() } is IdcTransport.WriteResult.Written)
+
+                    val received = tv.awaitFrames(2)
+                    assertEquals(
+                        listOf(IdcConst.ID_VCONN_SYN, IdcConst.ID_VCONN_DATA),
+                        received.map { it.packetId },
+                    )
+                    assertEquals(1, received.count { it.packetId == IdcConst.ID_VCONN_SYN })
+                    assertEquals("b", String(IdcCodec.decodeVConnDataBody(received[1].body).payload, Charsets.UTF_8))
+                } finally {
+                    transport.close()
+                }
+            }
+        }
+
+    @Test
+    fun genericEnqueueRefusesVConnPacketIds() =
+        runBlocking {
+            ScriptedTv().use { tv ->
+                val transport = IdcTransport("127.0.0.1", tv.port)
+                try {
+                    transport.connectAndLogin(3000, IdcLoginType.NORMAL)
+                    for (packetId in listOf(IdcConst.ID_VCONN_SYN, IdcConst.ID_VCONN_DATA, IdcConst.ID_VCONN_FIN)) {
+                        assertEquals(
+                            IdcTransport.WriteResult.NotWritten("VConnModuleOnly"),
+                            withTimeout(3000) { transport.enqueue(packetId, byteArrayOf(1)).await() },
+                        )
+                    }
+                    Thread.sleep(150)
+                    assertTrue(
+                        tv.receivedFrames().none {
+                            it.packetId in
+                                listOf(IdcConst.ID_VCONN_SYN, IdcConst.ID_VCONN_DATA, IdcConst.ID_VCONN_FIN)
+                        },
+                    )
+                } finally {
+                    transport.close()
+                }
+            }
+        }
+
+    @Test
     fun ordinaryQueueFullRejectsWhileManagementQuotaStillAdmits() =
         runBlocking {
             ScriptedTv().use { tv ->

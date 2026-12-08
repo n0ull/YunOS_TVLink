@@ -3,7 +3,6 @@ package app.tvlink.protocol
 import java.io.DataInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
-import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -55,7 +54,6 @@ data class IbCommand internal constructor(
  */
 object IbCodec {
     const val AXIS_CENTER = 128
-    const val AXIS_DEADBAND = 0.10f
     const val HEADER_SIZE = 20
     const val MAX_PROBE_BODY_SIZE = 1024
     const val MAX_FRAME_BODY_SIZE = 1024 * 1024
@@ -87,9 +85,10 @@ object IbCodec {
     /**
      * Typed factory for one joystick axes frame.
      *
-     * Axis numbers are the wire domains (left X/Y = 0/1, right X/Y = 2/5). Each normalized
-     * value in -1..1 maps onto 0..255 around the 128 centre; magnitudes inside the 0.10
-     * deadband collapse to the centre exactly as the original client did.
+     * Axis numbers are the wire domains (left X/Y = 0/1, right X/Y = 2/5). This is the pure
+     * wire quantization: each value is clamped to -1..1 (NaN is rejected) and mapped linearly
+     * onto 0..255 around the 128 centre. The 0.10 stick deadband is a UI/Remote input semantic
+     * and is applied by Remote before a frame reaches this codec, never here.
      */
     fun joystickCommand(
         leftX: Float,
@@ -119,7 +118,7 @@ object IbCodec {
     private fun axisToWire(value: Float): Int {
         require(!value.isNaN()) { "Joystick axis must not be NaN" }
         val clamped = value.coerceIn(-1f, 1f)
-        return if (abs(clamped) < AXIS_DEADBAND) AXIS_CENTER else ((clamped + 1) * 255 / 2).roundToInt()
+        return ((clamped + 1) * 255 / 2).roundToInt()
     }
 
     /**
