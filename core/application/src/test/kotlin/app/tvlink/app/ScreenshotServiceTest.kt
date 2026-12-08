@@ -11,6 +11,7 @@ import app.tvlink.link.SystemMonotonicClock
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
 import app.tvlink.protocol.IdcTransport
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -36,6 +37,7 @@ import kotlinx.coroutines.test.runTest
  * by pinned id, and the close balance (依据 spec S11 与 inventory 3.7).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
+@Suppress("LargeClass") // 截屏服务的全量单测共用同一套内部替身与驱动夹具。
 class ScreenshotServiceTest {
     private class FakeHandle : IdcFrameWriterHandle {
         val outcome = CompletableDeferred<IdcTransport.WriteResult>()
@@ -65,6 +67,10 @@ class ScreenshotServiceTest {
         val bodies = mutableListOf<ByteArray>()
         val handles = mutableListOf<FakeHandle>()
 
+        /** When set, write() blocks after recording the frame until the gate opens. */
+        var writeGate: CountDownLatch? = null
+        val writeEntered = CountDownLatch(1)
+
         fun write(
             selectionId: Long,
             idcSessionId: Long,
@@ -77,6 +83,8 @@ class ScreenshotServiceTest {
             val handle = FakeHandle()
             autoOutcome?.let { handle.outcome.complete(it) }
             handles += handle
+            writeEntered.countDown()
+            writeGate?.await(5, TimeUnit.SECONDS)
             return IdcFrameAdmission.Accepted(handle)
         }
 
@@ -119,10 +127,26 @@ class ScreenshotServiceTest {
         override suspend fun sleep(millis: Long) = delay(millis)
     }
 
+    /** Turn double that fails loudly on nesting, like the production ControlLoop. */
+    private class StrictControlAccess : ControlAccess {
+        private val active = ThreadLocal<Boolean>()
+
+        override fun <T> turn(block: () -> T): T {
+            check(active.get() != true) { "Control turns cannot nest" }
+            active.set(true)
+            return try {
+                block()
+            } finally {
+                active.set(false)
+            }
+        }
+    }
+
     private class Fixture(
         scope: TestScope,
         imageBudgetBytes: Int = 8 * 1024 * 1024,
         realTime: Boolean = false,
+        strictTurns: Boolean = false,
     ) {
         val writer = FakeWriter()
         val images = FakeImages()
@@ -134,6 +158,8 @@ class ScreenshotServiceTest {
                 override fun <T> turn(block: () -> T): T = block()
             }
 
+        val control: ControlAccess = if (strictTurns) StrictControlAccess() else immediateControl
+
         private val realJob = SupervisorJob()
         private val serviceScope: CoroutineScope =
             if (realTime) CoroutineScope(realJob + Dispatchers.IO) else scope.backgroundScope
@@ -143,7 +169,7 @@ class ScreenshotServiceTest {
             ScreenshotService(
                 scope = serviceScope,
                 clock = clock,
-                control = immediateControl,
+                control = control,
                 requireTurn = {},
                 observeInbound = { observer ->
                     observers += observer
@@ -155,7 +181,7 @@ class ScreenshotServiceTest {
                 imageBudgetBytes = imageBudgetBytes,
             )
 
-        fun connected(version: Int? = IdcConst.SCREENSHOT_MIN_RCS_VERSION) {
+        fun connected(version: Int? = SCREENSHOT_MIN_RCS_VERSION) {
             service.onSelectionState(SELECTION_ID, IDC_SESSION_ID, connected = true, version = version)
         }
 
@@ -199,11 +225,24 @@ class ScreenshotServiceTest {
         }
     }
 
+    /** Polls acquire until a reader slot frees (releases settle on a fresh turn). */
+    private fun awaitRealLease(
+        fixture: Fixture,
+        imageId: Long,
+    ): ScreenshotImageLease {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (true) {
+            fixture.service.acquire(imageId)?.let { return it }
+            check(System.nanoTime() < deadline) { "lease for image $imageId was not granted within 5s" }
+            Thread.sleep(10)
+        }
+    }
+
     @Test
     fun belowGateVersionRejectsWithoutWriting() =
         runTest {
             val fixture = Fixture(this)
-            fixture.connected(version = IdcConst.SCREENSHOT_MIN_RCS_VERSION - 1)
+            fixture.connected(version = SCREENSHOT_MIN_RCS_VERSION - 1)
 
             fixture.service.capture(burst = false, selectionId = SELECTION_ID)
             runCurrent()
@@ -431,6 +470,7 @@ class ScreenshotServiceTest {
             assertNull(fixture.service.acquire(imageId))
 
             first.close()
+            runCurrent()
             val third = assertNotNull(fixture.service.acquire(imageId))
             second.close()
             third.close()
@@ -505,7 +545,9 @@ class ScreenshotServiceTest {
 
             lease.close()
             runCurrent()
-            assertEquals(CloseReport(closed = true), fixture.service.closeResult())
+            // The deadline verdict is frozen: releasing the lease afterwards must not
+            // rewrite the report that was due at the deadline.
+            assertEquals(report, fixture.service.closeResult())
         }
 
     @Test
@@ -545,10 +587,11 @@ class ScreenshotServiceTest {
                 secondLease.close()
 
                 fixture.images.gate.countDown()
-                awaitRealCondition { fixture.service.view.latestId != secondId }
-                val firstId = assertNotNull(fixture.service.view.latestId)
-                val firstLease = assertNotNull(fixture.service.acquire(firstId))
+                // The early-arriving frame is retained second (image id 2) once its decode
+                // settles, but latest stays with the later-arriving second frame.
+                val firstLease = awaitRealLease(fixture, 2L)
                 assertTrue(firstLease.jpeg.contentEquals(firstBytes))
+                assertEquals(secondId, fixture.service.view.latestId)
                 firstLease.close()
             } finally {
                 fixture.images.gate.countDown()
@@ -576,6 +619,7 @@ class ScreenshotServiceTest {
             assertTrue(fixture.images.saved.isEmpty())
 
             firstLease.close()
+            runCurrent()
             // Preview (second) plus save may run together, but no further reader.
             fixture.images.saveGate = CompletableDeferred()
             fixture.service.save(secondId)
@@ -628,16 +672,19 @@ class ScreenshotServiceTest {
                 awaitRealCondition { fixture.service.view.received == 1 }
 
                 fixture.images.gate.countDown()
-                awaitRealCondition { fixture.service.view.latestId == 5L }
+                // The gated frame (wire 4, arrival 4) is retained last as image id 5, but
+                // latest stays with wire 5 (image id 4, arrival 5): settlement order must
+                // not rewind arrival order.
+                val gatedLease = awaitRealLease(fixture, 5L)
+                assertTrue(gatedLease.jpeg.contentEquals(gatedBytes))
+                assertEquals(4L, fixture.service.view.latestId)
+                gatedLease.close()
 
                 assertNull(fixture.service.acquire(2L))
-                val thirdLease = assertNotNull(fixture.service.acquire(3L))
+                val thirdLease = awaitRealLease(fixture, 3L)
                 assertTrue(thirdLease.jpeg.contentEquals(byteArrayOf(3, 3, 3, 3)))
                 thirdLease.close()
-                val gatedLease = assertNotNull(fixture.service.acquire(5L))
-                assertTrue(gatedLease.jpeg.contentEquals(gatedBytes))
-                gatedLease.close()
-                val lastLease = assertNotNull(fixture.service.acquire(4L))
+                val lastLease = awaitRealLease(fixture, 4L)
                 assertTrue(lastLease.jpeg.contentEquals(byteArrayOf(5, 5, 5, 5)))
                 lastLease.close()
                 pinnedLease.close()
@@ -669,6 +716,256 @@ class ScreenshotServiceTest {
             assertEquals(1, fixture.service.view.received)
             assertNotNull(fixture.service.view.latestId)
             assertEquals(noticesBefore, fixture.notices.size)
+        }
+
+    @Test
+    fun incomingFrameEvictsBeforeReservingSoBudgetIsNeverExceededTransiently() =
+        runTest {
+            val fixture = Fixture(this, imageBudgetBytes = 8, realTime = true)
+            try {
+                fixture.connected()
+
+                fun captureAndRetain(
+                    expectedBodies: Int,
+                    wireId: Int,
+                    jpeg: ByteArray,
+                    expectedLatestId: Long,
+                ) {
+                    fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                    awaitRealCondition { fixture.writer.bodies.size == expectedBodies }
+                    fixture.emitResponse(wireId = wireId, jpeg = jpeg)
+                    awaitRealCondition { fixture.service.view.latestId == expectedLatestId }
+                }
+
+                captureAndRetain(1, 1, byteArrayOf(1, 1, 1, 1), 1L)
+                // Resident is now a full 8 bytes (frames 1 and 2); frame 3 needs room.
+                captureAndRetain(2, 2, byteArrayOf(2, 2, 2, 2), 2L)
+
+                val gatedBytes = byteArrayOf(3, 3, 3, 3)
+                fixture.images.gateBytes = gatedBytes
+                fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                awaitRealCondition { fixture.writer.bodies.size == 3 }
+                fixture.emitResponse(wireId = 3, jpeg = gatedBytes)
+
+                // gatedBytes is still decoding, yet the oldest unpinned frame is already
+                // evicted: proof the room was freed before the raw bytes were reserved,
+                // so resident + raw never exceeded the 8-byte budget in between.
+                assertNull(fixture.service.acquire(1L))
+                assertNotNull(fixture.service.acquire(2L))?.close()
+
+                // With frame 3's raw bytes counted, the budget is exactly full and a
+                // further capture is rejected instead of over-reserving.
+                fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                assertEquals(3, fixture.writer.bodies.size)
+                assertTrue(fixture.notices.contains("图片资源暂不可用，请稍后重试"))
+
+                fixture.images.gate.countDown()
+                awaitRealCondition { fixture.service.view.latestId == 3L }
+                val retainedLease = assertNotNull(fixture.service.acquire(3L))
+                assertTrue(retainedLease.jpeg.contentEquals(gatedBytes))
+                retainedLease.close()
+            } finally {
+                fixture.images.gate.countDown()
+                fixture.shutdown()
+            }
+        }
+
+    @Test
+    fun lateDecodingEarlyArrivalDoesNotRewindLatestOrDisplayed() =
+        runTest {
+            val fixture = Fixture(this, realTime = true)
+            try {
+                val firstBytes = byteArrayOf(9, 9, 9, 9)
+                val secondBytes = byteArrayOf(2, 2, 2, 2)
+                fixture.images.gateBytes = firstBytes
+                fixture.connected()
+
+                fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                awaitRealCondition { fixture.writer.bodies.size == 1 }
+                fixture.emitResponse(wireId = 1, jpeg = firstBytes)
+
+                fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                awaitRealCondition { fixture.writer.bodies.size == 2 }
+                fixture.emitResponse(wireId = 2, jpeg = secondBytes)
+
+                awaitRealCondition { fixture.service.view.latestId != null }
+                val secondId = assertNotNull(fixture.service.view.latestId)
+                assertEquals(secondId, fixture.service.view.displayedId)
+
+                fixture.images.gate.countDown()
+                // The early frame (retained as image id 2) is still stored and saveable,
+                // but it must not become latest or displayed again.
+                val firstLease = awaitRealLease(fixture, 2L)
+                assertTrue(firstLease.jpeg.contentEquals(firstBytes))
+                firstLease.close()
+                assertEquals(secondId, fixture.service.view.latestId)
+                assertEquals(secondId, fixture.service.view.displayedId)
+
+                fixture.service.save(2L)
+                awaitRealCondition { fixture.images.saved.size == 1 }
+                assertTrue(
+                    fixture.images.saved
+                        .single()
+                        .contentEquals(firstBytes),
+                )
+            } finally {
+                fixture.images.gate.countDown()
+                fixture.shutdown()
+            }
+        }
+
+    @Test
+    fun cancelWhileWriteAdmissionInFlightRevokesFrameAndSendsNoFurtherFrames() =
+        runTest {
+            val fixture = Fixture(this, realTime = true)
+            try {
+                fixture.writer.autoOutcome = null
+                val writeGate = CountDownLatch(1)
+                fixture.writer.writeGate = writeGate
+                fixture.connected()
+
+                fixture.service.capture(burst = true, selectionId = SELECTION_ID)
+                assertTrue(fixture.writer.writeEntered.await(5, TimeUnit.SECONDS))
+
+                // Cancel lands while admission is still in flight (the writer is blocked
+                // inside writeFrame); the frame must be revoked, never sent on.
+                fixture.service.cancelCapture()
+                writeGate.countDown()
+
+                awaitRealCondition {
+                    fixture.writer.handles
+                        .single()
+                        .revoked
+                }
+                assertEquals(false, fixture.service.view.running)
+                assertEquals("已取消", fixture.service.view.endReason)
+                Thread.sleep(450)
+                assertEquals(1, fixture.writer.bodies.size)
+            } finally {
+                fixture.writer.writeGate?.countDown()
+                fixture.shutdown()
+            }
+        }
+
+    @Test
+    fun cancelWhileWriteOutcomePendingRevokesInstalledHandle() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.writer.autoOutcome = null
+            fixture.connected()
+
+            fixture.service.capture(burst = true, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(1, fixture.writer.bodies.size)
+
+            fixture.service.cancelCapture()
+            runCurrent()
+
+            assertTrue(
+                fixture.writer.handles
+                    .single()
+                    .revoked,
+            )
+            assertEquals(false, fixture.service.view.running)
+            assertEquals("已取消", fixture.service.view.endReason)
+
+            fixture.writer.handles
+                .single()
+                .completeWritten()
+            advanceTimeBy(2_000)
+            runCurrent()
+            assertEquals(1, fixture.writer.bodies.size)
+        }
+
+    @Test
+    fun closeDeadlineVerdictIsFrozenAgainstLateLeaseRelease() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1))
+            val imageId = assertNotNull(fixture.service.view.latestId)
+            val lease = assertNotNull(fixture.service.acquire(imageId))
+
+            fixture.service.beginClose(deadlineMillis = fixture.clock.nowMillis() + 5_000)
+            advanceTimeBy(5_000)
+            runCurrent()
+
+            // No poll before the release: the release turn itself must freeze the
+            // deadline verdict (the lease was still outstanding at the deadline).
+            lease.close()
+            runCurrent()
+            val frozen = assertNotNull(fixture.service.closeResult())
+            assertEquals(false, frozen.closed)
+            assertEquals("Screenshot", frozen.failedOwner)
+            assertTrue(frozen.unsettled >= 1)
+
+            lease.close()
+            runCurrent()
+            assertEquals(frozen, fixture.service.closeResult())
+        }
+
+    @Test
+    fun duplicateLeaseCloseIsIdempotentAndNeverNestsATurn() =
+        runTest {
+            val fixture = Fixture(this, strictTurns = true)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1))
+            val imageId = assertNotNull(fixture.service.view.latestId)
+            val lease = assertNotNull(fixture.service.acquire(imageId))
+
+            // Closing inside a turn must not nest another turn or throw; settlement is
+            // delivered by a fresh turn afterwards, exactly once despite the duplicate.
+            fixture.control.turn {
+                lease.close()
+                lease.close()
+            }
+            runCurrent()
+
+            val first = assertNotNull(fixture.service.acquire(imageId))
+            val second = assertNotNull(fixture.service.acquire(imageId))
+            assertNull(fixture.service.acquire(imageId))
+
+            first.close()
+            runCurrent()
+            val third = assertNotNull(fixture.service.acquire(imageId))
+            second.close()
+            third.close()
+            runCurrent()
+        }
+
+    @Test
+    fun selectionChangeRetainsReceivedImagesForOfflineSave() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1))
+            val imageId = assertNotNull(fixture.service.view.latestId)
+            assertEquals(imageId, fixture.service.view.displayedId)
+
+            fixture.service.onSelectionState(
+                SELECTION_ID + 1,
+                IDC_SESSION_ID,
+                connected = false,
+                version = null,
+            )
+
+            // Q1: the received cache survives the switch; only in-flight groups cancel.
+            assertEquals(imageId, fixture.service.view.latestId)
+            assertEquals(imageId, fixture.service.view.displayedId)
+            val lease = assertNotNull(fixture.service.acquire(imageId))
+            assertTrue(lease.jpeg.contentEquals(byteArrayOf(1)))
+            lease.close()
+            runCurrent()
+
+            fixture.service.save(imageId)
+            runCurrent()
+            assertEquals(1, fixture.images.saved.size)
+            assertTrue(
+                fixture.images.saved
+                    .single()
+                    .contentEquals(byteArrayOf(1)),
+            )
+            assertEquals(listOf("截图已保存"), fixture.notices)
         }
 
     private companion object {

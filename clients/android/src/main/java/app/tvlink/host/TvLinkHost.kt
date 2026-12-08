@@ -1,14 +1,7 @@
 package app.tvlink.host
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
-import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -47,17 +40,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
-import app.tvlink.app.CaptureAvailability
 import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
@@ -68,8 +57,6 @@ import app.tvlink.app.PropertyView
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
-import app.tvlink.app.ScreenshotImageLease
-import app.tvlink.app.ScreenshotView
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
 import app.tvlink.app.createApp
@@ -78,7 +65,6 @@ import app.tvlink.link.Channel
 import app.tvlink.link.MonotonicClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -146,6 +132,10 @@ private fun ConnectedScreen(
         }
         ChannelStatus("电视控制通道", snapshot.idc, clock, Modifier.padding(top = 12.dp))
         ChannelStatus("遥控通道", snapshot.ib, clock)
+        MainTabRow(app = app, currentTab = mainScreen.tab)
+        if (mainScreen.tab == Tab.MORE) {
+            MorePageRow(app = app, currentPage = mainScreen.more)
+        }
         if (isSettings) {
             SettingsSection(
                 ip = settings.ip,
@@ -171,19 +161,25 @@ private fun ConnectedScreen(
                 }
             }
             SystemPropertyCard(app = app, propertyView = snapshot.propertyView)
-        } else {
-            Button(
-                onClick = { app.openMore(MorePage.SETTINGS) },
-                modifier = Modifier.padding(top = 16.dp),
-            ) {
-                Text("设置")
+        }
+        when {
+            mainScreen.more == MorePage.SCREENSHOT -> {
+                ScreenshotPanel(app = app, screenshot = snapshot.screenshot)
             }
-        }
-        if (mainScreen.more == MorePage.SCREENSHOT) {
-            ScreenshotPanel(app = app, screenshot = snapshot.screenshot)
-        }
-        if (mainScreen.tab == Tab.REMOTE && mainScreen.more == null) {
-            RemotePanels(snapshot = snapshot, app = app)
+
+            mainScreen.more == MorePage.APPS -> {
+                Text("应用管理：即将推出", modifier = Modifier.padding(top = 16.dp))
+            }
+
+            mainScreen.tab == Tab.CAST && mainScreen.more == null -> {
+                Text("投屏：即将推出", modifier = Modifier.padding(top = 16.dp))
+            }
+
+            mainScreen.tab == Tab.REMOTE && mainScreen.more == null -> {
+                RemotePanels(snapshot = snapshot, app = app)
+            }
+
+            else -> {}
         }
         Button(
             onClick = { app.retry(Channel.IDC, snapshot.idc.selectionId) },
@@ -203,6 +199,92 @@ private fun ConnectedScreen(
         ) {
             Text("断开当前设备")
         }
+    }
+}
+
+/** Main-tab entry row (spec §3.1): remote / cast / more, owned by the app navigation. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun MainTabRow(
+    app: TvLinkApp,
+    currentTab: Tab,
+) {
+    Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        NavTabButton(label = "遥控", target = Tab.REMOTE, current = currentTab, app = app, modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.width(8.dp))
+        NavTabButton(label = "投屏", target = Tab.CAST, current = currentTab, app = app, modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.width(8.dp))
+        NavTabButton(label = "更多", target = Tab.MORE, current = currentTab, app = app, modifier = Modifier.weight(1f))
+    }
+}
+
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun NavTabButton(
+    label: String,
+    target: Tab,
+    current: Tab,
+    app: TvLinkApp,
+    modifier: Modifier = Modifier,
+) {
+    Button(
+        onClick = { app.openTab(target) },
+        enabled = target != current,
+        modifier = modifier,
+    ) {
+        Text(label)
+    }
+}
+
+/** More-tab subpage entry row (spec §3.1): screenshot / app management / settings. */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun MorePageRow(
+    app: TvLinkApp,
+    currentPage: MorePage?,
+) {
+    Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        NavMoreButton(
+            label = "截屏",
+            target = MorePage.SCREENSHOT,
+            current = currentPage,
+            app = app,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        NavMoreButton(
+            label = "应用管理",
+            target = MorePage.APPS,
+            current = currentPage,
+            app = app,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        NavMoreButton(
+            label = "设置",
+            target = MorePage.SETTINGS,
+            current = currentPage,
+            app = app,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun NavMoreButton(
+    label: String,
+    target: MorePage,
+    current: MorePage?,
+    app: TvLinkApp,
+    modifier: Modifier = Modifier,
+) {
+    Button(
+        onClick = { app.openMore(target) },
+        enabled = target != current,
+        modifier = modifier,
+    ) {
+        Text(label)
     }
 }
 
@@ -692,183 +774,6 @@ private fun TextCommandDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
-}
-
-/**
- * Screenshot page: single/burst capture with progress and end reason, a preview that
- * decodes the displayed frame off the main thread under a read lease, and saving that
- * exact displayed frame. On Android 6-9 the legacy write permission is requested first;
- * a denial keeps the image unsaved and says so.
- */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming", "LongMethod") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun ScreenshotPanel(
-    app: TvLinkApp,
-    screenshot: ScreenshotView,
-) {
-    val context = LocalContext.current
-    var permissionDenied by remember { mutableStateOf(false) }
-    var pendingSaveId by remember { mutableStateOf<Long?>(null) }
-    val permissionLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            val imageId = pendingSaveId
-            pendingSaveId = null
-            if (granted) {
-                imageId?.let { app.saveScreenshot(it) }
-            } else if (imageId != null) {
-                permissionDenied = true
-            }
-        }
-    val displayedId = screenshot.displayedId
-    var previewBitmap by remember(displayedId) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(displayedId) {
-        previewBitmap = null
-        if (displayedId != null) {
-            // The lease is captured into a variable before any suspension point after
-            // acquisition, and the acquire itself runs non-cancellably, so a frame switch
-            // or leaving the page can never strand an acquired lease without its close.
-            var lease: ScreenshotImageLease? = null
-            try {
-                lease =
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        app.acquireScreenshot(displayedId)
-                    }
-                val acquired = lease
-                if (acquired != null) {
-                    val decoded =
-                        withContext(Dispatchers.IO) {
-                            BitmapFactory.decodeByteArray(acquired.jpeg, 0, acquired.jpeg.size)
-                        }
-                    previewBitmap = decoded?.asImageBitmap()
-                }
-            } finally {
-                lease?.close()
-            }
-        }
-    }
-
-    fun onSave(imageId: Long) {
-        permissionDenied = false
-        val needsLegacyPermission =
-            Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                PackageManager.PERMISSION_GRANTED
-        if (needsLegacyPermission) {
-            pendingSaveId = imageId
-            permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        } else {
-            app.saveScreenshot(imageId)
-        }
-    }
-
-    val canCapture =
-        !screenshot.running &&
-            screenshot.availability in setOf(CaptureAvailability.AVAILABLE, CaptureAvailability.UNKNOWN)
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Text("电视截屏")
-        ScreenshotPreviewBox(bitmap = previewBitmap)
-        ScreenshotAvailabilityText(availability = screenshot.availability)
-        ScreenshotActionRow(
-            app = app,
-            canCapture = canCapture,
-            displayedId = displayedId,
-            onSave = { onSave(it) },
-        )
-        ScreenshotProgress(app = app, screenshot = screenshot, permissionDenied = permissionDenied)
-    }
-}
-
-/** Decoded preview surface; the bitmap arrives already decoded off the main thread. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun ScreenshotPreviewBox(bitmap: ImageBitmap?) {
-    Box(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp)
-                .height(200.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp)),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (bitmap != null) {
-            Image(bitmap = bitmap, contentDescription = "电视截图", modifier = Modifier.fillMaxSize())
-        } else {
-            Text("还没有截图，点击截屏按钮获取电视画面")
-        }
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun ScreenshotAvailabilityText(availability: CaptureAvailability) {
-    when (availability) {
-        CaptureAvailability.UNSUPPORTED -> {
-            Text("电视版本不支持截屏", modifier = Modifier.padding(top = 8.dp))
-        }
-
-        CaptureAvailability.UNKNOWN -> {
-            Text("能力未知，可尝试", modifier = Modifier.padding(top = 8.dp))
-        }
-
-        CaptureAvailability.NO_CONNECTION -> {
-            Text("电视控制通道不可用", modifier = Modifier.padding(top = 8.dp))
-        }
-
-        CaptureAvailability.AVAILABLE -> {}
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun ScreenshotActionRow(
-    app: TvLinkApp,
-    canCapture: Boolean,
-    displayedId: Long?,
-    onSave: (Long) -> Unit,
-) {
-    Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Button(onClick = { app.capture(burst = false) }, enabled = canCapture, modifier = Modifier.weight(1f)) {
-            Text("截屏")
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Button(onClick = { app.capture(burst = true) }, enabled = canCapture, modifier = Modifier.weight(1f)) {
-            Text("连拍 ×5")
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Button(
-            onClick = { displayedId?.let { onSave(it) } },
-            enabled = displayedId != null,
-            modifier = Modifier.weight(1f),
-        ) {
-            Text("保存")
-        }
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun ScreenshotProgress(
-    app: TvLinkApp,
-    screenshot: ScreenshotView,
-    permissionDenied: Boolean,
-) {
-    if (screenshot.planned > 0) {
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            Text("已收到 ${screenshot.received}/${screenshot.planned}", modifier = Modifier.weight(1f))
-            if (screenshot.running) {
-                TextButton(onClick = { app.cancelCapture() }) {
-                    Text("取消")
-                }
-            }
-        }
-    }
-    screenshot.endReason?.let { reason ->
-        Text(text = "结束原因：$reason", modifier = Modifier.padding(top = 8.dp))
-    }
-    if (permissionDenied) {
-        Text(text = "未获得写外部存储权限，截图未保存", modifier = Modifier.padding(top = 8.dp))
-    }
 }
 
 /** Settings-page system-property card: one read-only query at a time, result shown inline. */

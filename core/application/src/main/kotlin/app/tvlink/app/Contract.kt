@@ -6,7 +6,6 @@ import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.DiscoveryInput
 import app.tvlink.link.MonotonicClock
 import app.tvlink.link.WifiObservation
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -93,20 +92,14 @@ internal object MarkerOnlyScreenshotImages : ScreenshotImages {
 /**
  * A counted read lease on one retained screenshot. [jpeg] is a copy owned by the lease;
  * closing it returns the read slot and can unpin the preview frame. At most two leases
- * (preview decode and save) may be outstanding at once.
+ * (preview decode and save) may be outstanding at once. Closing is idempotent; the
+ * exactly-once release is owed to the service, which settles it in its control turn.
  */
-class ScreenshotImageLease internal constructor(
-    val imageId: Long,
-    val jpeg: ByteArray,
-    private val onRelease: () -> Unit,
-) : AutoCloseable {
-    private val isClosed = AtomicBoolean(false)
+interface ScreenshotImageLease : AutoCloseable {
+    val imageId: Long
+    val jpeg: ByteArray
 
-    override fun close() {
-        if (isClosed.compareAndSet(false, true)) {
-            onRelease()
-        }
-    }
+    override fun close()
 }
 
 /** Access to the single history file. The app serializes the calls and runs them off the UI thread. */

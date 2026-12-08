@@ -32,9 +32,6 @@ object IdcConst {
     const val ID_CMD_SCREENSHOT_REQ = 20900
     const val ID_CMD_SCREENSHOT_RESP = 21000
 
-    /** Lowest IDC login version (first login int) whose TV offers screenshot capture. */
-    const val SCREENSHOT_MIN_RCS_VERSION = 2_100_200_800
-
     /** Largest payload one VConn data frame may carry; larger payloads are never written. */
     const val MAX_VCONN_PAYLOAD_BYTES = 65_536
 

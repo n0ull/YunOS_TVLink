@@ -64,12 +64,14 @@ class IdcTransportTest {
                     transport.close()
                 }
             }
-            ScriptedTv(loginVersion = IdcConst.SCREENSHOT_MIN_RCS_VERSION).use { tv ->
+            // A positive login version is preserved verbatim; the screenshot version gate
+            // itself is application policy and lives in :application, not in Protocol.
+            ScriptedTv(loginVersion = 2_100_200_800).use { tv ->
                 val transport = IdcTransport("127.0.0.1", tv.port)
                 try {
                     val info = transport.connectAndLogin(3000, IdcLoginType.NORMAL)
                     assertNotNull(info)
-                    assertEquals(IdcConst.SCREENSHOT_MIN_RCS_VERSION, info.rcsVersion)
+                    assertEquals(2_100_200_800, info.rcsVersion)
                 } finally {
                     transport.close()
                 }

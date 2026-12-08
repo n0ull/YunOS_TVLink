@@ -22,17 +22,32 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
+ * Lowest IDC login version (first login int) whose TV offers screenshot capture.
+ * Application policy, not wire protocol: Protocol only decodes the version.
+ */
+internal const val SCREENSHOT_MIN_RCS_VERSION = 2_100_200_800
+
+/**
  * Owns screenshot capture for one selection: the login-version gate, session-scoped
  * request ids, burst scheduling, the 8 MiB image budget, preview pinning, and saving.
  *
  * A frame is registered in flight before its request is written, so a reply that arrives
  * ahead of the write settlement still counts; a failed write cleans the frame up instead.
- * At most two capture groups may be unfinished at once. Received images are retained by
- * image id (oldest non-pinned, unread entries are evicted over budget), the preview frame
- * stays pinned while a preview read lease is held, and saving always writes the exact
- * image id the caller pinned — never the background latest frame. Replies are copied out
- * of the inbound event inside the turn, so the inbound frame quota is returned as soon as
- * delivery processing ends and no payload is retained through the frame.
+ * Admission and handle registration happen in the same control turn, so a cancel can
+ * never slip between enqueueing a frame and seeing its handle. At most two capture
+ * groups may be unfinished at once. Received images are retained by image id (oldest
+ * non-pinned, unread entries are evicted over budget); budget room for an incoming
+ * frame is freed before its raw bytes are reserved, so resident plus raw bytes never
+ * exceed the budget even transiently. The 8 MiB budget covers only resident and raw
+ * bytes; lease `copyOf()` copies are capped independently by the two-reader bound.
+ * Latest/displayed follow arrival order, never decode-settlement order, so a slowly
+ * decoding early frame cannot rewind the preview past a later one. Received images
+ * survive selection changes and disconnects for offline saving; only in-flight groups
+ * of the old session are cancelled. The preview frame stays pinned while a preview
+ * read lease is held, and saving always writes the exact image id the caller pinned —
+ * never the background latest frame. Replies are copied out of the inbound event
+ * inside the turn, so the inbound frame quota is returned as soon as delivery
+ * processing ends and no payload is retained through the frame.
  */
 @Suppress("LongParameterList") // The service wires the same turn, clock and write port as its siblings.
 internal class ScreenshotService(
@@ -62,6 +77,9 @@ internal class ScreenshotService(
         var isStarted: Boolean = false
 
         var state: FrameState = FrameState.WAITING
+
+        /** Arrival order assigned in the inbound turn; zero until a valid reply lands. */
+        var arrivalSeq: Long = 0L
     }
 
     private class Group(
@@ -96,10 +114,26 @@ internal class ScreenshotService(
         val isReleased = AtomicBoolean(false)
     }
 
+    /** Lease implementation: exactly-once release via [AtomicBoolean], settled by the service. */
+    private class ScreenshotLeaseImpl(
+        override val imageId: Long,
+        override val jpeg: ByteArray,
+        private val onRelease: (ScreenshotImageLease) -> Unit,
+    ) : ScreenshotImageLease {
+        private val isClosed = AtomicBoolean(false)
+
+        override fun close() {
+            if (isClosed.compareAndSet(false, true)) {
+                onRelease(this)
+            }
+        }
+    }
+
     private class StoredImage(
         val id: Long,
         val selectionId: Long,
         val jpeg: ByteArray,
+        val arrivalSeq: Long,
     ) {
         var previewReaders: Int = 0
         var saveReaders: Int = 0
@@ -131,6 +165,8 @@ internal class ScreenshotService(
     private var latestId: Long? = null
     private var displayedId: Long? = null
     private var nextImageId = 0L
+    private var nextArrivalSeq = 0L
+    private var latestArrivalSeq = 0L
 
     private val jobsLock = Any()
     private val jobs = mutableSetOf<Job>()
@@ -143,8 +179,14 @@ internal class ScreenshotService(
     private var saveDeadlineJob: Job? = null
     private var saveTimedOut = false
 
+    @Volatile
     private var isClosed = false
+
+    @Volatile
     private var closeDeadlineMillis = 0L
+
+    /** Deadline-frozen close verdict, guarded by [jobsLock]; written at most once. */
+    private var frozenCloseReport: CloseReport? = null
 
     fun capture(
         burst: Boolean,
@@ -272,9 +314,7 @@ internal class ScreenshotService(
         if (outstandingReaders.get() >= MAX_READERS) return null
         entry.previewReaders++
         outstandingReaders.incrementAndGet()
-        lateinit var lease: ScreenshotImageLease
-        lease =
-            ScreenshotImageLease(imageId, entry.jpeg.copyOf()) { releasePreview(lease) }
+        val lease = ScreenshotLeaseImpl(imageId, entry.jpeg.copyOf()) { released -> releasePreview(released) }
         synchronized(jobsLock) { previewLeases += lease }
         return lease
     }
@@ -319,27 +359,52 @@ internal class ScreenshotService(
         val drained = images.values.filter { it.totalReaders() == 0 }
         drained.forEach { removeImageLocked(it) }
         publish()
-    }
-
-    /** Null while unsettled work may still finish before the deadline; the count once due. */
-    fun closeResult(): CloseReport? {
-        if (!isClosed) return CloseReport(closed = true)
-        val unsettled = unsettledCount()
-        if (unsettled == 0) return CloseReport(closed = true)
-        return if (clock.nowMillis() >= closeDeadlineMillis) {
-            CloseReport(closed = false, failedOwner = OWNER, unsettled = unsettled)
-        } else {
-            null
+        synchronized(jobsLock) {
+            if (frozenCloseReport == null && jobs.isEmpty() && previewLeases.isEmpty()) {
+                frozenCloseReport = CloseReport(closed = true)
+            }
         }
     }
 
-    private fun unsettledCount(): Int = synchronized(jobsLock) { jobs.size + previewLeases.size }
+    /**
+     * Null while unsettled work may still finish before the deadline; the verdict once
+     * due. The first verdict reached (settled, or the deadline expiring with work
+     * outstanding) is frozen: a late release after the deadline never rewrites it.
+     */
+    fun closeResult(): CloseReport? {
+        if (!isClosed) return CloseReport(closed = true)
+        expireCloseLocked()
+        return synchronized(jobsLock) {
+            frozenCloseReport?.let { return@synchronized it }
+            if (jobs.isEmpty() && previewLeases.isEmpty()) {
+                CloseReport(closed = true).also { frozenCloseReport = it }
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
+     * Freezes the failure verdict when the common close deadline has passed with work
+     * still outstanding. Settlement turns call this before dropping their own count,
+     * so a release landing after the deadline is still reported as unsettled at it.
+     */
+    private fun expireCloseLocked() {
+        if (!isClosed || clock.nowMillis() < closeDeadlineMillis) return
+        synchronized(jobsLock) {
+            if (frozenCloseReport != null) return
+            val unsettled = jobs.size + previewLeases.size
+            if (unsettled > 0) {
+                frozenCloseReport = CloseReport(closed = false, failedOwner = OWNER, unsettled = unsettled)
+            }
+        }
+    }
 
     private fun availability(): CaptureAvailability =
         when {
             !isConnected || trackedIdcSessionId == 0L -> CaptureAvailability.NO_CONNECTION
             rcsVersion == null -> CaptureAvailability.UNKNOWN
-            checkNotNull(rcsVersion) < IdcConst.SCREENSHOT_MIN_RCS_VERSION -> CaptureAvailability.UNSUPPORTED
+            checkNotNull(rcsVersion) < SCREENSHOT_MIN_RCS_VERSION -> CaptureAvailability.UNSUPPORTED
             else -> CaptureAvailability.AVAILABLE
         }
 
@@ -370,10 +435,6 @@ internal class ScreenshotService(
         try {
             for (frame in group.frames) {
                 if (group.isFinished || isClosed) return
-                control.turn {
-                    if (!group.isFinished) frame.isStarted = true
-                }
-                if (group.isFinished || isClosed) return
                 if (!sendFrame(group, frame)) return
                 if (!group.isFinished && frame.index < group.frames.lastIndex) {
                     clock.sleep(BURST_GAP_MS)
@@ -385,65 +446,86 @@ internal class ScreenshotService(
         }
     }
 
-    /** Writes one registered frame; false means the group loop must stop (all settled or gone). */
+    /**
+     * Writes one frame; false means the group loop must stop (all settled or gone).
+     * Registration is atomic with admission: the finished/closed check, the enqueue and
+     * installing the handle into [Group.currentHandle] all happen in one control turn,
+     * so a cancel either runs first (nothing is enqueued) or afterwards (it revokes the
+     * installed handle). No window lets a frame reach the wire after its group finished.
+     */
     private suspend fun sendFrame(
         group: Group,
         frame: Frame,
     ): Boolean {
         val body = IdcCodec.encodeScreenshotRequestBody(frame.wireId)
-        val admission =
-            writeFrame(group.selectionId, group.idcSessionId, IdcConst.ID_CMD_SCREENSHOT_REQ, body)
-        val handle =
-            when (admission) {
-                is IdcFrameAdmission.Accepted -> {
-                    admission.handle
-                }
-
-                IdcFrameAdmission.Unavailable -> {
-                    control.turn {
-                        frame.state = FrameState.NOT_WRITTEN
-                        group.frames
-                            .drop(frame.index + 1)
-                            .forEach { if (it.state == FrameState.WAITING) it.state = FrameState.NOT_WRITTEN }
-                        maybeFinishLocked(group)
-                    }
-                    return false
-                }
-            }
-        if (group.isFinished) {
-            // The group was cancelled or timed out while admission was being granted;
-            // this write must never reach the wire.
-            handle.revoke()
-            handle.release()
-            return false
-        }
-        group.currentHandle = handle
+        var handle: IdcFrameWriterHandle? = null
+        control.turn { handle = admitFrameLocked(group, frame, body) }
+        val admittedHandle = handle ?: return false
         var outcome: IdcTransport.WriteResult? = null
         try {
             val remaining = group.timeoutMillis - elapsedSince(group)
             outcome =
-                if (remaining <= 0) null else withTimeoutOrNull(remaining) { handle.result.await() }
-            if (outcome == null) handle.revoke()
+                if (remaining <= 0) null else withTimeoutOrNull(remaining) { admittedHandle.result.await() }
+            if (outcome == null) admittedHandle.revoke()
         } catch (error: CancellationException) {
-            handle.revoke()
+            admittedHandle.revoke()
             throw error
         } finally {
-            handle.release()
-            if (group.currentHandle === handle) group.currentHandle = null
+            admittedHandle.release()
+            if (group.currentHandle === admittedHandle) group.currentHandle = null
         }
         val settledOutcome = outcome
-        control.turn {
-            if (frame.state == FrameState.WAITING) {
-                frame.state =
-                    when (settledOutcome) {
-                        is IdcTransport.WriteResult.Written -> FrameState.WAITING
-                        is IdcTransport.WriteResult.NotWritten -> FrameState.NOT_WRITTEN
-                        else -> FrameState.UNCONFIRMED
-                    }
-            }
-            maybeFinishLocked(group)
-        }
+        control.turn { settleFrameWriteLocked(group, frame, settledOutcome) }
         return !group.isFinished
+    }
+
+    private fun admitFrameLocked(
+        group: Group,
+        frame: Frame,
+        body: ByteArray,
+    ): IdcFrameWriterHandle? {
+        if (group.isFinished || isClosed) return null
+        frame.isStarted = true
+        val admission = writeFrame(group.selectionId, group.idcSessionId, IdcConst.ID_CMD_SCREENSHOT_REQ, body)
+        return when (admission) {
+            is IdcFrameAdmission.Accepted -> {
+                if (group.isFinished || isClosed) {
+                    // Cancellation re-entered during admission on this same turn:
+                    // revoke here, in the turn, and never register the handle.
+                    admission.handle.revoke()
+                    admission.handle.release()
+                    null
+                } else {
+                    group.currentHandle = admission.handle
+                    admission.handle
+                }
+            }
+
+            IdcFrameAdmission.Unavailable -> {
+                frame.state = FrameState.NOT_WRITTEN
+                group.frames
+                    .drop(frame.index + 1)
+                    .forEach { if (it.state == FrameState.WAITING) it.state = FrameState.NOT_WRITTEN }
+                maybeFinishLocked(group)
+                null
+            }
+        }
+    }
+
+    private fun settleFrameWriteLocked(
+        group: Group,
+        frame: Frame,
+        settledOutcome: IdcTransport.WriteResult?,
+    ) {
+        if (frame.state == FrameState.WAITING) {
+            frame.state =
+                when (settledOutcome) {
+                    is IdcTransport.WriteResult.Written -> FrameState.WAITING
+                    is IdcTransport.WriteResult.NotWritten -> FrameState.NOT_WRITTEN
+                    else -> FrameState.UNCONFIRMED
+                }
+        }
+        maybeFinishLocked(group)
     }
 
     private fun elapsedSince(group: Group): Long = clock.nowMillis() - group.startedAtMillis
@@ -471,6 +553,7 @@ internal class ScreenshotService(
         val (group, frame) = match
         if (!frame.isStarted || frame.state != FrameState.WAITING) return
         frame.state = FrameState.DECODING
+        frame.arrivalSeq = ++nextArrivalSeq
         val jpeg = response.jpeg
         if (jpeg.isEmpty() || jpeg.size > imageBudgetBytes - residentBytes - rawBytes + evictableBytesLocked()) {
             frame.state = FrameState.IMAGE_UNAVAILABLE
@@ -478,6 +561,10 @@ internal class ScreenshotService(
             publish()
             return
         }
+        // Free budget before reserving: evicting evictable old frames in this same turn
+        // keeps residentBytes + rawBytes <= imageBudgetBytes true at every instant,
+        // with no transient overshoot while this frame is still decoding.
+        evictForLocked(jpeg.size)
         rawBytes += jpeg.size
         launchDecode(group, frame, jpeg, RawReservation())
     }
@@ -519,11 +606,12 @@ internal class ScreenshotService(
             runCatching { screenshotImages.isDecodable(jpeg) }.getOrDefault(false)
         val wasCancelled = !currentCoroutineContext().isActive
         control.turn {
+            expireCloseLocked()
             if (reservation.isReleased.compareAndSet(false, true)) {
                 rawBytes -= jpeg.size
             }
             if (!group.isFinished && frame.state == FrameState.DECODING) {
-                if (valid && retainImageLocked(group, jpeg)) {
+                if (valid && retainImageLocked(group, frame, jpeg)) {
                     frame.state = FrameState.RECEIVED
                 } else {
                     frame.state = FrameState.IMAGE_UNAVAILABLE
@@ -537,17 +625,24 @@ internal class ScreenshotService(
 
     private fun retainImageLocked(
         group: Group,
+        frame: Frame,
         jpeg: ByteArray,
     ): Boolean {
         evictForLocked(jpeg.size)
         if (jpeg.size > imageBudgetBytes - residentBytes - rawBytes) return false
         val id = ++nextImageId
-        images[id] = StoredImage(id, group.selectionId, jpeg)
+        images[id] = StoredImage(id, group.selectionId, jpeg, frame.arrivalSeq)
         residentBytes += jpeg.size
-        latestId = id
-        val isPreviewPinned =
-            synchronized(jobsLock) { previewLeases.any { it.imageId == displayedId } }
-        if (!isPreviewPinned) displayedId = id
+        // Latest follows arrival order, not settlement order: a frame that arrived
+        // earlier but decoded later must not rewind latest/displayed past a frame
+        // that arrived after it. It is still retained and saveable by its own id.
+        if (frame.arrivalSeq > latestArrivalSeq) {
+            latestArrivalSeq = frame.arrivalSeq
+            latestId = id
+            val isPreviewPinned =
+                synchronized(jobsLock) { previewLeases.any { it.imageId == displayedId } }
+            if (!isPreviewPinned) displayedId = id
+        }
         return true
     }
 
@@ -584,6 +679,7 @@ internal class ScreenshotService(
         val wasCancelled = !currentCoroutineContext().isActive
         val settledResult = result
         control.turn {
+            expireCloseLocked()
             if (saveReleased.compareAndSet(false, true)) {
                 outstandingReaders.decrementAndGet()
                 entry.saveReaders = (entry.saveReaders - 1).coerceAtLeast(0)
@@ -607,23 +703,36 @@ internal class ScreenshotService(
             is ScreenshotSaveResult.Failed -> "截图保存失败：${result.reason}"
         }
 
+    /**
+     * Lease release entry: [ScreenshotLeaseImpl.close] may run on any thread, including
+     * inside a control turn, so settlement is always delivered through a fresh coroutine
+     * turn instead of nesting one. Inside that single turn the reader count, the lease
+     * registry, the entry pin count, the displayed advance and close cleanup all move
+     * together — no observable half-released state.
+     */
     private fun releasePreview(lease: ScreenshotImageLease) {
-        outstandingReaders.decrementAndGet()
-        synchronized(jobsLock) { previewLeases -= lease }
-        control.turn {
-            val entry = images[lease.imageId]
-            if (entry != null) {
-                entry.previewReaders = (entry.previewReaders - 1).coerceAtLeast(0)
-                if (entry.id == displayedId) {
-                    val stillPinned =
-                        synchronized(jobsLock) { previewLeases.any { it.imageId == displayedId } }
-                    if (!stillPinned) {
-                        latestId?.takeIf { images.containsKey(it) }?.let { displayedId = it }
+        scope.launch {
+            control.turn {
+                expireCloseLocked()
+                val wasTracked =
+                    synchronized(jobsLock) { previewLeases.remove(lease) }
+                if (wasTracked) {
+                    outstandingReaders.decrementAndGet()
+                    val entry = images[lease.imageId]
+                    if (entry != null) {
+                        entry.previewReaders = (entry.previewReaders - 1).coerceAtLeast(0)
+                        if (entry.id == displayedId) {
+                            val stillPinned =
+                                synchronized(jobsLock) { previewLeases.any { it.imageId == displayedId } }
+                            if (!stillPinned) {
+                                latestId?.takeIf { images.containsKey(it) }?.let { displayedId = it }
+                            }
+                        }
+                        if (isClosed && entry.totalReaders() == 0) removeImageLocked(entry)
                     }
                 }
-                if (isClosed && entry.totalReaders() == 0) removeImageLocked(entry)
+                publish()
             }
-            publish()
         }
     }
 

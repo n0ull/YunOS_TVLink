@@ -259,8 +259,9 @@ class CastAndScreenshotAcceptanceTest {
                 app.openMore(MorePage.SCREENSHOT)
 
                 app.capture(burst = true)
-                advance(0)
-                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it is TvMessage.ScreenshotRequest } == 1
+                }
                 advance(299)
                 assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
                 advance(1)
@@ -350,6 +351,9 @@ class CastAndScreenshotAcceptanceTest {
                 val latestLease = assertNotNull(app.acquireScreenshot(latestId))
                 assertContentEquals(latestFrame, latestLease.jpeg)
                 latestLease.close()
+                // Lease release settles on a fresh control turn; drain it at the current
+                // virtual instant so the save below sees the freed reader slot.
+                advance(0)
 
                 app.saveScreenshot(displayedId)
                 advance(1_000)
@@ -370,8 +374,9 @@ class CastAndScreenshotAcceptanceTest {
                 app.openMore(MorePage.SCREENSHOT)
 
                 app.capture(burst = true)
-                advance(0)
-                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it is TvMessage.ScreenshotRequest } == 1
+                }
 
                 app.cancelCapture()
                 advance(2_000)
