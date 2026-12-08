@@ -92,7 +92,8 @@
 - **模块**包括经 `DeviceSelection` 使用 IDC 的 Screenshot，以及 Host 的截屏页、图片保存和 Android 6–9 写权限。
 - **隐藏知识**：`rcsVersion >= 2100200800` 版本门；会话内请求 ID 不复用；连拍预留；应答可先于 Written；8 MiB 图片预算；最多 2 个读取和 2 组在途截取；保存固定 `ImageRef`；关闭时余额报告；MediaStore `Pictures/TVLink`。
 - **完成标准**：S11 的 4 个测试通过。只需 IDC 的用例显式使用 `ib = false`；需要双通道的用例注明前置切片 3。
-- **状态** [x] 完成。S11 的 6 项（原 4 项加固定预览帧保存与取消连拍）通过，S1–S9/S13–S16 回归通过（定向验收 76 项；S10/S12 为切片 8/9 的既有失败）。Protocol 补齐截屏请求/应答编解码（20900/21000、1280×720 q90 参数、`dummy` 段加 LPBytes JPEG）与版本门常量，登录版本 0 报告为无版本、正值沿握手进入 `DeviceSelection.State.rcsVersion` 并在掉线时清除；近 1 MiB 的合法 JPEG 帧可完整通过既有帧读取上限。Screenshot 落地版本门（低于门限不发请求、未知提示「能力未知，可尝试」并允许尝试）、会话内请求 ID 预留、连拍 5 帧按写出结算后间隔 300ms、先登记在途再写出（应答可先于 Written 到达，写失败清理帧）、最多 2 组未结束截取（含仍在解码的退休组）、8 MiB 图片预算淘汰最旧的非固定非读取帧、最多 2 个图片读取租约；预览租约固定显示帧，与后台最新帧并存时 `saveScreenshot(imageId)` 只写固定帧的精确字节，保存 5 秒未确认只结束等待；关闭时在途截取、未结清保存与未释放租约汇入 `CloseReport`（所有者 `Screenshot`）。截屏应答在回合内复制 JPEG 后归还入站帧额度。Host 提供截屏页（单帧/连拍/取消/预览/保存/进度与结束原因/版本门文案），预览解码在 IO 上持租约完成且不阻塞主线程，保存经 MediaStore 写 `Pictures/TVLink`，Android 6–9 先请求写权限、拒绝不保存，清单已补 `WRITE_EXTERNAL_STORAGE maxSdkVersion=28`。验收回环电视以真实 IDC 帧应答排队的 JPEG 并以登录版本 0 表示未知版本。受影响模块单测（Protocol 97、DeviceLink 100、AppControl 107、Android 8）、5 模块 ktlint/detekt、架构检查和 APK 组装通过。
+- **状态** [x] 完成。S11 的 6 项（原 4 项加固定预览帧保存与取消连拍）通过，S1–S9/S13–S16 回归通过（复盘 #2 修正后定向验收 77 项，单测 Protocol 100、DeviceLink 102、AppControl 122、Android 8；S10/S12 为切片 8/9 的既有失败）。Protocol 补齐截屏请求/应答编解码（20900/21000、1280×720 q90 参数、`dummy` 段加 LPBytes JPEG），登录版本 0 报告为无版本、正值沿握手进入 `DeviceSelection.State.rcsVersion` 并在掉线时清除；近 1 MiB 的合法 JPEG 帧可完整通过既有帧读取上限。Screenshot 自持版本门常量并落地版本门（低于门限不发请求、未知提示「能力未知，可尝试」并允许尝试）、会话内请求 ID 预留、连拍 5 帧按写出结算后间隔 300ms、单回合原子登记与写出（应答可先于 Written 到达，写失败清理帧）、最多 2 组未结束截取（含仍在解码的退休组）、按到达序推进最新帧、8 MiB 图片预算先淘汰再预留（仅计待解码原图 + 驻留缓存，读者 `copyOf()` 副本由最多 2 个全局并发读租约 × 1 MiB 帧上限独立封顶）、换台/断线保留已收截图队列供离线保存；预览解码完成前保持旧画面不闪白，保存严格绑定已呈现帧的 `imageId`（Android 6–9 权限弹窗期间持租约防淘汰），保存 5 秒未确认只结束等待；关闭截止点冻结未结清截取、保存与租约并汇入 `CloseReport`（所有者 `Screenshot`）。截屏应答在回合内复制 JPEG 后归还入站帧额度。`Contract.kt` 的 `ScreenshotImageLease` 为纯 Kotlin 接口，异步单回合释放不重入。Host 在 `ConnectedScreen` 补齐主 Tab 与「更多」子页导航（含截屏页入口），预览解码在 IO 持租约完成，保存经 MediaStore 写 `Pictures/TVLink`，Android 6–9 先请求写权限、拒绝不保存，清单已补 `WRITE_EXTERNAL_STORAGE maxSdkVersion=28`。验收回环电视以真实 IDC 帧应答排队的 JPEG 并以登录版本 0 表示未知版本，S11 连拍与取消等待改为不推进虚拟时钟的确定性等待。受影响模块单测、5 模块 ktlint/detekt、架构检查和 APK 组装通过。
+- **复盘 #2（切片 5+6+7）落地**：架构保持五模块与单回合不变，已按复盘 #2 落实 **C1**（`IdcModuleRef` 结构化 `ModuleKey`、FIFO 执行时首写 SYN 结算、`IdcTransport.WriteResult` 三态、删除 `PendingIdcWrite` 转发层、ASR 仅在 stop 确定未写时补发、通用命令拒绝 VConn 报文）、**C3**（`writeIb` 校验 `selectionId + ibSessionId`、防早松手跨会话迟到 UP、`sessionHasNonNeutralAxes` 归 Remote 会话、`modeEpoch` 贯穿 Remote→快照→Host、手柄十字键不回退 IDC、0.10 死区归 Remote）、**C2**（上述截屏统一资源账、预览提交契约与 Host 完整导航），以及 S13 设置卡行内错误提示与 S9/S11 确定性等待收紧（提交 `c0c8f48`、`9938d32`）。
 - **前置**：切片 2。
 
 ### 切片 8：S10 投屏
@@ -101,7 +102,7 @@
 - **模块**包括从 DeviceLink 获取当前选台有效路由的 Cast，以及 Host 的投屏页、选媒、SAF 和缓存。
 - **隐藏知识**：ddh 端口优先、13520/13521 兜底；`/rate` 整数；不推 `/event` 时轮询、完成即停；严格 `Content-Length`、短正文/超长正文处理；先武装再写；10 秒判死；`setmedia` 四类结果；HTTP 注册表、Range/416、来源 IP、HEAD/404/405/query、写超时；读者租约；2 份内容容量与 `uncertain`；双控制会话；MIME 优先级；缓存清理。
 - **完成标准**：S10 的测试通过；另加两项验收：写超时（客户端打开响应后停止读取，服务器在超时后关闭连接并归还读取额度）；IPv6 选台后电视能回拉媒体（URL 使用对应地址族，来源按规范化地址校验）。只需 IDC 的用例显式使用 `ib = false`；需要双通道的用例注明前置切片 3。
-- **前置**为切片 2 的 IDC 连接。
+- **前置**为切片 2 的 IDC 连接；开工先落实复盘 #2 **C5**（Protocol 从已接纳 Socket 提供实际本地/对端端点，DeviceLink 交付带选台、IDC 会话身份与地址族的有效路由，Cast 的 IPv4/IPv6 验收直接选对应回环地址并仅注入端口）。
 
 ### 切片 9：S12 应用管理
 
@@ -109,7 +110,7 @@
 - **模块**包括经 `DeviceSelection` 使用 IDC 的 Apps，以及 Host 的应用管理页。
 - **隐藏知识**：RPM 唤醒→系统信息→分页；requestId 跨页保持；整页拒绝语义；安装结果 2=下载开始；安装状态推送无事件 ID；8 个副作用槽；30 秒卸载令牌。
 - **完成标准**：S12 的 6 个测试通过。只需 IDC 的用例显式使用 `ib = false`；需要双通道的用例注明前置切片 3。
-- **前置**：切片 2。
+- **前置**：切片 2；开工先落实复盘 #2 **C6**（DeviceLink 提供带会话身份的 IDC 订阅过滤及「接纳会话 → 初始目录 → 上下线」有序回合交付，AppControl 完成一次选台交付与领域更新后合并发布一致快照）。
 
 ### 切片 10：发布条件收口
 
@@ -149,7 +150,9 @@
 ## 未决问题
 
 - R6 确认独立 `:acceptance` 使用的 Android 插件与实际单测任务名。当前 JVM 入口是 `:acceptance:test`。
-- **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型。签收随 R6 发布门禁复核。
+- **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型（`ScreenshotImageLease` 中的 `AtomicBoolean` 已在复盘 #2 C2 迁出 `Contract.kt`；切片 8 的 `MediaSource`/`MediaInput` 须直接使用纯 Kotlin common 签名）。签收随 R6 发布门禁复核。
+- **C5（切片 8 开工落实）**：DeviceLink 交付已接纳 IDC 会话的有效路由（选台、会话、本地/对端地址与地址族），供 Cast 生成同地址族媒体 URL 与来源校验。
+- **C6（切片 9 开工落实）**：明确 IDC 订阅过滤、初始目录与上下线交付顺序，以及 `AppControl.applySelection` 的一致快照发布。
 
 ## 架构检查方案
 
