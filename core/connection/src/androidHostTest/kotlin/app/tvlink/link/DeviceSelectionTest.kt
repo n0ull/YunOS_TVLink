@@ -10,7 +10,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class DeviceSelectionTest {
@@ -90,37 +89,6 @@ class DeviceSelectionTest {
             } finally {
                 selection.close()
             }
-        }
-    }
-
-    @Test
-    fun concurrentCloseSharesOneSettledReport() {
-        LoopbackTv(responseDelayMs = 800).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
-            val immediate =
-                object : ControlAccess {
-                    override fun <T> turn(block: () -> T): T = block()
-                }
-            selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediate) { }
-
-            val startLatch = CountDownLatch(1)
-            val reports = arrayOfNulls<CloseReport>(2)
-            val closers =
-                List(2) { index ->
-                    Thread({
-                        startLatch.await()
-                        reports[index] = selection.close()
-                    }).apply {
-                        isDaemon = true
-                        start()
-                    }
-                }
-            startLatch.countDown()
-            closers.forEach { it.join(6000) }
-
-            assertFalse(closers.any { it.isAlive })
-            assertEquals(CloseReport(closed = true), reports[0])
-            assertSame(reports[0], reports[1])
         }
     }
 

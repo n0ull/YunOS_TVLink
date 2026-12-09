@@ -1,6 +1,6 @@
 package app.tvlink.app
 
-import app.tvlink.link.isIpLiteral
+import app.tvlink.protocol.IpLiterals
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.Properties
@@ -60,7 +60,7 @@ object HistoryRecordCodec {
     }
 
     private fun DeviceTarget.isValidHistoryTarget(): Boolean {
-        if (!isIpLiteral(ip) || projectionPort !in 0..65535) return false
+        if (!IpLiterals.isIpLiteral(ip) || projectionPort !in 0..65535) return false
         val fields = listOf(name to 256, model to 256, uuid to 256, mac to 64)
         return fields.all { (text, limit) ->
             text.length <= limit && Charsets.UTF_8.newEncoder().canEncode(text) &&

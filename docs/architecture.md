@@ -6,12 +6,12 @@
 
 | 模块 | Gradle | 职责 · 公共接口 · 拥有的状态 · 允许依赖 |
 |---|---|---|
-| Protocol | `:protocol` | 拥有 IDC/IB 线协议编解码及每条 Socket 的握手、读取、写 FIFO、保活与写出结算（`IdcCodec`、`IbCodec`、`IdcTransport`、`IbTransport`）。无项目依赖。 |
-| DeviceLink | `:connection` | 通过 `Discovery` 提供发现，通过 `DeviceSelection` 提供选台和通道访问。拥有 `selectionId`、三级租约、连接槽、重试与写入申请额度、入站帧额度、模块实例、扫描世代和有效路由。依赖 Protocol。 |
-| AppControl | `:application` | 通过 `createApp`、`PlatformServices` 和 `TvLinkApp` 装配应用并接收动作。拥有 `ControlLoop`、`AppSnapshot`、导航、提示队列、启动恢复资格和关闭报告。依赖 DeviceLink、Protocol。 |
+| Protocol | `:protocol` | 拥有 IDC/IB 线协议编解码、IP 字面量校验与规范化，以及每条 Socket 的握手、读取、写 FIFO、心跳／保活与写出结算（`IdcCodec`、`IbCodec`、`IpLiterals`、`IdcTransport`、`IbTransport`）。无项目依赖。 |
+| DeviceLink | `:connection` | 通过 `Discovery` 提供发现，通过 `DeviceSelection` 提供选台和通道访问。拥有 `selectionId`、IDC/IB 当前会话与重连调度、IB 在途写入额度、模块实例、扫描世代、Wi-Fi 身份与有效路由。依赖 Protocol。 |
+| AppControl | `:application` | 通过 `createApp`、`PlatformServices` 和 `TvLinkApp` 装配应用并接收动作。拥有 `ControlLoop`、`AppSnapshot`（回合末单次发布）、导航、提示队列、启动恢复资格和关闭流程。依赖 DeviceLink、Protocol。 |
 | Remote | `:application` | 拥有按键、触控板、手柄、方向盘的模式意图、手势代际和连续输入（`RcController`、`InputSession`）。在应用回合内使用 DeviceLink 通道。 |
-| Cast | `:application` | 拥有投屏控制、选媒、HTTP 供片、媒体注册表、缓存引用计数和容量（`CastFeature`、`CastPicker`、`MediaHttpServer`）。使用 DeviceLink 提供的当前选台有效路由生成对应地址族的媒体 URL，按规范化地址校验来源。接收可分段读取、可关闭的媒体来源。 |
-| Screenshot | `:application` | 截屏请求、图片额度、保存（`Screenshot`）；拥有请求 ID、帧状态、图片预算、读取租约；同上 |
+| Cast | `:application` | 拥有投屏控制、选媒、HTTP 供片与缓存生命周期（`CastFeature`、`CastController`、`MediaHttpServer`）。使用 DeviceLink 提供的当前选台有效路由生成对应地址族的媒体 URL，按规范化地址校验来源。接收可分段读取、可关闭的媒体来源。 |
+| Screenshot | `:application` | 截屏请求、有界图片缓存（保留当前预览与最新帧）与保存（`ScreenshotService`）；拥有请求 ID、帧状态与图片预算；同上 |
 | Apps | `:application` | RPM 模块、列表、副作用与 RPM 编解码（`Apps`）；拥有模块就绪、列表、操作槽、卸载确认；同上 |
 | TextCommand | `:application` | 文本指令会话与 ASR 编解码（`AsrTextService`）；拥有 ASR 会话；在 AppControl 回合内使用 DeviceLink 访问（同一模块内） |
 | SystemProperties | `:application` | 系统属性查询（`SysPropService`）：只读校验、应答匹配与超时；报文类型沿用 Protocol 的 IDC 编解码；拥有属性请求；同上 |
@@ -36,25 +36,24 @@ Host 与 Acceptance 通过 `PlatformServices` 提供输入，通过 `createApp` 
 
 ## 不变式
 
-- 领域所有者在应用回合内变更业务状态。`AppSnapshot` 从所有者的状态生成，供界面读取。
+- 领域所有者在应用回合内变更业务状态。`AppSnapshot` 在每个回合结束时统一刷新一次，供界面读取。
 - 每个职责由其所属模块提供单一实现。平台能力优先通过接口注入，`expect`/`actual` 仅用于缺少公共接口的极小原语。
-- DeviceLink 校验选台与会话，管理申请额度并交付类型化写出结果。Protocol 负责报文体编码并给出实际写出结果。Remote 依据写出结算推进输入流、已发送的按键和轴状态。
+- DeviceLink 校验选台与会话，管理 IB 写入额度并交付类型化写出结果。Protocol 负责报文体编码并给出实际写出结果。Remote 依据写出结算推进输入流、已发送的按键和轴状态。
 - DeviceLink 持有一份有效 Wi-Fi 身份，合并 Host 发来的重复观测，作废旧扫描并发布一次失效通知。AppControl 在回合内按规格断开、提示与重扫。
-- 重试、业务截止和写出时间戳共用注入的 `MonotonicClock`。阻塞 Socket 和线程退出等待按实际经过时间设限。AppControl 按共同截止汇总 `CloseReport`，以所有者的实际结算为准。
-- 异步资源拒收时由发送方释放。接收后由应用在处理或丢弃时交还，入站帧额度同此规则。
+- 重试、业务截止和写出时间戳共用注入的 `MonotonicClock`。关闭时各领域立即停止当前任务与连接，AppControl 在 5 秒共同截止内等待历史尾写完成并通过 `CloseReport` 汇报历史持久化结果。
 
 ## 隐藏知识的归属
 
 | 知识（inventory §3 簇） | 所有者 |
 |---|---|
 | IDC/IB 帧格式、固定端口、魔数、版本域、报文体（3.1、3.9） | Protocol |
-| IDC 失步拆连/跳帧、写 FIFO 配额、心跳与 ping、IB 批次与保活、单 Socket 握手时序（3.1） | Protocol |
-| VConn 寿命、三级租约、`selectionId`、恢复策略、连接槽、入站额度、模块实例、当前选台路由（3.1、3.2） | DeviceLink |
+| IDC 失步拆连/跳帧、写 FIFO 配额、周期心跳、IB 批次与保活、单 Socket 握手时序（3.1） | Protocol |
+| VConn 寿命、`selectionId`、重连恢复策略、模块实例、当前选台路由（3.1、3.2） | DeviceLink |
 | mDNS 解析怪癖、子网窗口、扫描世代、候选合并（3.3） | DeviceLink |
 | Android 网络身份观测、组播锁、权限（3.3、3.8） | Host。SSID 可缺失。 |
 | 遥控模式映射、点击路由、回中过渡、`InputSession`（3.4） | Remote |
 | 震动绕过系统开关（3.4） | Host |
-| 投屏端口、整数速率、轮询、控制帧解析、HTTP 供片、缓存引用计数（3.5） | Cast |
+| 投屏端口、整数速率、轮询、控制帧解析、HTTP 供片与缓存清理（3.5） | Cast |
 | 系统属性（3.6） | SystemProperties；报文编解码归 Protocol |
 | ASR 会话（3.6） | TextCommand |
 | RPM 流程、分页、安装结果、槽位、卸载令牌（3.7） | Apps |

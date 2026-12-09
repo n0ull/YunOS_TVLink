@@ -12,6 +12,7 @@ import app.tvlink.app.historyFailureMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -60,8 +61,12 @@ internal class HostAppOwner(
         if (!shouldClose) return
         releaseMulticastLock()
         scope.launch {
-            val message = app.close().historyFailureMessage ?: return@launch
-            showHistoryFailure(message)
+            try {
+                val message = app.close().historyFailureMessage
+                if (message != null) showHistoryFailure(message)
+            } finally {
+                scope.cancel()
+            }
         }
     }
 }

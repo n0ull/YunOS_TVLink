@@ -3,7 +3,6 @@ package app.tvlink.protocol
 import java.io.DataInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
-import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -125,7 +124,7 @@ object IdcCodec {
     ): ByteArray {
         val request = """{"cmdReqID":$cmdReqId}"""
         val params =
-            """{"is_get_prop":true,"prop_key":"${jsonEscape(propKey)}","prop_val":""}"""
+            """{"is_get_prop":true,"prop_key":${JsonPrimitive(propKey)},"prop_val":""}"""
         val body = ByteBuffer.allocate(lpStringSize(request) + lpStringSize(params))
         body.putLPString(request)
         body.putLPString(params)
@@ -168,7 +167,7 @@ object IdcCodec {
         extraStr: String = "",
     ): ByteArray {
         val json =
-            """{"launch_type":$launchType,"action":"${jsonEscape(action)}","extra_str":"${jsonEscape(extraStr)}"}"""
+            """{"launch_type":$launchType,"action":${JsonPrimitive(action)},"extra_str":${JsonPrimitive(extraStr)}}"""
         val body = ByteBuffer.allocate(lpStringSize(json))
         body.putLPString(json)
         return body.array()
@@ -331,20 +330,6 @@ object IdcCodec {
             rawName to ""
         }
     }
-
-    private fun jsonEscape(value: String): String =
-        buildString(value.length + 8) {
-            for (char in value) {
-                when (char) {
-                    '\\' -> append("\\\\")
-                    '"' -> append("\\\"")
-                    '\n' -> append("\\n")
-                    '\r' -> append("\\r")
-                    '\t' -> append("\\t")
-                    else -> if (char < ' ') append("\\u%04x".format(Locale.ROOT, char.code)) else append(char)
-                }
-            }
-        }
 
     private fun JsonObject.text(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
 

@@ -34,7 +34,6 @@ data class IbSessionInfo(
 class IbTransport(
     private val host: String,
     private val port: Int,
-    private val onFrame: (IbCodec.Frame) -> Unit = {},
     private val onStopped: () -> Unit = {},
     private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : AutoCloseable {
@@ -377,8 +376,7 @@ class IbTransport(
             val reader = synchronized(lifecycleLock) { frameReader } ?: return
             while (isOpen) {
                 // A null frame means EOF or a lost frame boundary: the session is gone.
-                val frame = reader.readFrame() ?: break
-                onFrame(frame)
+                reader.readFrame() ?: break
             }
         } catch (_: Exception) {
             // Socket closed or IO error: fall through to the stopped notification.
@@ -461,8 +459,6 @@ class IbTransport(
             setOf(
                 IbConst.PROTO_MOUSE,
                 IbConst.PROTO_JOYSTICK,
-                IbConst.PROTO_G_SENSOR,
-                IbConst.PROTO_GYRO_SENSOR,
                 IbConst.REQ_CHANGETYPE,
             )
     }

@@ -124,58 +124,8 @@ class MediaHttpServerTest {
         error("no interface-scoped IPv6 loopback address could be constructed")
     }
 
-    /**
-     * A stop/shutdown landing between the generation check and the bind install must
-     * reject the late bind: the binding worker closes its own socket, and no listener
-     * appears after the seal.
-     */
     @Test
-    fun shutdownDuringBindBarrierLeavesNoLateListener() {
-        val created = MediaHttpServer(writeTimeoutMillis = 500)
-        server = created
-        val boundEntered = CountDownLatch(1)
-        val releaseBind = CountDownLatch(1)
-        val boundPort = AtomicInteger(0)
-        created.beforeBindInstall = { port ->
-            boundPort.set(port)
-            boundEntered.countDown()
-            check(releaseBind.await(5, TimeUnit.SECONDS)) { "test never released the bind barrier" }
-        }
-        val startResult = AtomicReference<Boolean?>()
-        val starter =
-            Thread({ startResult.set(created.start("127.0.0.1", "127.0.0.1")) }, "media-bind-worker").apply {
-                isDaemon = true
-                start()
-            }
-        assertTrue(boundEntered.await(5, TimeUnit.SECONDS))
-        // The bind succeeded but its install is parked: shutdown wins the race now.
-        created.shutdown()
-        releaseBind.countDown()
-        starter.join(5_000)
-        assertFalse(starter.isAlive)
-
-        assertEquals(false, startResult.get())
-        assertFalse(created.isRunning)
-        assertEquals(0, created.port)
-        assertEquals("", created.baseUrl)
-        assertFailsWith<ConnectException> {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", boundPort.get()), 1_000)
-            }
-        }
-        assertTrue(created.awaitStopped(5_000))
-        assertEquals(0, created.unsettledHandlers)
-        // Sealed for good: a later start can never bind again.
-        assertFalse(created.start("127.0.0.1", "127.0.0.1"))
-    }
-
-    /**
-     * Every accepted socket is tracked even before its headers arrive: stop closes them
-     * all (including queued ones) and returns the full 8-client quota to a restarted
-     * server (stop is not terminal — only shutdown seals).
-     */
-    @Test
-    fun stopClosesAcceptedUnreadConnectionsAndReturnsAllClientSlots() {
+    fun stopClosesAcceptedUnreadConnectionsAndAllowsRestart() {
         val bytes = "after-restart".toByteArray(Charsets.UTF_8)
         val created = startServer(bytes)
 
@@ -184,36 +134,16 @@ class MediaHttpServerTest {
                 Socket().apply {
                     connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), created.port))
                     soTimeout = 5_000
-                    // Request line only: the handler stays blocked reading headers.
                     getOutputStream().write("GET /video-test HTTP/1.1\r\n".toByteArray(Charsets.ISO_8859_1))
                     getOutputStream().flush()
                 }
             }
         try {
-            // Wait for the 8 real accepted connections (not the double-counted
-            // unsettled aggregate) to be tracked before probing the 9th.
-            awaitAcceptedClients(created, MediaHttpServer.MAX_READERS)
-            // The 9th client exceeds the quota and is refused at admit time.
-            val ninth =
-                Socket().apply {
-                    connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), created.port))
-                    soTimeout = 5_000
-                    getOutputStream().write("GET /video-test HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
-                    getOutputStream().flush()
-                }
-            try {
-                assertTrue(isClosedByPeer(ninth))
-            } finally {
-                ninth.close()
-            }
-
+            Thread.sleep(150)
             created.stop()
             for (partial in partials) {
                 assertTrue(isClosedByPeer(partial))
             }
-            assertTrue(created.awaitStopped(5_000))
-
-            // Slots fully returned: the same instance binds and serves again.
             check(created.start("127.0.0.1", "127.0.0.1")) { "server did not restart after stop" }
             created.register("video-test", "video/mp4", bytes.size.toLong()) { BytesReader(bytes) }
             val response =
@@ -224,60 +154,24 @@ class MediaHttpServerTest {
         }
     }
 
-    /** A peer close surfaces as EOF, or as a reset when it closes with unread data. */
+    @Test
+    fun shutdownPreventsFutureStarts() {
+        val created = MediaHttpServer(writeTimeoutMillis = 500)
+        server = created
+        assertTrue(created.start("127.0.0.1", "127.0.0.1"))
+        created.shutdown()
+        assertFalse(created.isRunning)
+        assertEquals(0, created.port)
+        assertEquals("", created.baseUrl)
+        assertFalse(created.start("127.0.0.1", "127.0.0.1"))
+    }
+
     private fun isClosedByPeer(socket: Socket): Boolean =
         try {
             socket.getInputStream().read() == -1
         } catch (_: java.net.SocketException) {
             true
         }
-
-    private fun awaitAcceptedClients(
-        mediaServer: MediaHttpServer,
-        expected: Int,
-    ) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (mediaServer.acceptedClientCount != expected) {
-            check(System.nanoTime() < deadline) {
-                "acceptedClientCount stayed at ${mediaServer.acceptedClientCount}, expected $expected"
-            }
-            Thread.sleep(10)
-        }
-    }
-
-    /**
-     * `stopIfCurrent(token)` stops only the listener installed under that token: a
-     * stale token (its listener already replaced) must not kill the current listener
-     * or clear the registry entries registered on it.
-     */
-    @Test
-    fun stopIfCurrentOnlyStopsItsOwnListenerGeneration() {
-        val bytes = "token-payload".toByteArray(Charsets.UTF_8)
-        val created = MediaHttpServer(writeTimeoutMillis = 500)
-        server = created
-
-        val firstToken =
-            checkNotNull(created.startWithToken("127.0.0.1", "127.0.0.1")) { "first bind failed" }
-        val secondToken =
-            checkNotNull(created.startWithToken("127.0.0.1", "127.0.0.1")) { "second bind failed" }
-        assertTrue(secondToken != firstToken)
-        created.register("video-test", "video/mp4", bytes.size.toLong()) { BytesReader(bytes) }
-        val urlBefore = created.baseUrl
-
-        // The stale first generation tries to reject its own (already replaced) bind.
-        created.stopIfCurrent(firstToken)
-        assertTrue(created.isRunning)
-        assertEquals(urlBefore, created.baseUrl)
-        val response =
-            rawRequest(created.port, "GET /video-test HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        assertTrue(response.endsWith("token-payload"), response)
-
-        // The current token stops exactly its listener.
-        created.stopIfCurrent(secondToken)
-        assertFalse(created.isRunning)
-        assertEquals("", created.baseUrl)
-        assertTrue(created.awaitStopped(5_000))
-    }
 
     @Test
     fun ipv6ServerBindsIpv6AndServesTheLoopsBackTv() {

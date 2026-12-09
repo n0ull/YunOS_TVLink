@@ -9,7 +9,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class IdcLaneSlice2Test {
@@ -65,19 +64,19 @@ class IdcLaneSlice2Test {
     }
 
     @Test
-    fun retryWhileConnectingIsBusyAndLeaseEndsOnDisconnect() {
+    fun retryWhileConnectingIsBusyAndDisconnectMakesItStale() {
         SwitchableTv(Mode.DELAYED_LOGIN).use { tv ->
             val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
             try {
                 selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
                 val selectionId = selection.state.selectionId
-                assertTrue(selection.permits(selectionId))
 
                 val (outcome, _) = selection.retry(selectionId, immediateControl) { }
                 assertEquals(RetryOutcome.BUSY, outcome)
 
                 selection.disconnect()
-                assertFalse(selection.permits(selectionId))
+                val (afterDisconnect, _) = selection.retry(selectionId, immediateControl) { }
+                assertEquals(RetryOutcome.STALE, afterDisconnect)
             } finally {
                 selection.close()
             }
@@ -137,19 +136,6 @@ class IdcLaneSlice2Test {
                 selection.close()
             }
         }
-    }
-
-    @Test
-    fun inboundQuotaAdmitsFourFramesGlobally() {
-        val quota = InboundQuota()
-        assertTrue(quota.tryAcquire())
-        assertTrue(quota.tryAcquire())
-        assertTrue(quota.tryAcquire())
-        assertTrue(quota.tryAcquire())
-        assertFalse(quota.tryAcquire())
-        quota.release()
-        assertTrue(quota.tryAcquire())
-        assertEquals(4, quota.inFlightCount())
     }
 
     private fun awaitCondition(condition: () -> Boolean) {

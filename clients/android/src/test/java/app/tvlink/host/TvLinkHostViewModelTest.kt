@@ -11,8 +11,6 @@ import app.tvlink.app.MediaKind
 import app.tvlink.app.MorePage
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
-import app.tvlink.app.ScreenshotImageLease
-import app.tvlink.app.ScreenshotPinLease
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
 import kotlin.test.Test
@@ -127,9 +125,9 @@ class TvLinkHostViewModelTest {
 
         override fun saveScreenshot(imageId: Long) = Unit
 
-        override fun acquireScreenshot(imageId: Long): ScreenshotImageLease? = null
+        override fun screenshotBytes(imageId: Long): ByteArray? = null
 
-        override fun pinScreenshot(imageId: Long): ScreenshotPinLease? = null
+        override fun displayScreenshot(imageId: Long) = Unit
 
         override fun apps(action: AppsAction) = Unit
 
@@ -206,7 +204,7 @@ class TvLinkHostViewModelTest {
     fun closeSurfacesOnlyTheHistoryFailureMessage() {
         val fixture =
             Fixture(
-                closeReport = CloseReport(closed = false, failedOwner = "HistoryPersistence", unsettled = 1),
+                closeReport = CloseReport(closed = false, historySaved = false),
             )
 
         fixture.owner.close()

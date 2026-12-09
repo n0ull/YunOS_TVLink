@@ -1,6 +1,5 @@
 package app.tvlink.app
 
-import app.tvlink.link.ControlAccess
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
@@ -129,10 +128,7 @@ class AsrSysPropServiceTest {
         val notices = mutableListOf<String>()
         val observers = mutableListOf<IdcInboundObserver>()
 
-        private val immediateControl =
-            object : ControlAccess {
-                override fun <T> turn(block: () -> T): T = block()
-            }
+        val control = ControlLoop()
 
         private val observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable =
             { _, observer ->
@@ -144,8 +140,7 @@ class AsrSysPropServiceTest {
             AsrTextService(
                 scope = scope.backgroundScope,
                 clock = TestClock(scope),
-                control = immediateControl,
-                requireTurn = {},
+                control = control,
                 observeInboundFiltered = observeInboundFiltered,
                 writeModule = moduleWriter::write,
                 notify = { notices += it },
@@ -154,8 +149,7 @@ class AsrSysPropServiceTest {
             SysPropService(
                 scope = scope.backgroundScope,
                 clock = TestClock(scope),
-                control = immediateControl,
-                requireTurn = {},
+                control = control,
                 observeInboundFiltered = observeInboundFiltered,
                 writeFrame = commandWriter::write,
                 notify = { notices += it },
@@ -165,12 +159,16 @@ class AsrSysPropServiceTest {
             selectionId: Long = SELECTION_ID,
             idcSessionId: Long = IDC_SESSION_ID,
         ) {
-            asr.onSelectionState(selectionId, idcSessionId, connected = true)
-            sysProp.onSelectionState(selectionId, idcSessionId, connected = true)
+            control.turn {
+                asr.onSelectionState(selectionId, idcSessionId, connected = true)
+                sysProp.onSelectionState(selectionId, idcSessionId, connected = true)
+            }
         }
 
         fun emit(event: IdcInboundEvent) {
-            observers.toList().forEach { it.onEvent(event) }
+            control.turn {
+                observers.toList().forEach { it.onEvent(event) }
+            }
         }
 
         fun onlineModule(ref: IdcModuleRef = MODULE_REF) {
@@ -201,7 +199,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             assertEquals(1, fixture.moduleWriter.payloads.size)
             advanceTimeBy(149)
@@ -233,8 +231,10 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("   ", SELECTION_ID)
-            fixture.asr.send("\u0000".repeat(16_384), SELECTION_ID)
+            fixture.control.turn {
+                fixture.asr.send("   ", SELECTION_ID)
+                fixture.asr.send("\u0000".repeat(16_384), SELECTION_ID)
+            }
             runCurrent()
 
             assertEquals(listOf("语音指令为空或过长", "语音指令为空或过长"), fixture.notices)
@@ -250,13 +250,13 @@ class AsrSysPropServiceTest {
             val overhead = AsrTextService.streamingJson("").toByteArray(Charsets.UTF_8).size
             val atLimit = "a".repeat(IdcConst.MAX_VCONN_PAYLOAD_BYTES - overhead)
 
-            fixture.asr.send(atLimit, SELECTION_ID)
+            fixture.control.turn { fixture.asr.send(atLimit, SELECTION_ID) }
             runCurrent()
             advanceTimeBy(300)
             runCurrent()
             assertEquals(3, fixture.moduleWriter.payloads.size)
 
-            fixture.asr.send(atLimit + "a", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send(atLimit + "a", SELECTION_ID) }
             runCurrent()
             assertEquals(3, fixture.moduleWriter.payloads.size)
             assertEquals("语音指令为空或过长", fixture.notices.last())
@@ -268,9 +268,9 @@ class AsrSysPropServiceTest {
             val fixture = Fixture(this)
             fixture.connected()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             fixture.onlineModule(MODULE_REF.copy(idcSessionId = 999L))
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
 
             assertEquals(
@@ -288,9 +288,9 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("第一条", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("第一条", SELECTION_ID) }
             runCurrent()
-            fixture.asr.send("第二条", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("第二条", SELECTION_ID) }
             runCurrent()
 
             assertEquals(listOf("上一条语音指令仍在发送"), fixture.notices)
@@ -309,7 +309,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             fixture.moduleWriter.handles[0].completeWritten()
             runCurrent()
@@ -336,7 +336,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             fixture.moduleWriter.handles[0].completeWritten()
             runCurrent()
@@ -363,7 +363,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             fixture.moduleWriter.handles[0].completeWritten()
             runCurrent()
@@ -393,7 +393,7 @@ class AsrSysPropServiceTest {
             assertTrue(fixture.moduleWriter.handles[3].revoked)
             assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             assertEquals(5, fixture.moduleWriter.payloads.size)
             assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
@@ -407,7 +407,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             fixture.moduleWriter.handles[0].completeWritten()
             runCurrent()
@@ -443,7 +443,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             fixture.moduleWriter.handles[0].completeWritten()
             runCurrent()
@@ -469,7 +469,7 @@ class AsrSysPropServiceTest {
             assertEquals(listOf("语音指令发送结果未确认"), fixture.notices)
 
             // The operation has ended unconfirmed instead of pinning single-flight.
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             assertEquals(4, fixture.moduleWriter.payloads.size)
         }
@@ -482,7 +482,7 @@ class AsrSysPropServiceTest {
             fixture.connected()
             fixture.onlineModule()
 
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             runCurrent()
             fixture.moduleWriter.handles[0].completeWritten()
             runCurrent()
@@ -494,7 +494,7 @@ class AsrSysPropServiceTest {
 
             assertTrue(fixture.moduleWriter.handles[1].revoked)
             assertTrue(fixture.notices.isEmpty(), "offline operation must not report: ${fixture.notices}")
-            fixture.asr.send("打开优酷", SELECTION_ID)
+            fixture.control.turn { fixture.asr.send("打开优酷", SELECTION_ID) }
             assertEquals(listOf("当前电视的语音模块不可用"), fixture.notices)
         }
 
@@ -519,7 +519,7 @@ class AsrSysPropServiceTest {
             val fixture = Fixture(this)
             fixture.connected()
 
-            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
 
             assertEquals(listOf(IdcConst.ID_CMD_SYSPROP_REQ), fixture.commandWriter.packetIds)
@@ -544,7 +544,7 @@ class AsrSysPropServiceTest {
             val fixture = Fixture(this)
             fixture.connected()
 
-            fixture.sysProp.query("ro.empty", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.empty", SELECTION_ID) }
             runCurrent()
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.empty", value = ""))
             runCurrent()
@@ -558,7 +558,7 @@ class AsrSysPropServiceTest {
             val fixture = Fixture(this)
             fixture.connected()
 
-            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
             advanceTimeBy(5_000)
             runCurrent()
@@ -575,7 +575,9 @@ class AsrSysPropServiceTest {
             fixture.connected()
             val invalidKeys = listOf("", " ", "a".repeat(1_025), "a\u0000b", "é".repeat(513))
 
-            invalidKeys.forEach { fixture.sysProp.query(it, SELECTION_ID) }
+            fixture.control.turn {
+                invalidKeys.forEach { fixture.sysProp.query(it, SELECTION_ID) }
+            }
             runCurrent()
 
             assertEquals(List(invalidKeys.size) { "属性键无效" }, fixture.notices)
@@ -585,7 +587,7 @@ class AsrSysPropServiceTest {
             assertEquals("属性键无效", fixture.sysProp.errorText)
 
             // A valid query clears the inline error again.
-            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
             assertNull(fixture.sysProp.errorText)
         }
@@ -597,9 +599,9 @@ class AsrSysPropServiceTest {
             fixture.commandWriter.autoOutcome = null
             fixture.connected()
 
-            fixture.sysProp.query("ro.one", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.one", SELECTION_ID) }
             runCurrent()
-            fixture.sysProp.query("ro.two", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.two", SELECTION_ID) }
             runCurrent()
             assertEquals(listOf("上一次属性查询仍在进行"), fixture.notices)
             assertEquals(1, fixture.commandWriter.bodies.size)
@@ -610,7 +612,7 @@ class AsrSysPropServiceTest {
             runCurrent()
             assertEquals(PropertyResult.Value("ro.one", "one"), fixture.sysProp.result)
 
-            fixture.sysProp.query("ro.two", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.two", SELECTION_ID) }
             runCurrent()
             assertEquals(2, fixture.commandWriter.bodies.size)
             assertEquals("""{"cmdReqID":2}""", lpStringsOf(fixture.commandWriter.bodies[1])[0])
@@ -622,7 +624,7 @@ class AsrSysPropServiceTest {
             val fixture = Fixture(this)
             fixture.connected()
 
-            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
             fixture.emit(
                 sysPropResponseEvent(cmdReqId = 1, key = "ro.product.model", value = "STALE", idcSessionId = 999L),
@@ -641,9 +643,11 @@ class AsrSysPropServiceTest {
             val fixture = Fixture(this)
             fixture.connected()
 
-            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
-            fixture.sysProp.onSelectionState(SELECTION_ID, IDC_SESSION_ID + 1, connected = true)
+            fixture.control.turn {
+                fixture.sysProp.onSelectionState(SELECTION_ID, IDC_SESSION_ID + 1, connected = true)
+            }
             runCurrent()
 
             assertNull(fixture.sysProp.result)
@@ -662,7 +666,7 @@ class AsrSysPropServiceTest {
             fixture.commandWriter.autoOutcome = IdcTransport.WriteResult.NotWritten("QueueFull")
             fixture.connected()
 
-            fixture.sysProp.query("ro.product.model", SELECTION_ID)
+            fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
 
             assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)

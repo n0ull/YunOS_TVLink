@@ -47,7 +47,7 @@ class HistoryStoreTest {
 
             assertEquals(last, f.control.turn { f.history.record })
             assertEquals(1, f.saveFailures)
-            assertEquals(CloseReport(closed = true), f.control.turn { f.history.beginClose(7000) }.await())
+            assertEquals(true, f.control.turn { f.history.beginClose(7000) }.await())
         }
 
     @Test
@@ -105,7 +105,7 @@ class HistoryStoreTest {
             tailWrite.done.complete(false)
             runCurrent()
 
-            assertEquals(CloseReport(closed = false, failedOwner = "HistoryPersistence", unsettled = 1), closed.await())
+            assertEquals(false, closed.await())
             assertEquals(2, f.writes.size)
         }
 

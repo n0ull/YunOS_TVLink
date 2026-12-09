@@ -5,6 +5,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class IpAddressesTest {
@@ -62,5 +63,27 @@ class IpAddressesTest {
         assertEquals("192.168.1.20", IpAddresses.canonical(InetAddress.getByName("192.168.1.20")))
         assertTrue(IpAddresses.isIpv6Literal("::1"))
         assertTrue(!IpAddresses.isIpv6Literal("127.0.0.1"))
+    }
+
+    @Test
+    fun ipLiteralValidationAcceptsIpv4Ipv6AndRejectsHostnames() {
+        assertTrue(IpLiterals.isIpLiteral("192.168.1.20"))
+        assertTrue(IpLiterals.isIpLiteral("0.0.0.0"))
+        assertTrue(IpLiterals.isIpLiteral("255.255.255.255"))
+        assertTrue(IpLiterals.isIpLiteral("::1"))
+        assertTrue(IpLiterals.isIpLiteral("fe80::1"))
+        assertTrue(IpLiterals.isIpLiteral("fe80::1%wlan0"))
+        assertTrue(IpLiterals.isIpLiteral("2001:db8::1"))
+
+        assertFalse(IpLiterals.isIpLiteral(""))
+        assertFalse(IpLiterals.isIpLiteral("living-room-tv.local"))
+        assertFalse(IpLiterals.isIpLiteral("tv"))
+        assertFalse(IpLiterals.isIpLiteral("192.168.1"))
+        assertFalse(IpLiterals.isIpLiteral("192.168.1.256"))
+        assertFalse(IpLiterals.isIpLiteral("192.168.1.-1"))
+        assertFalse(IpLiterals.isIpLiteral("192.168.1.20 "))
+        assertFalse(IpLiterals.isIpLiteral("::ffff:999.1.1.1"))
+        assertFalse(IpLiterals.isIpLiteral("fe80::1%"))
+        assertFalse(IpLiterals.isIpLiteral(":192.168.1.20"))
     }
 }

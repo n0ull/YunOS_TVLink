@@ -11,22 +11,14 @@ class DiscoveryTest {
     private class ScriptedInput : DiscoveryInput {
         var stoppedTimes = 0
         var failStart = false
-        var failAwait = false
         val handles = mutableListOf<ScriptedHandle>()
         private var onCandidate: (RawCandidate) -> Unit = {}
         private var onMdnsFailed: () -> Unit = {}
         private var onFinished: () -> Unit = {}
 
         inner class ScriptedHandle : DiscoveryHandle {
-            val exited = java.util.concurrent.CountDownLatch(1)
-
             override fun stop() {
                 stoppedTimes++
-            }
-
-            override fun awaitStopped(timeoutMs: Long): Boolean {
-                if (failAwait) error("scripted await failure")
-                return exited.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
         }
 
@@ -43,8 +35,6 @@ class DiscoveryTest {
             handles += handle
             return handle
         }
-
-        fun releaseAllHandles() = handles.forEach { it.exited.countDown() }
 
         fun emit(candidate: RawCandidate) = onCandidate(candidate)
 
@@ -217,19 +207,6 @@ class DiscoveryTest {
     }
 
     @Test
-    fun closeHonoursTheCallerTimeout() {
-        val input = ScriptedInput()
-        val discovery = Discovery(input)
-        discovery.start()
-
-        val report = discovery.close(200L)
-
-        assertFalse(report.closed)
-        assertEquals(CloseReport(closed = false, failedOwner = "DeviceLink", unsettled = 1), report)
-        input.releaseAllHandles()
-    }
-
-    @Test
     fun mdnsSenderMovingAddressReplacesItsAnnouncementButKeepsDirectResult() {
         val input = ScriptedInput()
         val discovery = Discovery(input)
@@ -265,108 +242,23 @@ class DiscoveryTest {
     }
 
     @Test
-    fun closeWaitsForWorkersToExitBeforeReportingSuccess() {
+    fun closeStopsActiveScanAndIsIdempotent() {
         val input = ScriptedInput()
         val discovery = Discovery(input)
         discovery.start()
-        val reportHolder = arrayOfNulls<CloseReport>(1)
-        val closer =
-            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
-                isDaemon = true
-                start()
-            }
-        Thread.sleep(200)
-        assertTrue(closer.isAlive)
-
-        input.releaseAllHandles()
-        closer.join(3000)
-
-        assertFalse(closer.isAlive)
-        assertEquals(CloseReport(closed = true), reportHolder[0])
-        assertEquals(reportHolder[0], discovery.close(5_000L))
+        discovery.close()
+        discovery.close()
+        assertFalse(discovery.state.value.scanning)
+        assertEquals(1, input.stoppedTimes)
     }
 
     @Test
-    fun closeAfterStopWaitsForTheStoppedScanToo() {
-        val input = ScriptedInput()
-        val discovery = Discovery(input)
-        discovery.start()
-        input.emit(candidate("192.168.1.20", DiscoveredSource.SCAN, name = "TV"))
-        discovery.stop()
-        val reportHolder = arrayOfNulls<CloseReport>(1)
-        val closer =
-            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
-                isDaemon = true
-                start()
-            }
-        Thread.sleep(200)
-        assertTrue(closer.isAlive)
-        input.releaseAllHandles()
-        closer.join(3000)
-        assertFalse(closer.isAlive)
-        assertEquals(CloseReport(closed = true), reportHolder[0])
-    }
-
-    @Test
-    fun closeAfterRestartWaitsForBothScans() {
-        val input = ScriptedInput()
-        val discovery = Discovery(input)
-        discovery.start()
-        discovery.start()
-        assertEquals(2, input.handles.size)
-        val reportHolder = arrayOfNulls<CloseReport>(1)
-        val closer =
-            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
-                isDaemon = true
-                start()
-            }
-        Thread.sleep(200)
-        assertTrue(closer.isAlive)
-        // Releasing only the current scan must not let close report success:
-        // the replaced scan's workers are still running.
-        input.handles[1].exited.countDown()
-        Thread.sleep(200)
-        assertTrue(closer.isAlive)
-        input.handles[0].exited.countDown()
-        closer.join(3000)
-        assertFalse(closer.isAlive)
-        assertEquals(CloseReport(closed = true), reportHolder[0])
-    }
-
-    @Test
-    fun aStartFailureDoesNotHangClose() {
+    fun aStartFailureClearsScanningAndDoesNotHangClose() {
         val input = ScriptedInput().apply { failStart = true }
         val discovery = Discovery(input)
         discovery.start()
         assertFalse(discovery.state.value.scanning)
-
-        val reportHolder = arrayOfNulls<CloseReport>(1)
-        val closer =
-            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
-                isDaemon = true
-                start()
-            }
-        closer.join(3000)
-        assertFalse(closer.isAlive)
-        assertEquals(CloseReport(closed = true), reportHolder[0])
-    }
-
-    @Test
-    fun anAwaitFailureReportsFailedAndIsSharedByLaterClose() {
-        val input = ScriptedInput().apply { failAwait = true }
-        val discovery = Discovery(input)
-        discovery.start()
-
-        val reportHolder = arrayOfNulls<CloseReport>(1)
-        val closer =
-            Thread({ reportHolder[0] = discovery.close(5_000L) }).apply {
-                isDaemon = true
-                start()
-            }
-        closer.join(3000)
-        assertFalse(closer.isAlive)
-        assertFalse(reportHolder[0]?.closed ?: true)
-        assertEquals(reportHolder[0], discovery.close(5_000L))
+        discovery.close()
     }
 
     @Test

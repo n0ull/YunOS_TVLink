@@ -1,60 +1,30 @@
 package app.tvlink.app
 
-import app.tvlink.link.ControlAccess
+import app.tvlink.link.IbWriteAdmission
+import app.tvlink.link.IbWriterHandle
 import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbCommand
 import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IbTransport
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Why a continuous-input submission was not queued. */
-internal enum class InputAdmission { ACCEPTED, BUSY, STALE, INVALID_INPUT }
+internal enum class InputAdmission { ADMITTED, BUSY, UNAVAILABLE, OVERFLOW }
 
-/** How a drained continuous-input stream ended. */
-internal enum class InputEnd { DRAINED, REVOKED, FAILED }
+internal enum class InputEnd { DRAINED, FAILED, ABORTED }
 
-/** Why a drained stream reports a user-visible input failure, when it ends with one. */
-internal enum class InputFailureReason { BUSY, NOT_SENT, UNCONFIRMED }
+internal enum class InputFailureReason { BUSY, UNAVAILABLE, UNCONFIRMED }
 
-/**
- * Settlement of one [InputSession]. [hasNonNeutralAxes] reflects the last gamepad frame that
- * was actually written, never the latest submitted UI value, so mode transitions can decide
- * whether the TV still needs a neutral frame.
- */
 internal data class InputSettlement(
     val end: InputEnd,
     val failure: InputFailureReason?,
     val hasNonNeutralAxes: Boolean,
 )
 
-/** One admitted IB batch as the input stream consumes it; DeviceLink hands out the real one. */
-internal interface IbBatchHandle {
-    /** IB session the batch was admitted on; settlements from older sessions are discarded. */
-    val sessionId: Long
-    val result: Deferred<IbTransport.WriteResult>
-
-    fun revoke()
-
-    fun release()
-}
-
-/** Admission of one IB batch, mirroring DeviceLink's typed outcomes. */
-internal sealed interface IbBatchAdmission {
-    data class Accepted(
-        val handle: IbBatchHandle,
-    ) : IbBatchAdmission
-
-    data object Busy : IbBatchAdmission
-
-    data object Unavailable : IbBatchAdmission
-}
-
-/** One continuous sample. Pointer deltas accumulate; gamepad samples carry the latest axes. */
 internal sealed interface ContinuousSample {
     data class Pointer(
         val dx: Int,
@@ -67,354 +37,258 @@ internal sealed interface ContinuousSample {
 }
 
 /**
- * One writer session for continuous input (pointer moves and joystick frames), owned by Remote.
+ * Throttles continuous remote input (40 ms cadence) on one IB session.
  *
- * All state changes run inside the caller's control turn; write settlements and throttle
- * wakeups re-enter through [control]. Submissions happen synchronously in the turn: the
- * first due sample is admitted immediately, later ones merge per kind into the tail segment
- * (pointer deltas sum, gamepad snapshots replace) until a click/release edge seals the
- * segment. Capacity counts segments and edges, not samples, and merging into a tail segment
- * stays possible on a full queue. Throttling (40 ms per kind) starts at the actual write
- * completion reported by the transport, so a slow write cannot compress the gap.
- *
- * A queue-full sample is dropped and only advances its throttle clock; a queue-full click is
- * recorded as not sent but draining continues; a queue-full release while the last written
- * frame was non-neutral fails the stream so the owner can re-centre explicitly.
+ * Pointer deltas accumulate while waiting for the next slot; gamepad axes keep only the
+ * latest sample (with 0.10 deadband). Clicks and joystick releases run as explicit edges.
  */
-@Suppress("LongParameterList") // Session wiring is assembled in one place (Remote/AppControl).
 internal class InputSession(
     private val scope: CoroutineScope,
     private val clock: MonotonicClock,
-    private val control: ControlAccess,
-    private val requireTurn: () -> Unit,
-    val selectionId: Long,
-    val sessionId: Long,
-    private val writeIb: (selectionId: Long, ibSessionId: Long, commands: List<IbCommand>) -> IbBatchAdmission,
-    private val isSessionCurrent: () -> Boolean,
+    private val control: ControlLoop,
+    private val intervalMillis: Long,
+    private val writeBatch: (List<IbCommand>) -> IbWriteAdmission,
     private val onStopped: (InputSession, InputSettlement) -> Unit,
+    initialNonNeutralAxes: Boolean = false,
 ) {
-    private enum class Kind(
-        val intervalMillis: Long,
-    ) {
-        POINTER(40),
-        GAMEPAD(40),
+    private sealed interface Edge {
+        data object Click : Edge
+
+        data class Release(
+            val axes: GamepadAxes,
+        ) : Edge
     }
 
-    private sealed interface Role {
-        data class Sample(
-            val kind: Kind,
-        ) : Role
-
-        data object Click : Role
-
-        data object Release : Role
-    }
-
-    private sealed interface Pending {
-        class Samples(
-            val values: MutableMap<Kind, ContinuousSample> = linkedMapOf(),
-        ) : Pending
-
-        data class Edge(
-            val write: DrainWrite,
-        ) : Pending
-    }
-
-    private data class DrainWrite(
+    private data class Outgoing(
         val commands: List<IbCommand>,
-        val role: Role,
-        val hasNonNeutralAxesAfterWrite: Boolean? = null,
+        val isEdge: Boolean,
+        val hasNonNeutralAxesAfterWrite: Boolean?,
     )
 
-    private val pending = ArrayDeque<Pending>()
-    private val nextSampleAtMillis = mutableMapOf<Kind, Long>()
+    private var pendingPointer: ContinuousSample.Pointer? = null
+    private var pendingGamepad: GamepadAxes? = null
+    private val pendingEdges = ArrayDeque<Edge>()
+
+    private var inFlightHandle: IbWriterHandle? = null
+    private var inFlightJob: Job? = null
     private var timerJob: Job? = null
-    private var inFlightHandle: IbBatchHandle? = null
-    private var inFlightToken = 0L
+    private var lastWriteAtMillis: Long? = null
     private var drainDeadlineMillis: Long? = null
     private var isAborted = false
     private var isFinished = false
     private var failure: InputFailureReason? = null
-    private var hasNonNeutralAxes = false
 
-    /**
-     * Queues [sample], merging it into the tail segment when one is open. Returns BUSY only
-     * when a new segment would exceed capacity; merging into an existing segment always fits.
-     */
+    var hasNonNeutralAxes: Boolean = initialNonNeutralAxes
+        private set
+
+    val isActive: Boolean get() = !isFinished
+
     fun submit(sample: ContinuousSample): InputAdmission {
-        requireTurn()
-        if (!acceptsInput()) return InputAdmission.STALE
-        val segment =
-            pending.lastOrNull() as? Pending.Samples ?: run {
-                if (pending.size >= CAPACITY) return InputAdmission.BUSY
-                Pending.Samples().also(pending::addLast)
+        control.requireTurn()
+        if (isFinished || drainDeadlineMillis != null) return InputAdmission.UNAVAILABLE
+        when (sample) {
+            is ContinuousSample.Pointer -> {
+                val merged = mergePointer(pendingPointer, sample) ?: return InputAdmission.OVERFLOW
+                pendingPointer = merged
             }
-        val kind = sample.kind()
-        val merged = merge(segment.values[kind], sample) ?: return InputAdmission.INVALID_INPUT
-        segment.values[kind] = merged
-        pump()
-        return InputAdmission.ACCEPTED
-    }
 
-    /** Queues one atomic click edge (down and up in a single batch) behind prior samples. */
-    fun click(
-        down: IbCommand,
-        up: IbCommand,
-    ): InputAdmission = edge(DrainWrite(listOf(down, up), Role.Click))
-
-    /** Queues a stick-release frame as an edge; its axes are encoded exactly as supplied. */
-    fun release(axes: GamepadAxes): InputAdmission = edge(gamepadWrite(axes, Role.Release))
-
-    /** Seals the stream: no new input is accepted and queued work drains until [deadlineMillis]. */
-    fun finish(deadlineMillis: Long) {
-        requireTurn()
-        if (isAborted || isFinished) return
-        drainDeadlineMillis = minOf(drainDeadlineMillis ?: deadlineMillis, deadlineMillis)
-        if (pending.isEmpty() && inFlightHandle == null) {
-            finishWith(finalEndAfterDrain())
-        } else {
-            if (inFlightHandle != null) scheduleTimer(deadlineMillis)
-            pump()
+            is ContinuousSample.Gamepad -> {
+                pendingGamepad = sample.axes
+            }
         }
+        return pumpAndReport()
     }
 
-    /** Drops queued work and revokes the in-flight batch; settlement reports REVOKED. */
+    fun click(): InputAdmission = enqueueEdge(Edge.Click)
+
+    fun release(axes: GamepadAxes): InputAdmission = enqueueEdge(Edge.Release(axes))
+
+    fun finish(deadlineMillis: Long) {
+        control.requireTurn()
+        if (isFinished) return
+        val existing = drainDeadlineMillis
+        drainDeadlineMillis = if (existing == null) deadlineMillis else minOf(existing, deadlineMillis)
+        pump()
+    }
+
     fun abort() {
-        requireTurn()
+        control.requireTurn()
         if (isFinished) return
         isAborted = true
-        pending.clear()
+        clearPending()
         timerJob?.cancel()
         timerJob = null
         inFlightHandle?.revoke()
-        if (inFlightHandle == null) finishWith(InputEnd.REVOKED)
-        // With a batch in flight the settlement completes the stream as REVOKED.
+        inFlightJob?.cancel()
+        inFlightJob = null
+        complete(InputEnd.ABORTED)
     }
 
-    private fun edge(write: DrainWrite): InputAdmission {
-        requireTurn()
-        if (!acceptsInput()) return InputAdmission.STALE
-        if (pending.size >= CAPACITY) return InputAdmission.BUSY
-        pending.addLast(Pending.Edge(write))
+    private fun enqueueEdge(edge: Edge): InputAdmission {
+        control.requireTurn()
+        if (isFinished || drainDeadlineMillis != null) return InputAdmission.UNAVAILABLE
+        if (pendingEdges.size >= MAX_EDGES) return InputAdmission.BUSY
+        if (edge is Edge.Release) pendingGamepad = null
+        pendingEdges.addLast(edge)
+        return pumpAndReport()
+    }
+
+    private fun pumpAndReport(): InputAdmission {
         pump()
-        return InputAdmission.ACCEPTED
+        return when (failure) {
+            null -> InputAdmission.ADMITTED
+            InputFailureReason.BUSY -> InputAdmission.BUSY
+            InputFailureReason.UNAVAILABLE, InputFailureReason.UNCONFIRMED -> InputAdmission.UNAVAILABLE
+        }
     }
-
-    private fun acceptsInput(): Boolean = !isAborted && !isFinished && drainDeadlineMillis == null
 
     private fun pump() {
-        requireTurn()
         if (isFinished) return
-        if (isDrainDeadlineExpiredWithWork()) {
+        val now = clock.nowMillis()
+        val deadline = drainDeadlineMillis
+        if (deadline != null && now >= deadline) {
             expireDrain()
             return
         }
-        if (inFlightHandle != null) return
-        if (isAborted) {
-            finishWith(InputEnd.REVOKED)
+        if (inFlightHandle != null) {
+            if (deadline != null) scheduleTimer(deadline)
             return
         }
-        val write = takeNextWrite(clock.nowMillis()) ?: return
-        startWrite(write)
-    }
-
-    private fun isDrainDeadlineExpiredWithWork(): Boolean {
-        val deadline = drainDeadlineMillis ?: return false
-        val hasWork = inFlightHandle != null || pending.isNotEmpty()
-        return hasWork && clock.nowMillis() >= deadline
-    }
-
-    /** Removes and returns the next due write, or null when idle or waiting out a throttle. */
-    private fun takeNextWrite(now: Long): DrainWrite? {
-        val head = pending.firstOrNull()
-        if (head == null) {
-            if (drainDeadlineMillis != null) finishWith(finalEndAfterDrain())
-            return null
+        val next = takeNextOutgoing(now, deadline)
+        if (next == null) {
+            if (deadline != null && !hasPending()) complete(InputEnd.DRAINED)
+            return
         }
-        return when (head) {
-            is Pending.Edge -> {
-                pending.removeFirst()
-                head.write
-            }
-
-            is Pending.Samples -> {
-                takeDueSampleWrite(head, now)
-            }
-        }
+        startWrite(next, now, deadline)
     }
 
-    private fun takeDueSampleWrite(
-        segment: Pending.Samples,
+    private fun takeNextOutgoing(
         now: Long,
-    ): DrainWrite? {
-        val kind = segment.values.keys.minBy { nextSampleAtMillis[it] ?: now }
-        val dueAtMillis = nextSampleAtMillis[kind] ?: now
-        if (dueAtMillis > now) {
-            scheduleTimer(minOf(dueAtMillis, drainDeadlineMillis ?: dueAtMillis))
+        deadline: Long?,
+    ): Outgoing? {
+        val last = lastWriteAtMillis
+        val sampleDueAt = if (last == null) now else last + intervalMillis
+        if (pendingPointer != null || pendingGamepad != null) {
+            if (now >= sampleDueAt) {
+                pendingPointer?.let { p ->
+                    pendingPointer = null
+                    return Outgoing(listOf(IbCodec.mouseMoveCommand(p.dx, p.dy)), isEdge = false, null)
+                }
+                pendingGamepad?.let { axes ->
+                    pendingGamepad = null
+                    return gamepadOutgoing(axes, isEdge = false)
+                }
+            }
+            val wake = if (deadline != null) minOf(sampleDueAt, deadline) else sampleDueAt
+            scheduleTimer(wake)
             return null
         }
-        val sample = checkNotNull(segment.values.remove(kind))
-        if (segment.values.isEmpty()) pending.removeFirst()
-        return writeFor(sample)
+        val edge = pendingEdges.removeFirstOrNull() ?: return null
+        return when (edge) {
+            Edge.Click -> Outgoing(listOf(MOUSE_LEFT_DOWN, MOUSE_LEFT_UP), isEdge = true, null)
+            is Edge.Release -> gamepadOutgoing(edge.axes, isEdge = true)
+        }
     }
 
-    private fun startWrite(write: DrainWrite) {
-        when (val admission = writeIb(selectionId, sessionId, write.commands)) {
-            IbBatchAdmission.Busy -> {
-                settleOutcome(write, queueFullOutcome())
+    private fun startWrite(
+        outgoing: Outgoing,
+        now: Long,
+        deadline: Long?,
+    ) {
+        when (val admission = writeBatch(outgoing.commands)) {
+            IbWriteAdmission.Busy -> {
+                failure = InputFailureReason.BUSY
+                failAndStop()
             }
 
-            IbBatchAdmission.Unavailable -> {
-                settleOutcome(write, unusableOutcome())
+            IbWriteAdmission.Unavailable -> {
+                failure = InputFailureReason.UNAVAILABLE
+                failAndStop()
             }
 
-            is IbBatchAdmission.Accepted -> {
+            is IbWriteAdmission.Accepted -> {
                 val handle = admission.handle
-                if (handle.sessionId != sessionId) {
-                    // The batch was admitted on a newer session than this stream belongs to;
-                    // revoke it before it can write and end this stream as revoked.
-                    handle.revoke()
-                    handle.release()
-                    settleOutcome(write, unusableOutcome())
-                    return
-                }
-                val token = ++inFlightToken
                 inFlightHandle = handle
-                scope.launch {
-                    val outcome =
-                        try {
-                            awaitOutcome(handle)
-                        } finally {
-                            handle.release()
-                        }
-                    control.turn {
-                        if (inFlightToken == token && inFlightHandle === handle) {
-                            inFlightHandle = null
-                            settleOutcome(write, outcome)
-                        }
+                val timeout =
+                    if (deadline != null) {
+                        minOf(WRITE_TIMEOUT_MILLIS, (deadline - now).coerceAtLeast(1L))
+                    } else {
+                        WRITE_TIMEOUT_MILLIS
                     }
-                }
+                inFlightJob =
+                    scope.launch {
+                        val outcome =
+                            try {
+                                withTimeoutOrNull(timeout) { handle.result.await() } ?: run {
+                                    handle.revoke()
+                                    handle.result.await()
+                                }
+                            } catch (cancelled: CancellationException) {
+                                handle.revoke()
+                                throw cancelled
+                            } finally {
+                                handle.release()
+                            }
+                        control.turn { settleWrite(handle, outgoing, outcome) }
+                    }
             }
         }
     }
 
-    /**
-     * Awaits one batch, revoking it on timeout and then awaiting the real settlement:
-     * a batch already in its native write may still land, and only its true outcome
-     * may advance the axes/throttle state. Release stays with the caller exactly once.
-     */
-    private suspend fun awaitOutcome(handle: IbBatchHandle): IbTransport.WriteResult =
-        try {
-            withTimeoutOrNull(WRITE_TIMEOUT_MILLIS) { handle.result.await() } ?: run {
-                handle.revoke()
-                handle.result.await()
-            }
-        } catch (error: CancellationException) {
-            handle.revoke()
-            throw error
-        }
-
-    private fun settleOutcome(
-        write: DrainWrite,
+    private fun settleWrite(
+        handle: IbWriterHandle,
+        outgoing: Outgoing,
         outcome: IbTransport.WriteResult,
     ) {
-        requireTurn()
+        if (inFlightHandle !== handle) return
+        inFlightHandle = null
+        inFlightJob = null
+        if (isFinished) return
         when (outcome) {
             is IbTransport.WriteResult.Written -> {
-                val role = write.role
-                if (role is Role.Sample) {
-                    nextSampleAtMillis[role.kind] = outcome.completedAtMillis + role.kind.intervalMillis
-                }
-                write.hasNonNeutralAxesAfterWrite?.let { hasNonNeutralAxes = it }
+                if (!outgoing.isEdge) lastWriteAtMillis = outcome.completedAtMillis
+                outgoing.hasNonNeutralAxesAfterWrite?.let { hasNonNeutralAxes = it }
+                pump()
             }
 
             is IbTransport.WriteResult.NotWritten -> {
-                val isQueueFullHandled =
+                failure =
                     when (outcome.noWrite) {
-                        IbTransport.WriteResult.NoWrite.QUEUE_FULL -> {
-                            handleQueueFull(write.role)
-                        }
+                        IbTransport.WriteResult.NoWrite.QUEUE_FULL -> InputFailureReason.BUSY
 
-                        IbTransport.WriteResult.NoWrite.UNUSABLE -> {
-                            stop(InputEnd.REVOKED, InputFailureReason.NOT_SENT)
-                            false
-                        }
-
-                        IbTransport.WriteResult.NoWrite.INVALID_BATCH -> {
-                            stop(InputEnd.FAILED, InputFailureReason.NOT_SENT)
-                            false
-                        }
+                        IbTransport.WriteResult.NoWrite.UNUSABLE,
+                        IbTransport.WriteResult.NoWrite.INVALID_BATCH,
+                        -> InputFailureReason.UNAVAILABLE
                     }
-                if (!isQueueFullHandled) return
+                failAndStop()
             }
 
             is IbTransport.WriteResult.Failed -> {
-                // Partial write: the transport has already closed the session.
-                stop(InputEnd.FAILED, InputFailureReason.UNCONFIRMED)
-                return
+                failure = InputFailureReason.UNCONFIRMED
+                failAndStop()
             }
         }
-        if (isAborted) {
-            finishWith(InputEnd.REVOKED)
-            return
-        }
-        if (isFinished) return
-        if (drainDeadlineMillis != null && pending.isEmpty()) {
-            finishWith(finalEndAfterDrain())
-            return
-        }
-        pump()
-    }
-
-    /** Returns false when the stream must stop instead of continuing to drain. */
-    private fun handleQueueFull(role: Role): Boolean =
-        when {
-            role is Role.Sample -> {
-                nextSampleAtMillis[role.kind] = clock.nowMillis() + role.kind.intervalMillis
-                true
-            }
-
-            role == Role.Click || !hasNonNeutralAxes -> {
-                failure = InputFailureReason.NOT_SENT
-                true
-            }
-
-            else -> {
-                // A release that cannot leave while the TV holds non-neutral axes is a
-                // failure the owner must repair with an explicit neutral frame.
-                stop(InputEnd.FAILED, InputFailureReason.NOT_SENT)
-                false
-            }
-        }
-
-    private fun stop(
-        end: InputEnd,
-        reason: InputFailureReason? = null,
-    ) {
-        if (reason != null) failure = reason
-        finishWith(end)
     }
 
     private fun expireDrain() {
-        // Revoke the in-flight batch synchronously: this stream is about to be reported as
-        // not sent, so the batch must not land on the TV after the settlement.
         inFlightHandle?.revoke()
+        inFlightJob?.cancel()
         inFlightHandle = null
-        inFlightToken++
-        if (isSessionCurrent()) {
-            stop(InputEnd.FAILED, InputFailureReason.NOT_SENT)
-        } else {
-            finishWith(InputEnd.REVOKED)
-        }
+        inFlightJob = null
+        failure = InputFailureReason.UNCONFIRMED
+        failAndStop()
     }
 
-    private fun finalEndAfterDrain(): InputEnd = if (isSessionCurrent()) InputEnd.DRAINED else InputEnd.REVOKED
+    private fun failAndStop() {
+        clearPending()
+        timerJob?.cancel()
+        timerJob = null
+        complete(InputEnd.FAILED)
+    }
 
-    private fun finishWith(end: InputEnd) {
-        requireTurn()
+    private fun complete(end: InputEnd) {
         if (isFinished) return
         isFinished = true
-        pending.clear()
         timerJob?.cancel()
         timerJob = null
         if (end == InputEnd.FAILED && failure == null) failure = InputFailureReason.UNCONFIRMED
@@ -423,11 +297,11 @@ internal class InputSession(
 
     private fun scheduleTimer(wakeAtMillis: Long) {
         timerJob?.cancel()
-        val delayMillis = wakeAtMillis - clock.nowMillis()
-        if (delayMillis <= 0) return
+        val delay = wakeAtMillis - clock.nowMillis()
+        if (delay <= 0) return
         timerJob =
             scope.launch {
-                clock.sleep(delayMillis)
+                clock.sleep(delay)
                 control.turn {
                     timerJob = null
                     pump()
@@ -435,87 +309,44 @@ internal class InputSession(
             }
     }
 
-    private fun writeFor(sample: ContinuousSample): DrainWrite =
-        when (sample) {
-            is ContinuousSample.Pointer -> {
-                DrainWrite(
-                    listOf(IbCodec.mouseMoveCommand(sample.dx, sample.dy)),
-                    Role.Sample(Kind.POINTER),
-                )
-            }
+    private fun hasPending(): Boolean = pendingPointer != null || pendingGamepad != null || pendingEdges.isNotEmpty()
 
-            is ContinuousSample.Gamepad -> {
-                gamepadWrite(sample.axes, Role.Sample(Kind.GAMEPAD))
-            }
-        }
+    private fun clearPending() {
+        pendingPointer = null
+        pendingGamepad = null
+        pendingEdges.clear()
+    }
 
-    private fun gamepadWrite(
+    private fun gamepadOutgoing(
         axes: GamepadAxes,
-        role: Role,
-    ): DrainWrite {
-        // The 0.10 stick deadband is a Remote input semantic: magnitudes inside it are
-        // neutral here, before the pure wire quantization in IbCodec ever sees them.
-        val effective = axes.withDeadband()
-        return DrainWrite(
-            commands =
-                listOf(
-                    IbCodec.joystickCommand(
-                        effective.leftX,
-                        effective.leftY,
-                        effective.rightX,
-                        effective.rightY,
-                    ),
-                ),
-            role = role,
-            hasNonNeutralAxesAfterWrite =
-                !IbCodec.areAxesNeutral(
-                    effective.leftX,
-                    effective.leftY,
-                    effective.rightX,
-                    effective.rightY,
-                ),
+        isEdge: Boolean,
+    ): Outgoing {
+        val lx = axes.leftX.deadbanded()
+        val ly = axes.leftY.deadbanded()
+        val rx = axes.rightX.deadbanded()
+        val ry = axes.rightY.deadbanded()
+        return Outgoing(
+            commands = listOf(IbCodec.joystickCommand(lx, ly, rx, ry)),
+            isEdge = isEdge,
+            hasNonNeutralAxesAfterWrite = !IbCodec.areAxesNeutral(lx, ly, rx, ry),
         )
     }
 
-    private fun GamepadAxes.withDeadband(): GamepadAxes =
-        GamepadAxes(
-            leftX = leftX.deadbanded(),
-            leftY = leftY.deadbanded(),
-            rightX = rightX.deadbanded(),
-            rightY = rightY.deadbanded(),
-        )
+    private fun Float.deadbanded(): Float = if (abs(this) < GAMEPAD_DEADBAND) 0f else this
 
-    private fun Float.deadbanded(): Float = if (kotlin.math.abs(this) < GAMEPAD_DEADBAND) 0f else this
-
-    private fun merge(
-        old: ContinuousSample?,
-        added: ContinuousSample,
-    ): ContinuousSample? {
-        if (old !is ContinuousSample.Pointer || added !is ContinuousSample.Pointer) return added
-        return try {
+    private fun mergePointer(
+        old: ContinuousSample.Pointer?,
+        added: ContinuousSample.Pointer,
+    ): ContinuousSample.Pointer? {
+        if (old == null) return added
+        return runCatching {
             ContinuousSample.Pointer(Math.addExact(old.dx, added.dx), Math.addExact(old.dy, added.dy))
-        } catch (_: ArithmeticException) {
-            null
-        }
+        }.getOrNull()
     }
-
-    private fun ContinuousSample.kind(): Kind =
-        when (this) {
-            is ContinuousSample.Pointer -> Kind.POINTER
-            is ContinuousSample.Gamepad -> Kind.GAMEPAD
-        }
-
-    private fun queueFullOutcome() =
-        IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL)
-
-    private fun unusableOutcome() =
-        IbTransport.WriteResult.NotWritten("Unavailable", IbTransport.WriteResult.NoWrite.UNUSABLE)
 
     private companion object {
-        const val CAPACITY = 64
+        const val MAX_EDGES = 16
         const val WRITE_TIMEOUT_MILLIS = 3_000L
-
-        /** Stick deadband of the Remote input semantic; IbCodec stays a pure wire mapping. */
         const val GAMEPAD_DEADBAND = 0.10f
     }
 }

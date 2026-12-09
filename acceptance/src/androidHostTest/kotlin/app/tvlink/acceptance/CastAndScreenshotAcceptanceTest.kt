@@ -479,9 +479,9 @@ class CastAndScreenshotAcceptanceTest {
                 val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
                 assertEquals(displayedId, app.state.value.screenshot.latestId)
 
-                // The host preview holds a read lease on the frame it is showing, pinning it
+                // The host preview displays this frame, pinning it against eviction
                 // while a newer capture lands in the background.
-                val previewLease = assertNotNull(app.acquireScreenshot(displayedId))
+                app.displayScreenshot(displayedId)
                 val latestFrame = jpeg(0x00FF00)
                 host.queueScreenshot(latestFrame)
                 app.capture()
@@ -490,17 +490,11 @@ class CastAndScreenshotAcceptanceTest {
                 assertEquals(displayedId, app.state.value.screenshot.displayedId)
                 val latestId = assertNotNull(app.state.value.screenshot.latestId)
                 assertTrue(latestId != displayedId)
-                // Old and new image ids coexist: the background frame is still readable.
-                val latestLease = assertNotNull(app.acquireScreenshot(latestId))
-                assertContentEquals(latestFrame, latestLease.jpeg)
-                latestLease.close()
-                // Lease release settles on a fresh control turn; drain it at the current
-                // virtual instant so the save below sees the freed reader slot.
-                advance(0)
+                // Old and new image ids coexist: the background frame is readable without leases.
+                assertContentEquals(latestFrame, assertNotNull(app.screenshotBytes(latestId)))
 
                 app.saveScreenshot(displayedId)
                 advance(1_000)
-                previewLease.close()
 
                 val saved = Files.list(env.picturesDir).use { it.toList() }.single()
                 assertContentEquals(previewFrame, Files.readAllBytes(saved))

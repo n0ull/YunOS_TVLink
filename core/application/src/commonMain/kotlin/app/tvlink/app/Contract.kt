@@ -75,9 +75,6 @@ data class RawCandidate(
 
 fun interface DiscoveryHandle {
     fun stop()
-
-    /** Waits up to [timeoutMs] for started workers to actually exit; false means still running. */
-    fun awaitStopped(timeoutMs: Long): Boolean = true
 }
 
 /**
@@ -111,19 +108,10 @@ data class ConnectionPorts(
     val castPortFor: (targetIp: String) -> Int? = { castPort },
 )
 
-/** One owner's settlement inside a [CloseReport]. */
-data class CloseItem(
-    val owner: String,
-    val closed: Boolean,
-    val unsettled: Int = 0,
-)
-
-/** Settlement of a close, reported only once resources actually stopped. */
+/** Outcome of closing the app; [historyFailureMessage] surfaces a failed final history write. */
 data class CloseReport(
     val closed: Boolean,
-    val failedOwner: String? = null,
-    val unsettled: Int = 0,
-    val items: List<CloseItem> = emptyList(),
+    val historySaved: Boolean = true,
 )
 
 /** Environment the app needs, supplied by the Android host or by a test double. */
@@ -254,32 +242,6 @@ internal object MarkerOnlyScreenshotImages : ScreenshotImages {
 }
 
 /**
- * A counted read lease on one retained screenshot. [jpeg] is a copy owned by the lease;
- * closing it returns the read slot and can unpin the preview frame. At most two leases
- * (preview decode and save) may be outstanding at once. Closing is idempotent; the
- * exactly-once release is owed to the service, which settles it in its control turn.
- */
-interface ScreenshotImageLease : AutoCloseable {
-    val imageId: Long
-    val jpeg: ByteArray
-
-    override fun close()
-}
-
-/**
- * A lightweight retention pin on one retained screenshot: while held, the frame cannot be
- * evicted from the image budget. Unlike [ScreenshotImageLease] a pin copies no bytes and
- * occupies no read slot, so a presented preview frame can stay pinned while the next frame
- * decodes and a save still fits the two-reader bound. Closing is idempotent and settles
- * exactly once in the service's control turn.
- */
-interface ScreenshotPinLease : AutoCloseable {
-    val imageId: Long
-
-    override fun close()
-}
-
-/**
  * One picked medium as a segmented, closeable byte stream. [read] copies into the caller's
  * buffer at [offset] and returns the count, or -1 at end of stream. Implementations block;
  * callers run them off the main thread. Pure Kotlin so the contract stays portable.
@@ -406,15 +368,11 @@ sealed interface HistoryRead {
     data object Failed : HistoryRead
 }
 
-internal const val HISTORY_PERSISTENCE = "HistoryPersistence"
 internal const val HISTORY_SAVE_FAILED = "设备历史尚未保存，下次启动可能需要重新选择"
 
 /** The host can show this after close while its process is still running. */
 val CloseReport.historyFailureMessage: String?
-    get() =
-        HISTORY_SAVE_FAILED.takeIf {
-            failedOwner == HISTORY_PERSISTENCE || items.any { item -> item.owner == HISTORY_PERSISTENCE }
-        }
+    get() = HISTORY_SAVE_FAILED.takeIf { !historySaved }
 
 enum class Tab { REMOTE, CAST, MORE }
 
@@ -674,15 +632,15 @@ data class AppSnapshot(
     val cast: CastView = CastView(),
     val screenshot: ScreenshotView = ScreenshotView(),
     val apps: AppsView = AppsView(),
-    val property: PropertyResult? = null,
-    /** Inline property-card state; [PropertyView.result] mirrors [property]. */
     val propertyView: PropertyView = PropertyView(),
     val settings: SettingsView = SettingsView(),
     val history: DeviceTarget? = null,
     /** Notice queue, newest policy order: the first entry is the one being shown. */
     val notices: List<Notice> = emptyList(),
     val closing: Boolean = false,
-)
+) {
+    val property: PropertyResult? get() = propertyView.result
+}
 
 sealed interface AppsAction {
     /** List actions carry the selection the caller saw; a stale id is rejected by the owner. */
@@ -814,22 +772,14 @@ interface TvLinkApp {
 
     fun cancelCapture()
 
-    /** Saves exactly the retained image [imageId] (the preview frame the caller pinned). */
+    /** Saves exactly the retained image [imageId] (the preview frame currently shown). */
     fun saveScreenshot(imageId: Long)
 
-    /**
-     * Acquires a counted read lease on the retained image [imageId] for preview decoding,
-     * or null when the image is gone, the read budget is full, or the app is closing.
-     * The caller must close the lease; while a preview lease is held its frame stays pinned.
-     */
-    fun acquireScreenshot(imageId: Long): ScreenshotImageLease?
+    /** Returns the immutable JPEG bytes for a retained screenshot, or null if gone. */
+    fun screenshotBytes(imageId: Long): ByteArray?
 
-    /**
-     * Pins the retained image [imageId] against eviction without occupying a read slot,
-     * or null when the image is gone or the app is closing. The caller must close the pin;
-     * the presented preview frame and a legacy-permission save wait keep one.
-     */
-    fun pinScreenshot(imageId: Long): ScreenshotPinLease?
+    /** Marks [imageId] as the currently previewed frame so eviction keeps it until replaced. */
+    fun displayScreenshot(imageId: Long)
 
     // Apps and properties
     fun apps(action: AppsAction)

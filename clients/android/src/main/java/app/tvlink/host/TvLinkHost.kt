@@ -83,31 +83,15 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
     MediaPickerLauncher(picker = services.androidMediaPicker)
     val snapshot by app.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    val presenter =
-        remember(app, snackbarHostState) {
-            NoticePresenter(
-                showNotice = { notice ->
-                    snackbarHostState.showSnackbar(
-                        message = notice.text,
-                        duration =
-                            if (notice.severity == Severity.ERROR) {
-                                SnackbarDuration.Long
-                            } else {
-                                SnackbarDuration.Short
-                            },
-                    )
-                },
-                acknowledgeNotice = app::acknowledgeNotice,
-            )
-        }
     val headNotice = snapshot.notices.firstOrNull()
     val currentHeadNotice by rememberUpdatedState(headNotice)
-    // Keyed by the head notice's id: showing a notice confirms exactly that id when its
-    // presentation ends; a preempting error cancels this effect without confirming the
-    // preempted notice, and a late acknowledgement is ignored by the queue owner.
     LaunchedEffect(headNotice?.id) {
         val notice = currentHeadNotice ?: return@LaunchedEffect
-        presenter.present(notice)
+        snackbarHostState.showSnackbar(
+            message = notice.text,
+            duration = if (notice.severity == Severity.ERROR) SnackbarDuration.Long else SnackbarDuration.Short,
+        )
+        app.acknowledgeNotice(notice.id)
     }
     val mainScreen = snapshot.screen as? Screen.Main
     // 返回键：子页回上一级、非遥控根页回遥控页；遥控根页与设备页交给系统退出。
@@ -460,54 +444,48 @@ private fun ModeButton(
     }
 }
 
-/**
- * Touchpad surface: drags become relative pointer moves and taps become left clicks.
- * Without IB the mouse area is disabled with an explanation, while the direction cluster
- * below keeps working through the normal key routing.
- */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Suppress("FunctionNaming", "ktlint:standard:function-naming")
 @Composable
 private fun TouchpadPanel(
     app: TvLinkApp,
     pointerEnabled: Boolean,
     modeEpoch: Long,
-) {
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(170.dp)
-                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-                    // modeEpoch is the gesture key: a generation change cancels the gesture
-                    // in flight, and every sample is sent with the epoch it was captured under.
-                    .pointerInput(pointerEnabled, modeEpoch) {
-                        if (pointerEnabled) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                app.touchpadMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
-                            }
-                        }
-                    }.pointerInput(pointerEnabled, modeEpoch) {
-                        if (pointerEnabled) {
-                            detectTapGestures(onTap = { app.touchpadClick(modeEpoch) })
-                        }
-                    },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(if (pointerEnabled) "触控板" else "鼠标区域需要 IB 通道")
-        }
-        DPadCluster(app)
-    }
-}
+) = PointerSurfacePanel(
+    app = app,
+    pointerEnabled = pointerEnabled,
+    modeEpoch = modeEpoch,
+    enabledLabel = "触控板",
+    disabledLabel = "鼠标区域需要 IB 通道",
+    onMove = app::touchpadMove,
+    onClick = app::touchpadClick,
+)
 
-/** Steering-wheel surface: the app reverses the drag into opposite mouse movement. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Suppress("FunctionNaming", "ktlint:standard:function-naming")
 @Composable
 private fun WheelPanel(
     app: TvLinkApp,
     pointerEnabled: Boolean,
     modeEpoch: Long,
+) = PointerSurfacePanel(
+    app = app,
+    pointerEnabled = pointerEnabled,
+    modeEpoch = modeEpoch,
+    enabledLabel = "方向盘",
+    disabledLabel = "方向盘需要 IB 通道",
+    onMove = app::wheelMove,
+    onClick = app::wheelClick,
+)
+
+@Suppress("FunctionNaming", "ktlint:standard:function-naming")
+@Composable
+private fun PointerSurfacePanel(
+    app: TvLinkApp,
+    pointerEnabled: Boolean,
+    modeEpoch: Long,
+    enabledLabel: String,
+    disabledLabel: String,
+    onMove: (dx: Int, dy: Int, modeEpoch: Long) -> Unit,
+    onClick: (modeEpoch: Long) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Box(
@@ -520,17 +498,17 @@ private fun WheelPanel(
                         if (pointerEnabled) {
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
-                                app.wheelMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
+                                onMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
                             }
                         }
                     }.pointerInput(pointerEnabled, modeEpoch) {
                         if (pointerEnabled) {
-                            detectTapGestures(onTap = { app.wheelClick(modeEpoch) })
+                            detectTapGestures(onTap = { onClick(modeEpoch) })
                         }
                     },
             contentAlignment = Alignment.Center,
         ) {
-            Text(if (pointerEnabled) "方向盘" else "方向盘需要 IB 通道")
+            Text(if (pointerEnabled) enabledLabel else disabledLabel)
         }
         DPadCluster(app)
     }
@@ -945,8 +923,14 @@ private fun ChannelStatus(
     Text(text = "$label：${view.statusText(now)}", modifier = modifier)
 }
 
-internal fun ChannelView.statusText(nowMillis: Long): String {
-    val remaining = (retryAtMillis?.minus(nowMillis) ?: 0).coerceAtLeast(0)
+internal fun ChannelView.statusText(nowMillis: Long? = null): String {
+    val retryAt = retryAtMillis
+    val remaining =
+        if (nowMillis != null && retryAt != null) {
+            (retryAt - nowMillis).coerceAtLeast(0)
+        } else {
+            0L
+        }
     val seconds = (remaining + 999) / 1_000
     return when (phase) {
         ChannelPhase.IDLE -> "未连接"

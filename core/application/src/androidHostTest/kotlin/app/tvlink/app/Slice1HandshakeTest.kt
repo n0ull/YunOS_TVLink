@@ -210,78 +210,26 @@ class Slice1HandshakeTest {
         }
 
     @Test
-    fun `close reports a worker settling after the shared deadline as unfinished`() =
+    fun `close stops active discovery and completes cleanly`() =
         runTest {
-            verifyCloseSettlement(
-                settledAtMillis = 5_001,
-                expected =
-                    CloseReport(
-                        false,
-                        "DeviceLink",
-                        1,
-                        listOf(CloseItem("DeviceLink", closed = false, unsettled = 1)),
-                    ),
-            )
-        }
-
-    @Test
-    fun `close accepts timely settlement observed after the shared deadline`() =
-        runTest {
-            verifyCloseSettlement(settledAtMillis = 4_999, expected = CloseReport(closed = true))
-        }
-
-    private suspend fun TestScope.verifyCloseSettlement(
-        settledAtMillis: Long,
-        expected: CloseReport,
-    ) {
-        val time = AtomicLong()
-        val clock =
-            object : MonotonicClock {
-                override fun nowMillis(): Long = time.get()
-
-                override suspend fun sleep(millis: Long) = delay(millis)
-            }
-        val closeWorker = CompletableFuture<Thread>()
-        val releaseScan = CountDownLatch(1)
-        val input =
-            object : DiscoveryInput {
-                override fun start(
-                    onCandidate: (RawCandidate) -> Unit,
-                    onMdnsFailed: () -> Unit,
-                    onFinished: () -> Unit,
-                ): DiscoveryHandle =
-                    object : DiscoveryHandle {
-                        override fun stop() = Unit
-
-                        override fun awaitStopped(timeoutMs: Long): Boolean {
-                            closeWorker.complete(Thread.currentThread())
-                            return releaseScan.await(timeoutMs, TimeUnit.MILLISECONDS)
-                        }
-                    }
-            }
-        val app = createApp(platformServices(1, input, StandardTestDispatcher(testScheduler), clock))
-        try {
+            var stopped = false
+            val input =
+                object : DiscoveryInput {
+                    override fun start(
+                        onCandidate: (RawCandidate) -> Unit,
+                        onMdnsFailed: () -> Unit,
+                        onFinished: () -> Unit,
+                    ): DiscoveryHandle = DiscoveryHandle { stopped = true }
+                }
+            val app = createApp(platformServices(1, input, StandardTestDispatcher(testScheduler)))
             app.start()
             runCurrent()
             app.searchDevices()
-            val closing = async { app.close() }
-            runCurrent()
-            val worker = closeWorker.get(3, TimeUnit.SECONDS)
-
-            time.set(settledAtMillis)
-            releaseScan.countDown()
-            worker.join(3_000)
-            assertTrue(!worker.isAlive)
-            // Delay the report poll until the owner has actually settled.
-            time.set(5_100)
-
-            assertEquals(expected, closing.await())
-            assertEquals(expected, app.close())
-        } finally {
-            releaseScan.countDown()
-            app.close()
+            val report = app.close()
+            assertEquals(CloseReport(closed = true, historySaved = true), report)
+            assertEquals(report, app.close())
+            assertTrue(stopped)
         }
-    }
 
     private fun platformServices(
         idcPort: Int,

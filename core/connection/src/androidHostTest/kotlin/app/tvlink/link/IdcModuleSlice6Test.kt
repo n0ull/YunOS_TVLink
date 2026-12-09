@@ -223,59 +223,6 @@ class IdcModuleSlice6Test {
     }
 
     @Test
-    fun pendingAttemptPublishesItsSessionStateWhenASlotFrees() {
-        LoopbackTv().use { tv ->
-            val releaseRetiredSlots = CountDownLatch(1)
-            val selection =
-                DeviceSelection(
-                    ports = ConnectionPorts(idc = tv.port),
-                    clock = SystemMonotonicClock,
-                    retryScope = CoroutineScope(SupervisorJob()),
-                    workerThread = { name, task ->
-                        Thread({
-                            if (name == "link-retire") releaseRetiredSlots.await()
-                            task.run()
-                        }, name).apply { isDaemon = true }
-                    },
-                )
-            val published = mutableListOf<DeviceSelection.State>()
-            val onChange: (DeviceSelection.State) -> Unit = { state ->
-                synchronized(published) { published += state }
-            }
-            try {
-                val target = DeviceSelection.Target(ip = "127.0.0.1")
-                selection.select(target, immediateControl, onChange)
-                selection.select(target, immediateControl, onChange)
-                val third = selection.select(target, immediateControl, onChange)
-                Thread.sleep(250)
-                assertTrue(
-                    synchronized(published) { published.none { it.selectionId == third.selectionId } },
-                    "pending attempt must not publish before a slot frees",
-                )
-
-                releaseRetiredSlots.countDown()
-
-                awaitCondition {
-                    synchronized(published) {
-                        published.any {
-                            it.selectionId == third.selectionId &&
-                                it.phase == LanePhase.CONNECTING &&
-                                it.idcSessionId > 0
-                        }
-                    }
-                }
-                awaitCondition {
-                    selection.state.selectionId == third.selectionId &&
-                        selection.state.phase == LanePhase.CONNECTED
-                }
-            } finally {
-                releaseRetiredSlots.countDown()
-                selection.close()
-            }
-        }
-    }
-
-    @Test
     fun moduleDirectoryOverflowFaultsTheSession() {
         LoopbackTv().use { tv ->
             val selection = DeviceSelection(ConnectionPorts(idc = tv.port))

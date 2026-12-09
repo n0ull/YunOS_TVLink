@@ -6,8 +6,6 @@ object IbConst {
     const val REQ_KEEPALIVE = 0
     const val REQ_HELLO = 1
     const val REQ_MODULEINFO = 8
-    const val PROTO_G_SENSOR = 257
-    const val PROTO_GYRO_SENSOR = 260
     const val PROTO_MOUSE = 263
     const val REQ_CHANGETYPE = 280
     const val PROTO_JOYSTICK = 296
@@ -17,7 +15,6 @@ object IbConst {
     const val EV_REL = 2
     const val BTN_LEFT = 272
     const val RSP_MASK = 0x10000000
-    const val PROTO_CURRENTAPP = 274
 }
 
 data class IbHello(

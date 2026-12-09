@@ -62,7 +62,7 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 
 - **单一实现与平台抽象**：每个职责只保留单一实现，不为单变体抽取转发层或通用 Socket 基类。平台能力优先通过接口注入，`expect`/`actual` 仅用于缺少公共接口的极小原语（[ADR 0005](docs/adr/0005-kmp-and-ui-stack.md)）。
 - **阻塞 I/O 与线程模型**：遵循 [ADR 0001](docs/adr/0001-io-threading-model.md) 的 reader 线程 + 每连接稳态单线程 FIFO（握手与 IB 保活例外），所有 Socket I/O 禁止在 Android 主线程执行。
-- **回合、租约与关闭**：遵循 [docs/architecture.md](docs/architecture.md) 不变式——状态变更留在串行回合，动作核对来源与代次，接纳前占额度、实际停止才归还，关闭共用 5 秒绝对截止并汇总实际结算。不引入全局事件总线、通用 `OwnerPool` 或三方确认协议。
+- **回合、生命周期与关闭**：遵循 [docs/architecture.md](docs/architecture.md) 不变式——状态变更留在串行回合并在回合末统一发布快照，动作核对选台与会话身份，关闭时立即停止连接与在途任务并在 5 秒截止内完成历史尾写。不引入全局事件总线、通用 `OwnerPool` 或过度防御的多层对账协议。
 - **跨模块与协作**：修改前通读受影响路径的完整函数与测试；同一 Gradle 模块有多名子代理编辑时，等全部编辑完成后再运行该模块 Gradle 任务。若变更需要读取另一模块内部状态、加旁路或新增协调层，停止打补丁并按 C 级重开契约。
 - **测试纪律**：模块测试必须使用真实 `ControlLoop`，不把回合守卫换成恒通过 fake；不把可控替身通过当成真实回环传输通过；断言公开可观察行为，不冻结私有实现细节。
 - **UI 固定约束（`:androidApp`）**：连接后固定 3 Tab（遥控／投屏／更多；截屏／应用／设置收进更多）；青色 seed `#0E7490`，跟随系统深浅色，遥控 Tab 恒深；使用系统字体、不做动态取色；不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`，图标沿用 `AppIcons` 本地 Material Symbols Rounded 向量。

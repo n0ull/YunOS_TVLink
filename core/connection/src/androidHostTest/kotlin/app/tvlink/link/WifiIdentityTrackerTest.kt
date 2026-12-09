@@ -159,17 +159,19 @@ class WifiIdentityTrackerTest {
             ),
         )
         val probedWith = mutableListOf<Pair<String, Int>>()
+        val probed = java.util.concurrent.CountDownLatch(1)
         val discovery =
             productionDiscoveryInput(tracker, ConnectionPorts(idcDetect = 1, ib = 1)).apply {
                 probeHostsProvider = { address, prefix ->
                     synchronized(probedWith) { probedWith += address.hostAddress to prefix }
+                    probed.countDown()
                     emptyList()
                 }
             }
 
         val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { })
+        assertTrue(probed.await(3, java.util.concurrent.TimeUnit.SECONDS))
         handle.stop()
-        assertTrue(handle.awaitStopped(3000), "discovery workers did not stop")
 
         val observed = synchronized(probedWith) { probedWith.toList() }
         assertEquals(listOf("10.0.0.1" to 30), observed)
@@ -188,8 +190,8 @@ class WifiIdentityTrackerTest {
             }
 
         val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { })
+        Thread.sleep(100)
         handle.stop()
-        assertTrue(handle.awaitStopped(3000), "discovery workers did not stop")
 
         val observed = synchronized(probedWith) { probedWith.toList() }
         assertEquals(emptyList(), observed)

@@ -55,29 +55,9 @@ class SocketDiscovery(
             isDaemon = true
             start()
         }
-        return object : DiscoveryHandle {
-            override fun stop() {
-                isActive.set(false)
-                workers.forEach { it.interrupt() }
-            }
-
-            override fun awaitStopped(timeoutMs: Long): Boolean {
-                val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
-                var wasInterrupted = false
-                for (worker in workers) {
-                    val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
-                    val shouldJoin = remainingMs > 0 && !wasInterrupted
-                    if (shouldJoin) {
-                        try {
-                            worker.join(remainingMs)
-                        } catch (_: InterruptedException) {
-                            wasInterrupted = true
-                        }
-                    }
-                }
-                if (wasInterrupted) Thread.currentThread().interrupt()
-                return workers.none { it.isAlive }
-            }
+        return DiscoveryHandle {
+            isActive.set(false)
+            workers.forEach { it.interrupt() }
         }
     }
 

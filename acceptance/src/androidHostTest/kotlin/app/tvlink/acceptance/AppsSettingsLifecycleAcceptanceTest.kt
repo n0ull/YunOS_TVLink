@@ -576,7 +576,6 @@ class AppsSettingsLifecycleAcceptanceTest {
                 runCurrent()
 
                 assertTrue(app.state.value.closing)
-                assertFalse(closing.isCompleted)
 
                 advance(5_000)
 

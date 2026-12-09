@@ -1,6 +1,5 @@
 package app.tvlink.app
 
-import app.tvlink.link.ControlAccess
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
@@ -17,19 +16,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Owns the one read-only system-property query in flight. The request wire format is
- * Protocol's Cmd_SysProp codec; this service owns only key validation, the single-flight
- * 5 second budget, and reply matching. A reply counts only when it arrives on the same
- * selection and IDC session with the request's `cmdReqID` (ids increase monotonically
- * across sessions and are never reused); the echoed property key is not trusted, the
- * result is published under the requested key. Late replies of a retired session or
- * request are discarded, and a session change clears the published result.
+ * Owns the single-flight read-only system-property query (5 s timeout, reply matched by
+ * selection, IDC session, and monotonically increasing `cmdReqID`).
  */
 internal class SysPropService(
     private val scope: CoroutineScope,
     private val clock: MonotonicClock,
-    private val control: ControlAccess,
-    private val requireTurn: () -> Unit,
+    private val control: ControlLoop,
     observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable,
     private val writeFrame: (
         selectionId: Long,
@@ -59,7 +52,6 @@ internal class SysPropService(
     var result: PropertyResult? = null
         private set
 
-    /** Inline validation error for the settings card; set only by a locally rejected key. */
     var errorText: String? = null
         private set
 
@@ -67,17 +59,16 @@ internal class SysPropService(
     private var trackedIdcSessionId = 0L
     private var isConnected = false
     private var pending: Request? = null
-    private var nextWireId = 1L
+    private var nextWireId = 1
     private var isClosed = false
 
     fun query(
         key: String,
         selectionId: Long,
     ) {
-        requireTurn()
+        control.requireTurn()
         if (isClosed) return
         if (!key.isValidKey()) {
-            // Inline error in the card itself, in addition to the transient notice.
             errorText = INVALID_KEY_TEXT
             onStateChanged()
             notify(INVALID_KEY_TEXT)
@@ -95,16 +86,18 @@ internal class SysPropService(
             notify(BUSY_TEXT)
             return
         }
-        if (nextWireId > Int.MAX_VALUE) {
-            notify(UNAVAILABLE_TEXT)
-            return
-        }
-        val wireId = nextWireId++.toInt()
+        val wireId = nextWireId++
         val body = IdcCodec.encodeSysPropRequestBody(key, wireId)
-        val admission =
-            writeFrame(trackedSelectionId, trackedIdcSessionId, IdcConst.ID_CMD_SYSPROP_REQ, body)
         val handle =
-            when (admission) {
+            when (
+                val admission =
+                    writeFrame(
+                        trackedSelectionId,
+                        trackedIdcSessionId,
+                        IdcConst.ID_CMD_SYSPROP_REQ,
+                        body,
+                    )
+            ) {
                 is IdcFrameAdmission.Accepted -> {
                     admission.handle
                 }
@@ -126,14 +119,14 @@ internal class SysPropService(
         idcSessionId: Long,
         connected: Boolean,
     ) {
-        requireTurn()
+        control.requireTurn()
         if (isClosed) return
-        val isIdentityChanged = selectionId != trackedSelectionId || idcSessionId != trackedIdcSessionId
-        val wasConnected = isConnected
+        val changed = selectionId != trackedSelectionId || idcSessionId != trackedIdcSessionId
+        val dropped = isConnected && !connected
         trackedSelectionId = selectionId
         trackedIdcSessionId = idcSessionId
         isConnected = connected
-        if (isIdentityChanged || (wasConnected && !connected)) {
+        if (changed || dropped) {
             cancelPending()
             if (result != null || errorText != null) {
                 result = null
@@ -144,7 +137,7 @@ internal class SysPropService(
     }
 
     fun reset() {
-        requireTurn()
+        control.requireTurn()
         isClosed = true
         cancelPending()
         result = null
@@ -155,29 +148,23 @@ internal class SysPropService(
 
     private fun String.isValidKey(): Boolean =
         isNotBlank() &&
-            length <= MAX_KEY_CHARS &&
+            length <= MAX_KEY_BYTES &&
             '\u0000' !in this &&
             toByteArray(Charsets.UTF_8).size <= MAX_KEY_BYTES
 
     private suspend fun execute(request: Request) {
-        val deadlineMillis = clock.nowMillis() + QUERY_TIMEOUT_MS
+        val deadline = clock.nowMillis() + QUERY_TIMEOUT_MS
         var value: String? = null
         var cancellation: CancellationException? = null
         try {
-            val remainingForWrite = deadlineMillis - clock.nowMillis()
             val writeOutcome =
-                if (remainingForWrite <= 0) {
-                    null
-                } else {
-                    withTimeoutOrNull(remainingForWrite) { request.handle.result.await() }
+                (deadline - clock.nowMillis()).takeIf { it > 0 }?.let {
+                    withTimeoutOrNull(it) { request.handle.result.await() }
                 }
             if (writeOutcome is IdcTransport.WriteResult.Written) {
-                val remainingForReply = deadlineMillis - clock.nowMillis()
                 value =
-                    if (remainingForReply <= 0) {
-                        null
-                    } else {
-                        withTimeoutOrNull(remainingForReply) { request.reply.await() }
+                    (deadline - clock.nowMillis()).takeIf { it > 0 }?.let {
+                        withTimeoutOrNull(it) { request.reply.await() }
                     }
             }
         } catch (error: CancellationException) {
@@ -186,35 +173,24 @@ internal class SysPropService(
             request.handle.revoke()
             request.handle.release()
         }
-        val cancelled = cancellation
         control.turn {
             if (pending === request) {
                 pending = null
-                result =
-                    if (value != null) {
-                        PropertyResult.Value(request.key, value)
-                    } else {
-                        PropertyResult.Unconfirmed
-                    }
+                result = if (value != null) PropertyResult.Value(request.key, value) else PropertyResult.Unconfirmed
                 onStateChanged()
             }
         }
-        if (cancelled != null) throw cancelled
+        if (cancellation != null) throw cancellation
     }
 
     private fun onInbound(event: IdcInboundEvent) {
-        requireTurn()
+        control.requireTurn()
         if (isClosed) return
         val command = event as? IdcInboundEvent.Command ?: return
-        if (command.packetId != IdcConst.ID_CMD_SYSPROP_RESP) return
         val request = pending ?: return
+        if (command.packetId != IdcConst.ID_CMD_SYSPROP_RESP) return
         if (command.selectionId != request.selectionId || command.idcSessionId != request.idcSessionId) return
-        val response =
-            try {
-                IdcCodec.decodeSysPropResponseBody(command.body)
-            } catch (_: Exception) {
-                return
-            }
+        val response = runCatching { IdcCodec.decodeSysPropResponseBody(command.body) }.getOrNull() ?: return
         if (response.cmdReqId == request.wireId) {
             request.reply.complete(response.propValue)
         }
@@ -228,7 +204,6 @@ internal class SysPropService(
     }
 
     private companion object {
-        const val MAX_KEY_CHARS = 1024
         const val MAX_KEY_BYTES = 1024
         const val QUERY_TIMEOUT_MS = 5_000L
         const val INVALID_KEY_TEXT = "属性键无效"

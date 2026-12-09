@@ -1,6 +1,5 @@
 package app.tvlink.app
 
-import app.tvlink.link.CloseReport as LinkCloseReport
 import app.tvlink.link.ConnectionPorts as LinkConnectionPorts
 import app.tvlink.link.DiscoveryHandle as LinkDiscoveryHandle
 import app.tvlink.link.DiscoveryInput as LinkDiscoveryInput
@@ -8,11 +7,7 @@ import app.tvlink.link.MonotonicClock as LinkMonotonicClock
 import app.tvlink.protocol.IbConst
 import app.tvlink.protocol.IdcConst
 
-/**
- * Assembly mapping between this module's pure-Kotlin contract types (Contract.kt) and
- * DeviceLink's internal mirror types. Only AppControl's wiring uses these adapters;
- * connection slots, routing, discovery and deadline arithmetic stay owned by DeviceLink.
- */
+/** Assembly mapping between this module's pure-Kotlin contract types and DeviceLink's mirrors. */
 internal fun PlatformServices.linkClock(): LinkMonotonicClock {
     val appClock = clock
     return object : LinkMonotonicClock {
@@ -22,7 +17,6 @@ internal fun PlatformServices.linkClock(): LinkMonotonicClock {
     }
 }
 
-/** Fills protocol-default ports for the public 0 placeholders; per-target overrides pass through. */
 internal fun PlatformServices.linkPorts(): LinkConnectionPorts {
     val appPorts = ports
     return LinkConnectionPorts(
@@ -50,11 +44,7 @@ internal fun PlatformServices.linkDiscoveryInput(): LinkDiscoveryInput? {
                     onMdnsFailed = onMdnsFailed,
                     onFinished = onFinished,
                 )
-            return object : LinkDiscoveryHandle {
-                override fun stop() = handle.stop()
-
-                override fun awaitStopped(timeoutMs: Long): Boolean = handle.awaitStopped(timeoutMs)
-            }
+            return LinkDiscoveryHandle { handle.stop() }
         }
     }
 }
@@ -84,31 +74,10 @@ internal fun RawCandidate.toLinkCandidate(): app.tvlink.link.RawCandidate =
         projectionPort = projectionPort,
         source =
             when (source) {
-                DiscoveredSource.MDNS -> {
-                    app.tvlink.link.DiscoveredSource.MDNS
-                }
-
-                DiscoveredSource.SCAN -> {
-                    app.tvlink.link.DiscoveredSource.SCAN
-                }
-
-                DiscoveredSource.IB_SCAN -> {
-                    app.tvlink.link.DiscoveredSource.IB_SCAN
-                }
+                DiscoveredSource.MDNS -> app.tvlink.link.DiscoveredSource.MDNS
+                DiscoveredSource.SCAN -> app.tvlink.link.DiscoveredSource.SCAN
+                DiscoveredSource.IB_SCAN -> app.tvlink.link.DiscoveredSource.IB_SCAN
             },
         ibVersion = ibVersion,
         originKey = originKey,
-    )
-
-internal fun LinkCloseReport.toAppCloseReport(): CloseReport =
-    CloseReport(
-        closed = closed,
-        failedOwner = failedOwner,
-        unsettled = unsettled,
-        items =
-            if (failedOwner != null || !closed) {
-                listOf(CloseItem(owner = failedOwner ?: "Unknown", closed = closed, unsettled = unsettled))
-            } else {
-                emptyList()
-            },
     )

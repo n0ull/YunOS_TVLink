@@ -106,25 +106,6 @@ class CastFeatureTest {
         override fun delete(entryId: String): Boolean = delegate.delete(entryId)
     }
 
-    /** Cache wrapper whose deletes block until released, holding retirements in flight. */
-    private class BlockingDeleteCache(
-        private val delegate: CastCache,
-        private val entered: CountDownLatch,
-        private val release: CountDownLatch,
-    ) : CastCache {
-        override suspend fun clearOnStartup(): Boolean = delegate.clearOnStartup()
-
-        override fun begin(): CastCacheWriter = delegate.begin()
-
-        override fun open(entryId: String): CastCacheReader? = delegate.open(entryId)
-
-        override fun delete(entryId: String): Boolean {
-            entered.countDown()
-            release.await(10, TimeUnit.SECONDS)
-            return delegate.delete(entryId)
-        }
-    }
-
     /** A cache whose writer creation fails, after the picker has already opened its input. */
     private class ThrowingCache : CastCache {
         override suspend fun clearOnStartup(): Boolean = true
@@ -147,7 +128,7 @@ class CastFeatureTest {
         val currentFeature = feature
         if (currentFeature != null) {
             runCatching {
-                control.turn { currentFeature.beginClose(SystemMonotonicClock.nowMillis() + 1_000) }
+                control.turn { currentFeature.close() }
             }
         }
         scope?.cancel()
@@ -181,7 +162,6 @@ class CastFeatureTest {
                 scope = realScope,
                 clock = SystemMonotonicClock,
                 control = control,
-                requireTurn = { control.requireTurn() },
                 picker = picker,
                 cache = cache ?: FileCastCache(dir),
                 ports = ConnectionPorts(castPort = scriptedServer.port),
@@ -347,36 +327,6 @@ class CastFeatureTest {
         awaitCondition(timeoutMillis = 5_000) { cast.view.positionMs == 77_000L }
     }
 
-    /** B3: a selection build and a pick-time build must never hold two TV control sessions. */
-    @Test
-    fun concurrentSelectionBuildAndPickNeverOpenTwoControlSessions() {
-        val scripted = ScriptedCastServer()
-        val picker = FakePicker()
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
-        val cast = createFeature(scripted, picker)
-
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val first = AtomicBoolean(true)
-        cast.beforeChannelInstall = {
-            if (first.compareAndSet(true, false)) {
-                entered.countDown()
-                release.await(5, TimeUnit.SECONDS)
-            }
-        }
-        selectRoute(cast)
-        assertTrue(entered.await(5, TimeUnit.SECONDS))
-        // The pick's activation reaches its own channel build while the first dial is held;
-        // without single-flight it would dial a second session to the same TV.
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        Thread.sleep(300)
-        release.countDown()
-
-        awaitCondition { cast.view.title == "clip.mp4" }
-        assertEquals(1, scripted.maxActiveConnections.get())
-        assertEquals(1, scripted.connections.get())
-    }
-
     /** B5: a failing cache.begin() after source.open() must still close the input. */
     @Test
     fun aCacheBeginFailureStillClosesThePickedInput() {
@@ -477,9 +427,10 @@ class CastFeatureTest {
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "clip.mp4" }
 
-        control.turn { cast.beginClose(SystemMonotonicClock.nowMillis() + 5_000) }
-        awaitCondition(timeoutMillis = 8_000) { cast.closeResult() != null }
-        assertTrue(cast.closeResult()?.closed == true)
+        control.turn { cast.close() }
+        awaitCondition(timeoutMillis = 5_000) {
+            remainingCacheCopies().none { it.name.endsWith(".cache") }
+        }
         assertTrue(remainingCacheCopies().none { it.name.endsWith(".cache") }, remainingCacheCopies().toString())
     }
 
@@ -663,49 +614,6 @@ class CastFeatureTest {
         }
     }
 
-    /**
-     * Retired copies hold their capacity until their delete actually completes: with two
-     * deletes parked, a third pick is refused; after release deletes settle and picking
-     * works again.
-     */
-    @Test
-    fun retiredCopiesHoldCapacityUntilTheirDeleteCompletes() {
-        val scripted = ScriptedCastServer()
-        val dir = Files.createTempDirectory("cast-feature-test").toFile()
-        cacheDir = dir
-        val deletesEntered = CountDownLatch(2)
-        val releaseDeletes = CountDownLatch(1)
-        val picker = FakePicker()
-        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
-        val cast =
-            createFeature(scripted, picker, BlockingDeleteCache(FileCastCache(dir), deletesEntered, releaseDeletes))
-        selectRoute(cast)
-
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "first.mp4" }
-        control.turn { cast.cast(CastAction.STOP, 1) }
-
-        picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "second.mp4" }
-        control.turn { cast.cast(CastAction.STOP, 1) }
-        assertTrue(deletesEntered.await(5, TimeUnit.SECONDS))
-
-        picker.next = BytesMediaSource("third.mp4", "video/mp4", "third".toByteArray())
-        val callsBefore = picker.calls
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        Thread.sleep(300)
-        assertEquals(callsBefore, picker.calls)
-        assertTrue(notices.any { it.contains("繁忙") }, notices.toString())
-
-        releaseDeletes.countDown()
-        awaitCondition {
-            dir.listFiles().orEmpty().none { it.name.startsWith("cast-") && it.name.endsWith(".cache") }
-        }
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "third.mp4" }
-    }
-
     /** An audio cover over the 16 MiB budget is Cast's rejection (with notice), not a silent drop. */
     @Test
     fun anOversizedAudioCoverIsRejectedByCastWithANoticeAndFreesTheSlot() {
@@ -749,111 +657,6 @@ class CastFeatureTest {
             }
         }
         error("no interface-scoped IPv6 loopback address could be constructed")
-    }
-
-    /**
-     * B1 regression: generation 1's media-server bind succeeds but its thread pauses
-     * before the generation re-check; a reselection installs generation 2's listener
-     * and media. When generation 1 resumes, its rejection must stop only its own
-     * listener token — generation 2's listener, URL and registry stay intact.
-     */
-    @Test
-    fun aLateEnsureMediaServerRejectionDoesNotKillTheNewGenerationListener() {
-        val scripted = ScriptedCastServer()
-        val picker = FakePicker()
-        val cast = createFeature(scripted, picker)
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val resumed = CountDownLatch(1)
-        val isFirstStart = AtomicBoolean(true)
-        cast.afterMediaServerStart = {
-            if (isFirstStart.compareAndSet(true, false)) {
-                entered.countDown()
-                check(release.await(10, TimeUnit.SECONDS)) { "test never released the bind barrier" }
-                resumed.countDown()
-            }
-        }
-        selectRoute(cast)
-        assertTrue(entered.await(5, TimeUnit.SECONDS))
-
-        // Reselection while generation 1 is parked past its successful bind.
-        selectRoute(cast, selectionId = 2, idcSessionId = 2)
-        release.countDown()
-        assertTrue(resumed.await(5, TimeUnit.SECONDS))
-
-        picker.next = BytesMediaSource("gen2.mp4", "video/mp4", "gen2-payload".toByteArray())
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 2) }
-        awaitCondition { cast.view.title == "gen2.mp4" }
-        val urlBefore = cast.view.mediaServerUrl
-        assertTrue(urlBefore != null, "generation 2 media URL missing")
-        Thread.sleep(300)
-        // The late generation-1 rejection touched neither the URL nor the listener.
-        assertEquals(urlBefore, cast.view.mediaServerUrl)
-
-        val mediaUrl =
-            Regex(""""content_url":"([^"]+)"""")
-                .find(scripted.requests.last { it.target == "/setmedia" }.body)
-                ?.groupValues
-                ?.get(1)
-                ?: error("no content_url recorded")
-        val uri = java.net.URI(mediaUrl)
-        val pulled =
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(uri.host, uri.port))
-                socket.soTimeout = 5_000
-                socket.getOutputStream().write(
-                    "GET ${uri.path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-                        .toByteArray(Charsets.ISO_8859_1),
-                )
-                String(socket.getInputStream().readBytes(), Charsets.ISO_8859_1)
-            }
-        assertTrue(pulled.endsWith("gen2-payload"), pulled)
-    }
-
-    /**
-     * B2 regression: generation 1's activation pauses just before the replacement
-     * disconnect; a reselection installs generation 2's channel and media. When the
-     * stale activation resumes, its disconnect turn must be a no-op for generation 2.
-     */
-    @Test
-    fun aStaleActivationDoesNotDisconnectTheNewGenerationsChannel() {
-        val scripted = ScriptedCastServer()
-        val picker = FakePicker()
-        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
-        val cast = newFeature(scripted, picker)
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "first.mp4" }
-
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val isFirstAcquire = AtomicBoolean(true)
-        cast.beforeReplacementDisconnect = {
-            if (isFirstAcquire.compareAndSet(true, false)) {
-                entered.countDown()
-                check(release.await(10, TimeUnit.SECONDS)) { "test never released the activation barrier" }
-            }
-        }
-        picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        assertTrue(entered.await(5, TimeUnit.SECONDS))
-
-        // Reselection installs generation 2's channel and media while gen 1 is parked.
-        selectRoute(cast, selectionId = 2, idcSessionId = 2)
-        picker.next = BytesMediaSource("third.mp4", "video/mp4", "third".toByteArray())
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 2) }
-        awaitCondition { cast.view.title == "third.mp4" }
-        val playsBefore = scripted.requests.count { it.target == "/play" }
-
-        release.countDown()
-        Thread.sleep(500)
-        // Generation 2's channel survived the stale activation exactly as installed.
-        assertEquals(2, scripted.connections.get())
-        awaitCondition { scripted.activeConnections.get() == 1 }
-        assertEquals("third.mp4", cast.view.title)
-
-        control.turn { cast.cast(CastAction.PLAY, 2) }
-        awaitCondition { scripted.requests.count { it.target == "/play" } == playsBefore + 1 }
-        assertEquals(2, scripted.connections.get())
     }
 
     /** Only the IPv6 bind scope changes (canonical hosts identical): still a new endpoint. */

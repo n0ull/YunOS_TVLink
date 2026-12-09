@@ -261,13 +261,13 @@ class CastControllerTest {
             val controller = connectedController(server)
             try {
                 val reply =
-                    controller.setMediaResult(
+                    controller.setMedia(
                         type = "video",
                         url = "http://127.0.0.1:8192/video-1",
                         title = "clip.mp4",
                         thumbnail = null,
                     ) { true }
-                assertEquals(CastController.MediaReply.ACCEPTED, reply)
+                assertEquals(CastController.Reply.ACCEPTED, reply)
                 val recorded = server.requests.single { it.target == "/setmedia" }
                 assertEquals("POST", recorded.method)
                 assertEquals("video", recorded.headers["yunos-mediatype"])
@@ -288,8 +288,8 @@ class CastControllerTest {
             server.setMediaMode = ScriptedCastServer.SetMediaMode.REJECTED
             connectedController(server).use { controller ->
                 assertEquals(
-                    CastController.MediaReply.REJECTED,
-                    controller.setMediaResult("audio", "http://x/a", "a.mp3", null) { true },
+                    CastController.Reply.REJECTED,
+                    controller.setMedia("audio", "http://x/a", "a.mp3", null) { true },
                 )
             }
         }
@@ -297,8 +297,8 @@ class CastControllerTest {
             server.setMediaMode = ScriptedCastServer.SetMediaMode.CLOSE_NO_RESPONSE
             connectedController(server).use { controller ->
                 assertEquals(
-                    CastController.MediaReply.UNCERTAIN,
-                    controller.setMediaResult("audio", "http://x/a", "a.mp3", null) { true },
+                    CastController.Reply.UNCERTAIN,
+                    controller.setMedia("audio", "http://x/a", "a.mp3", null) { true },
                 )
             }
         }
@@ -306,8 +306,8 @@ class CastControllerTest {
             server.setMediaMode = ScriptedCastServer.SetMediaMode.CODE_999
             connectedController(server).use { controller ->
                 assertEquals(
-                    CastController.MediaReply.UNCERTAIN,
-                    controller.setMediaResult("image", "http://x/i", "i.jpg", null) { true },
+                    CastController.Reply.UNCERTAIN,
+                    controller.setMedia("image", "http://x/i", "i.jpg", null) { true },
                 )
             }
         }
@@ -320,7 +320,7 @@ class CastControllerTest {
             val controller = connectedController(server)
             try {
                 controller.permitsWrite = { false }
-                assertEquals(CastController.ControlReply.NOT_SENT, controller.pause())
+                assertEquals(CastController.Reply.NOT_SENT, controller.pause())
                 assertTrue(server.requests.none { it.target == "/pause" })
             } finally {
                 controller.disconnect()
@@ -332,7 +332,7 @@ class CastControllerTest {
                 "HTTP/1.1 500 Nope\r\nContent-Length: 2\r\n\r\n{}".toByteArray(Charsets.ISO_8859_1)
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.REJECTED, controller.pause())
+                assertEquals(CastController.Reply.REJECTED, controller.pause())
                 assertTrue(controller.isConnected)
             } finally {
                 controller.disconnect()
@@ -343,7 +343,7 @@ class CastControllerTest {
             server.closeWithoutResponseTarget = "/play"
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
+                assertEquals(CastController.Reply.UNCERTAIN, controller.play())
                 assertEquals(1, server.requests.count { it.target == "/play" })
                 assertFalse(controller.isConnected)
             } finally {
@@ -367,8 +367,8 @@ class CastControllerTest {
             try {
                 controller.permitsWrite = { false }
                 assertEquals(
-                    CastController.MediaReply.NOT_SENT,
-                    controller.setMediaResult("video", "http://x/v", "v.mp4", null) { true },
+                    CastController.Reply.NOT_SENT,
+                    controller.setMedia("video", "http://x/v", "v.mp4", null) { true },
                 )
                 assertEquals(0, server.setMediaCount())
             } finally {
@@ -382,9 +382,9 @@ class CastControllerTest {
         ScriptedCastServer().use { server ->
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.ACCEPTED, controller.setRate(2))
-                assertEquals(CastController.ControlReply.ACCEPTED, controller.setVolume(30))
-                assertEquals(CastController.ControlReply.ACCEPTED, controller.seek(60_000))
+                assertEquals(CastController.Reply.ACCEPTED, controller.setRate(2))
+                assertEquals(CastController.Reply.ACCEPTED, controller.setVolume(30))
+                assertEquals(CastController.Reply.ACCEPTED, controller.seek(60_000))
                 val targets = server.requests.map { it.target }
                 assertTrue("/rate?value=2" in targets, targets.toString())
                 assertTrue("/volume?value=30" in targets, targets.toString())
@@ -426,8 +426,8 @@ class CastControllerTest {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}".toByteArray(Charsets.ISO_8859_1)
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
-                controller.awaitStopped(3_000)
+                assertEquals(CastController.Reply.UNCERTAIN, controller.play())
+                awaitDisconnected(controller)
                 assertFalse(controller.isConnected)
             } finally {
                 controller.disconnect()
@@ -444,8 +444,8 @@ class CastControllerTest {
             server.closeAfterRaw = true
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
-                controller.awaitStopped(3_000)
+                assertEquals(CastController.Reply.UNCERTAIN, controller.play())
+                awaitDisconnected(controller)
                 assertFalse(controller.isConnected)
             } finally {
                 controller.disconnect()
@@ -460,8 +460,8 @@ class CastControllerTest {
             server.closeAfterRaw = true
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
-                controller.awaitStopped(3_000)
+                assertEquals(CastController.Reply.UNCERTAIN, controller.play())
+                awaitDisconnected(controller)
                 assertFalse(controller.isConnected)
             } finally {
                 controller.disconnect()
@@ -477,13 +477,18 @@ class CastControllerTest {
                 "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n$body".toByteArray(Charsets.ISO_8859_1)
             val controller = connectedController(server)
             try {
-                assertEquals(CastController.ControlReply.ACCEPTED, controller.play())
-                controller.awaitStopped(3_000)
+                assertEquals(CastController.Reply.ACCEPTED, controller.play())
+                awaitDisconnected(controller)
                 assertFalse(controller.isConnected)
             } finally {
                 controller.disconnect()
             }
         }
+    }
+
+    private fun awaitDisconnected(controller: CastController) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (controller.isConnected && System.nanoTime() < deadline) Thread.sleep(10)
     }
 
     @Test

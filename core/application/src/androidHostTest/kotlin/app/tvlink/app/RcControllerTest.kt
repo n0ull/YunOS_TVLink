@@ -1,9 +1,13 @@
 package app.tvlink.app
 
-import app.tvlink.link.ControlAccess
 import app.tvlink.link.DeviceSelection
+import app.tvlink.link.IbWriteAdmission
+import app.tvlink.link.IbWriterHandle
+import app.tvlink.link.IdcFrameAdmission
+import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.protocol.IbCommand
 import app.tvlink.protocol.IbTransport
+import app.tvlink.protocol.IdcTransport
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -19,16 +23,17 @@ import kotlinx.coroutines.test.runTest
 
 /**
  * Remote settlement rules: held keys advance only on written down batches (a release that
- * beats the settlement is deferred, a zero-frame revocation suppresses it), mode changes
- * drain and re-centre before CHANGETYPE, and settlements from a replaced IB session under
- * the same selection are discarded.
+ * beats the settlement is deferred, a zero-frame revocation suppresses it), long-press
+ * repeat (500 ms / 100 ms), power confirmation, IB 3.13 fallback to IDC, mode changes
+ * draining and re-centring before CHANGETYPE, reconnect re-application, pauseInputs, and
+ * modeEpoch gating.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @Suppress("LargeClass") // 按键、模式切换与暂停释放共用同一夹具，按结算规则分节而非拆类。
 class RcControllerTest {
     private class FakeHandle(
         override val sessionId: Long,
-    ) : IbBatchHandle {
+    ) : IbWriterHandle {
         val outcome = CompletableDeferred<IbTransport.WriteResult>()
         override val result: Deferred<IbTransport.WriteResult> get() = outcome
         var revoked = false
@@ -44,6 +49,18 @@ class RcControllerTest {
         }
     }
 
+    private class FakeIdcHandle(
+        override val selectionId: Long,
+        override val idcSessionId: Long = 1L,
+    ) : IdcFrameWriterHandle {
+        override val result: Deferred<IdcTransport.WriteResult> =
+            CompletableDeferred(IdcTransport.WriteResult.Written(0L))
+
+        override fun revoke() = Unit
+
+        override fun release() = Unit
+    }
+
     private class FakeWriter(
         var sessionId: Long = SESSION_ID,
     ) {
@@ -56,17 +73,17 @@ class RcControllerTest {
             selectionId: Long,
             ibSessionId: Long,
             commands: List<IbCommand>,
-        ): IbBatchAdmission {
+        ): IbWriteAdmission {
             require(selectionId == SELECTION_ID)
             calls += selectionId to ibSessionId
             if (busyNext) {
                 busyNext = false
-                return IbBatchAdmission.Busy
+                return IbWriteAdmission.Busy
             }
             batches += commands
             val handle = FakeHandle(sessionId)
             handles += handle
-            return IbBatchAdmission.Accepted(handle)
+            return IbWriteAdmission.Accepted(handle)
         }
 
         fun bodies(): List<String> = batches.flatten().map { it.body }
@@ -85,6 +102,7 @@ class RcControllerTest {
     private class Fixture(
         scope: TestScope,
     ) {
+        val control = ControlLoop()
         val writer = FakeWriter()
         val notices = mutableListOf<String>()
         val idcKeyCalls = mutableListOf<Int>()
@@ -96,34 +114,36 @@ class RcControllerTest {
                 ibSessionId = SESSION_ID,
             )
 
-        private val immediateControl =
-            object : ControlAccess {
-                override fun <T> turn(block: () -> T): T = block()
-            }
-
         val controller =
             RcController(
                 scope = scope.backgroundScope,
                 clock = TestClock(scope),
-                control = immediateControl,
-                requireTurn = {},
+                control = control,
                 laneContext = { laneContext },
                 writeIbBatch = writer::write,
-                writeIdcKey = { _, keyCode ->
+                writeIdcKey = { selectionId, keyCode ->
                     idcKeyCalls += keyCode
-                    app.tvlink.link.IdcWriteAdmission.Unavailable
+                    IdcFrameAdmission.Accepted(FakeIdcHandle(selectionId))
                 },
                 vibrateKeyPress = {},
                 notify = { text -> notices += text },
             )
 
+        fun <T> turn(block: () -> T): T = control.turn(block)
+
         fun connected(
             selectionId: Long = SELECTION_ID,
             sessionId: Long = SESSION_ID,
+            ibVersionCode: Int? = laneContext.ibVersionCode,
         ) {
             writer.sessionId = sessionId
-            laneContext = laneContext.copy(ibReady = true, ibSessionId = sessionId)
-            controller.onSelectionState(selectionId, sessionId, ibConnected = true)
+            laneContext =
+                laneContext.copy(
+                    ibReady = true,
+                    ibSessionId = sessionId,
+                    ibVersionCode = ibVersionCode,
+                )
+            control.turn { controller.onSelectionState(selectionId) }
         }
     }
 
@@ -134,10 +154,10 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             assertEquals(listOf("[1,103,0,0,1]"), fixture.writer.bodies())
 
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             runCurrent()
             assertEquals(1, fixture.writer.batches.size)
 
@@ -153,8 +173,8 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             fixture.writer.handles[0].outcome.complete(
                 IbTransport.WriteResult.NotWritten("Revoked", IbTransport.WriteResult.NoWrite.UNUSABLE),
             )
@@ -169,53 +189,52 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             assertEquals(listOf("[1,103,0,0,1]", "[1,103,0,0,0]"), fixture.writer.bodies())
         }
 
     @Test
-    fun pauseInputsStopsRepeatAndDefersUpUntilWrittenDown() =
+    fun pauseInputsCancelsHeldKeyStopsRepeatAndInvalidatesEpoch() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            assertEquals(listOf("[1,103,0,0,1]"), fixture.writer.bodies())
-
-            // Pause while the down batch is still in flight: the up follows its settlement.
-            rc.pauseInputs()
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(1, fixture.writer.batches.size)
+            val epochBeforePause = rc.view.modeEpoch
 
-            fixture.writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(listOf("[1,103,0,0,1]", "[1,103,0,0,0]"), fixture.writer.bodies())
+            fixture.turn { rc.pauseInputs() }
+            assertTrue(rc.view.modeEpoch > epochBeforePause)
 
-            // The repeat timer must not survive the pause.
+            // The repeat timer must not survive the pause, and keyUp after pause is a no-op.
             advanceTimeBy(2_000)
             runCurrent()
-            assertEquals(2, fixture.writer.batches.size)
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
+            assertEquals(1, fixture.writer.batches.size)
         }
 
     @Test
-    fun pauseInputsWithWrittenDownReleasesImmediatelyAndInvalidatesEpoch() =
+    fun pauseInputsDuringInFlightDownSuppressesRepeatAndLateSettlement() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
-            val epochBeforePause = rc.modeEpoch
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            assertEquals(listOf("[1,103,0,0,1]"), fixture.writer.bodies())
 
-            rc.pauseInputs()
-            assertEquals(listOf("[1,103,0,0,1]", "[1,103,0,0,0]"), fixture.writer.bodies())
-            assertTrue(rc.modeEpoch > epochBeforePause)
+            fixture.turn { rc.pauseInputs() }
+            fixture.writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
+            runCurrent()
+
+            advanceTimeBy(2_000)
+            runCurrent()
+            assertEquals(1, fixture.writer.batches.size)
         }
 
     @Test
@@ -225,18 +244,20 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            rc.joystick(GamepadAxes(1f, 1f, 1f, 1f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 1f, 1f, 1f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
             val epochBeforePause = rc.modeEpoch
 
             // Pause abandons the gesture but must still centre the TV stick.
-            rc.pauseInputs()
+            fixture.turn { rc.pauseInputs() }
             assertEquals(
                 """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
                 fixture.writer.bodies().last(),
@@ -251,18 +272,16 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
-            assertEquals(RemoteMode.TOUCHPAD, rc.publishedMode)
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
+            assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
 
             val epoch = rc.modeEpoch
-            rc.touchpadMove(5, 5, SELECTION_ID, epoch)
-            val inFlight = fixture.writer.handles[1]
+            fixture.turn { rc.touchpadMove(5, 5, SELECTION_ID, epoch) }
+            val inFlight = fixture.writer.handles[0]
 
             // Pause aborts the pointer stream: the in-flight batch is revoked and
             // no release frame follows it.
-            rc.pauseInputs()
+            fixture.turn { rc.pauseInputs() }
             assertTrue(inFlight.revoked)
             val batchesAfterPause = fixture.writer.batches.size
             inFlight.completeWritten(atMillis = testScheduler.currentTime)
@@ -272,7 +291,7 @@ class RcControllerTest {
             assertEquals(batchesAfterPause, fixture.writer.batches.size)
 
             // Samples captured before the pause carry the old epoch and never land.
-            rc.touchpadMove(5, 5, SELECTION_ID, epoch)
+            fixture.turn { rc.touchpadMove(5, 5, SELECTION_ID, epoch) }
             runCurrent()
             assertEquals(batchesAfterPause, fixture.writer.batches.size)
         }
@@ -284,8 +303,8 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             fixture.writer.handles[0].outcome.complete(
                 IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
             )
@@ -301,27 +320,72 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             fixture.connected(sessionId = SESSION_ID + 1)
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             assertEquals(1, fixture.writer.batches.size)
         }
 
     @Test
-    fun powerConfirmSendsOneAtomicBatch() =
+    fun powerConfirmSendsOneAtomicBatchAndDismissClearsPending() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.POWER, SELECTION_ID)
-            assertTrue(rc.powerConfirmationPending)
+            fixture.turn { rc.keyDown(RemoteKey.POWER, SELECTION_ID) }
+            assertTrue(rc.view.pendingPowerConfirmation)
             assertTrue(fixture.writer.batches.isEmpty())
 
-            rc.confirmPower(SELECTION_ID)
+            fixture.turn { rc.dismissPower() }
+            assertFalse(rc.view.pendingPowerConfirmation)
+            assertTrue(fixture.writer.batches.isEmpty())
+
+            fixture.turn { rc.keyDown(RemoteKey.POWER, SELECTION_ID) }
+            assertTrue(rc.view.pendingPowerConfirmation)
+            fixture.turn { rc.confirmPower(SELECTION_ID) }
+            assertFalse(rc.view.pendingPowerConfirmation)
             assertEquals(listOf("[1,116,0,0,1]", "[1,116,0,0,0]"), fixture.writer.bodies())
+        }
+
+    @Test
+    fun ib313KeysFallBackToIdcBelowVersionGateAndUseIbAtGate() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected(ibVersionCode = 312)
+            val rc = fixture.controller
+
+            // Below IB 3.13 (313), OK and POWER fall back to IDC while UP stays on IB.
+            fixture.turn { rc.keyDown(RemoteKey.OK, SELECTION_ID) }
+            assertEquals(listOf(23), fixture.idcKeyCalls)
+            assertTrue(fixture.writer.batches.isEmpty())
+
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            assertEquals(listOf("[1,103,0,0,1]"), fixture.writer.bodies())
+            fixture.writer.handles[0].completeWritten(atMillis = 0)
+            runCurrent()
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
+
+            fixture.turn { rc.keyDown(RemoteKey.POWER, SELECTION_ID) }
+            fixture.turn { rc.confirmPower(SELECTION_ID) }
+            assertEquals(listOf(23, 26), fixture.idcKeyCalls)
+
+            // At IB 3.13, OK and POWER travel over IB.
+            fixture.connected(sessionId = SESSION_ID + 1, ibVersionCode = 313)
+            fixture.turn { rc.keyDown(RemoteKey.OK, SELECTION_ID) }
+            assertEquals("[1,28,0,0,1]", fixture.writer.bodies().last())
+
+            fixture.turn { rc.keyDown(RemoteKey.POWER, SELECTION_ID) }
+            fixture.turn { rc.confirmPower(SELECTION_ID) }
+            assertEquals(
+                listOf("[1,116,0,0,1]", "[1,116,0,0,0]"),
+                fixture.writer.batches
+                    .last()
+                    .map { it.body },
+            )
+            assertEquals(listOf(23, 26), fixture.idcKeyCalls)
         }
 
     @Test
@@ -331,16 +395,17 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.A, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.A, SELECTION_ID) }
             assertEquals(listOf("[1,306,0,0,1]"), fixture.writer.bodies())
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            rc.keyUp(RemoteKey.A)
+            fixture.turn { rc.keyUp(RemoteKey.A) }
             assertEquals(listOf("[1,306,0,0,1]", "[1,306,0,0,0]"), fixture.writer.bodies())
 
             fixture.laneContext = fixture.laneContext.copy(ibReady = false)
-            rc.keyDown(RemoteKey.B, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.B, SELECTION_ID) }
             assertEquals(2, fixture.writer.batches.size)
+            assertTrue(fixture.idcKeyCalls.isEmpty())
             assertTrue(fixture.notices.contains("未连接电视，按键未发送"))
         }
 
@@ -349,21 +414,20 @@ class RcControllerTest {
         runTest {
             val fixture = Fixture(this)
             fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = 0)
-            fixture.controller.onSelectionState(SELECTION_ID, 0, ibConnected = false)
+            fixture.turn { fixture.controller.onSelectionState(SELECTION_ID) }
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
-            assertEquals(RemoteMode.KEYPAD, rc.publishedMode)
-            assertEquals(RemoteMode.KEYPAD, rc.desiredMode)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
+            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
             assertTrue(fixture.notices.contains("手柄需要 IB 通道"))
 
-            rc.setMode(RemoteMode.WHEEL, SELECTION_ID)
-            assertEquals(RemoteMode.KEYPAD, rc.publishedMode)
+            fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
+            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
             assertTrue(fixture.notices.contains("方向盘需要 IB 通道"))
 
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
-            assertEquals(RemoteMode.TOUCHPAD, rc.publishedMode)
-            assertFalse(rc.pointerEnabled)
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
+            assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
+            assertFalse(rc.view.pointerEnabled)
             assertTrue(fixture.writer.batches.isEmpty())
         }
 
@@ -374,31 +438,33 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
-            assertEquals(RemoteMode.KEYPAD, rc.publishedMode)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
+            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            rc.joystick(GamepadAxes(1f, 1f, 1f, 1f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 1f, 1f, 1f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
 
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
-            // Neutral frame first, then the type change for the touchpad (default 32).
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
+            // Neutral frame first, then the type change for touchpad (default 32), in order.
             assertEquals(3, fixture.writer.batches.size)
             assertEquals(
-                """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
-                fixture.writer.bodies()[2],
+                listOf(
+                    """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                    "[32]",
+                ),
+                fixture.writer.batches[2].map { it.body },
             )
             fixture.writer.handles[2].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals("[32]", fixture.writer.bodies()[3])
-            fixture.writer.handles[3].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(RemoteMode.TOUCHPAD, rc.publishedMode)
-            assertTrue(rc.pointerEnabled)
+            assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
+            assertTrue(rc.view.pointerEnabled)
         }
 
     @Test
@@ -408,28 +474,28 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
             // The same selection gets a fresh IB session; the handshake reset the TV to 32,
             // so the joystick intent is re-applied with a new CHANGETYPE 1. Production
-            // publishes the new session id first with ibConnected = false (CONNECTING),
-            // and only later with ibConnected = true once the handshake completes.
+            // publishes the new session id first with ibReady = false (CONNECTING),
+            // and only later with ibReady = true once the handshake completes.
             val newSessionId = SESSION_ID + 1
             fixture.writer.sessionId = newSessionId
             fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
-            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = false)
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             assertEquals(1, fixture.writer.batches.size)
 
             fixture.laneContext = fixture.laneContext.copy(ibReady = true)
-            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = true)
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             assertEquals(2, fixture.writer.batches.size)
             assertEquals("[1]", fixture.writer.bodies()[1])
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
         }
 
     @Test
@@ -439,52 +505,56 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            // Real production order on IB reconnect: the new session id is published
-            // while still connecting, then published again once the handshake lands.
             val newSessionId = SESSION_ID + 1
             fixture.writer.sessionId = newSessionId
             fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
-            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = false)
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             assertEquals(1, fixture.writer.batches.size)
-            assertFalse(rc.ibReady)
+            assertFalse(rc.view.ibReady)
 
             fixture.laneContext = fixture.laneContext.copy(ibReady = true)
-            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = true)
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             assertEquals(2, fixture.writer.batches.size)
             assertEquals("[1]", fixture.writer.bodies()[1])
 
             // Until that CHANGETYPE [1] is confirmed written, stick input (samples and
             // releases alike) must not reach the TV as 296 frames in the default type.
-            rc.joystick(
-                GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
-                release = false,
-                SELECTION_ID,
-                rc.modeEpoch,
-            )
-            rc.joystick(
-                GamepadAxes(leftX = 0f, leftY = 0f, rightX = 0f, rightY = 0f),
-                release = true,
-                SELECTION_ID,
-                rc.modeEpoch,
-            )
+            fixture.turn {
+                rc.joystick(
+                    GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
+                    release = false,
+                    SELECTION_ID,
+                    rc.modeEpoch,
+                )
+            }
+            fixture.turn {
+                rc.joystick(
+                    GamepadAxes(leftX = 0f, leftY = 0f, rightX = 0f, rightY = 0f),
+                    release = true,
+                    SELECTION_ID,
+                    rc.modeEpoch,
+                )
+            }
             assertEquals(2, fixture.writer.batches.size)
             assertTrue(fixture.writer.types().none { it == 296 })
 
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            rc.joystick(
-                GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
-                release = false,
-                SELECTION_ID,
-                rc.modeEpoch,
-            )
+            fixture.turn {
+                rc.joystick(
+                    GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
+                    release = false,
+                    SELECTION_ID,
+                    rc.modeEpoch,
+                )
+            }
             assertEquals(3, fixture.writer.batches.size)
             assertEquals(
                 """[{"axis":0,"value":255},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
@@ -493,59 +563,61 @@ class RcControllerTest {
         }
 
     @Test
-    fun failedJoystickReapplicationCanBeRetriedBySelectingJoystickAgain() =
+    fun failedJoystickReapplicationGatesSticksUntilReconfigured() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
             val newSessionId = SESSION_ID + 1
             fixture.writer.sessionId = newSessionId
             fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
-            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = false)
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             fixture.laneContext = fixture.laneContext.copy(ibReady = true)
-            rc.onSelectionState(SELECTION_ID, newSessionId, ibConnected = true)
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             assertEquals("[1]", fixture.writer.bodies()[1])
 
-            // The re-application is refused (queue full): the intent stays joystick and
-            // the published mode is restored to it, but this session is unconfigured.
+            // The re-application is refused (queue full): this session stays unconfigured
+            // and gates stick frames until CHANGETYPE [1] succeeds.
             fixture.writer.handles[1].outcome.complete(
                 IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.desiredMode)
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
             assertTrue(fixture.notices.contains("输入正忙，请稍后重试"))
 
-            rc.joystick(
-                GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
-                release = false,
-                SELECTION_ID,
-                rc.modeEpoch,
-            )
+            fixture.turn {
+                rc.joystick(
+                    GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
+                    release = false,
+                    SELECTION_ID,
+                    rc.modeEpoch,
+                )
+            }
             assertEquals(2, fixture.writer.batches.size)
 
-            // Selecting the already-desired joystick mode re-drives the configuration
-            // instead of returning early on mode == desiredMode.
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            // Re-running selection state re-drives CHANGETYPE [1] on the unconfigured session.
+            fixture.turn { rc.onSelectionState(SELECTION_ID) }
             assertEquals(3, fixture.writer.batches.size)
             assertEquals("[1]", fixture.writer.bodies()[2])
 
             fixture.writer.handles[2].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            rc.joystick(
-                GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
-                release = false,
-                SELECTION_ID,
-                rc.modeEpoch,
-            )
+            fixture.turn {
+                rc.joystick(
+                    GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
+                    release = false,
+                    SELECTION_ID,
+                    rc.modeEpoch,
+                )
+            }
             assertEquals(4, fixture.writer.batches.size)
             assertEquals(
                 """[{"axis":0,"value":255},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
@@ -554,24 +626,33 @@ class RcControllerTest {
         }
 
     @Test
-    fun changedTypeFailureRestoresPublishedIntent() =
+    fun changedTypeFailureKeepsPublishedModeAndAllowsRetry() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].outcome.complete(
                 IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
-            assertEquals(RemoteMode.KEYPAD, rc.publishedMode)
-            assertEquals(RemoteMode.KEYPAD, rc.desiredMode)
+            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
             assertTrue(fixture.notices.contains("输入正忙，请稍后重试"))
 
-            // Joystick input is gated by the restored intent.
-            rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            // Joystick input is gated while published mode stays KEYPAD.
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             assertEquals(1, fixture.writer.batches.size)
+
+            // Retrying setMode(JOYSTICK) sends a fresh CHANGETYPE [1].
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
+            assertEquals(2, fixture.writer.batches.size)
+            assertEquals("[1]", fixture.writer.bodies()[1])
+            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
         }
 
     @Test
@@ -581,16 +662,16 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.WHEEL, SELECTION_ID)
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
-            rc.wheelMove(5, -3, SELECTION_ID, rc.modeEpoch)
-            assertEquals("[2,0,-5,3,0]", fixture.writer.bodies()[1])
+            fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
+            assertEquals(RemoteMode.WHEEL, rc.view.mode)
 
-            rc.wheelClick(SELECTION_ID, rc.modeEpoch)
-            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
+            fixture.turn { rc.wheelMove(5, -3, SELECTION_ID, rc.modeEpoch) }
+            assertEquals("[2,0,-5,3,0]", fixture.writer.bodies()[0])
+
+            fixture.turn { rc.wheelClick(SELECTION_ID, rc.modeEpoch) }
+            fixture.writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals(listOf("[1,272,0,0,1]", "[1,272,0,0,0]"), fixture.writer.batches[2].map { it.body })
+            assertEquals(listOf("[1,272,0,0,1]", "[1,272,0,0,0]"), fixture.writer.batches[1].map { it.body })
         }
 
     @Test
@@ -600,27 +681,71 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.touchpadMove(1, 1, SELECTION_ID, rc.modeEpoch)
-            rc.wheelMove(1, 1, SELECTION_ID, rc.modeEpoch)
-            rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn { rc.touchpadMove(1, 1, SELECTION_ID, rc.modeEpoch) }
+            fixture.turn { rc.wheelMove(1, 1, SELECTION_ID, rc.modeEpoch) }
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             assertTrue(fixture.writer.batches.isEmpty())
         }
 
     @Test
-    fun longPressRepeatAnchorsAtPressTime() =
+    fun longPressRepeatFiresAt500msThenEvery100ms() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             advanceTimeBy(499)
             runCurrent()
             assertEquals(1, fixture.writer.batches.size)
+
             advanceTimeBy(1)
             runCurrent()
             assertEquals(2, fixture.writer.batches.size)
-            rc.keyUp(RemoteKey.UP)
+
+            advanceTimeBy(99)
+            runCurrent()
+            assertEquals(2, fixture.writer.batches.size)
+
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(3, fixture.writer.batches.size)
+
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
+            advanceTimeBy(500)
+            runCurrent()
+            assertEquals(3, fixture.writer.batches.size)
+        }
+
+    @Test
+    fun idcLongPressRepeatFiresAt500msThenEvery100ms() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = 0)
+            fixture.turn { fixture.controller.onSelectionState(SELECTION_ID) }
+            val rc = fixture.controller
+
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            assertEquals(listOf(19), fixture.idcKeyCalls)
+
+            advanceTimeBy(499)
+            runCurrent()
+            assertEquals(1, fixture.idcKeyCalls.size)
+
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(2, fixture.idcKeyCalls.size)
+
+            advanceTimeBy(100)
+            runCurrent()
+            assertEquals(3, fixture.idcKeyCalls.size)
+
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
+            advanceTimeBy(500)
+            runCurrent()
+            assertEquals(3, fixture.idcKeyCalls.size)
         }
 
     @Test
@@ -631,8 +756,8 @@ class RcControllerTest {
             val rc = fixture.controller
 
             // Down on the first session, released before its settlement lands.
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             assertEquals(1, fixture.writer.batches.size)
 
             // The same selection reconnects on a fresh IB session, then the old down
@@ -651,37 +776,41 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
 
             // The release is refused QUEUE_FULL, which terminates the stream while the TV
             // still holds the non-neutral axes from the written sample.
-            rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles[2].outcome.complete(
                 IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
             assertEquals(3, fixture.writer.batches.size)
 
-            // The next mode switch sees no live stream, but must still re-centre first.
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
+            // The next mode switch sees no live stream, but must still re-centre before CHANGETYPE.
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             assertEquals(4, fixture.writer.batches.size)
             assertEquals(
-                """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
-                fixture.writer.bodies()[3],
+                listOf(
+                    """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                    "[32]",
+                ),
+                fixture.writer.batches[3].map { it.body },
             )
             fixture.writer.handles[3].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals("[32]", fixture.writer.bodies()[4])
-            fixture.writer.handles[4].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(RemoteMode.TOUCHPAD, rc.publishedMode)
+            assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
         }
 
     @Test
@@ -692,19 +821,17 @@ class RcControllerTest {
             val rc = fixture.controller
 
             // Touchpad: a sample captured before an IB session change is stale under it.
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             val touchpadEpoch = rc.modeEpoch
-            rc.touchpadMove(4, 4, SELECTION_ID, touchpadEpoch)
-            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
+            fixture.turn { rc.touchpadMove(4, 4, SELECTION_ID, touchpadEpoch) }
+            fixture.writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
             fixture.connected(sessionId = SESSION_ID + 1)
             val afterTouchpadReconnect = fixture.writer.batches.size
-            rc.touchpadMove(9, 9, SELECTION_ID, touchpadEpoch)
-            rc.touchpadClick(SELECTION_ID, touchpadEpoch)
+            fixture.turn { rc.touchpadMove(9, 9, SELECTION_ID, touchpadEpoch) }
+            fixture.turn { rc.touchpadClick(SELECTION_ID, touchpadEpoch) }
             assertEquals(afterTouchpadReconnect, fixture.writer.batches.size)
-            rc.touchpadMove(1, 1, SELECTION_ID, rc.modeEpoch)
+            fixture.turn { rc.touchpadMove(1, 1, SELECTION_ID, rc.modeEpoch) }
             assertEquals(afterTouchpadReconnect + 1, fixture.writer.batches.size)
             fixture.writer.handles
                 .last()
@@ -712,25 +839,24 @@ class RcControllerTest {
             runCurrent()
 
             // Wheel: the same generation rule governs steering samples.
-            rc.setMode(RemoteMode.WHEEL, SELECTION_ID)
-            fixture.writer.handles
-                .last()
-                .completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
+            fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
+            assertEquals(RemoteMode.WHEEL, rc.view.mode)
             val wheelEpoch = rc.modeEpoch
             fixture.connected(sessionId = SESSION_ID + 2)
             val afterWheelReconnect = fixture.writer.batches.size
-            rc.wheelMove(9, 9, SELECTION_ID, wheelEpoch)
-            rc.wheelClick(SELECTION_ID, wheelEpoch)
+            fixture.turn { rc.wheelMove(9, 9, SELECTION_ID, wheelEpoch) }
+            fixture.turn { rc.wheelClick(SELECTION_ID, wheelEpoch) }
             assertEquals(afterWheelReconnect, fixture.writer.batches.size)
 
             // Joystick: a release captured before the reconnect must not land afterwards.
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles
                 .last()
                 .completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles
                 .last()
                 .completeWritten(atMillis = testScheduler.currentTime)
@@ -744,31 +870,14 @@ class RcControllerTest {
                 .completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
             val afterJoystickReconnect = fixture.writer.batches.size
-            rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, joystickEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, joystickEpoch)
+            }
             assertEquals(afterJoystickReconnect, fixture.writer.batches.size)
-            rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
+            }
             assertEquals(afterJoystickReconnect + 1, fixture.writer.batches.size)
-        }
-
-    @Test
-    fun gamepadCrossKeysNeverFallBackToIdcWithoutIb() =
-        runTest {
-            val fixture = Fixture(this)
-            fixture.connected()
-            val rc = fixture.controller
-
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
-
-            // IB drops while IDC stays ready: a gamepad cross key is IB-only.
-            fixture.laneContext = fixture.laneContext.copy(ibReady = false)
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            rc.keyUp(RemoteKey.UP)
-            assertTrue(fixture.idcKeyCalls.isEmpty())
-            assertEquals(1, fixture.writer.batches.size)
-            assertTrue(fixture.notices.contains("未连接电视，按键未发送"))
         }
 
     @Test
@@ -778,12 +887,14 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
 
             // Inside the 0.10 Remote deadband the stick is neutral on the wire.
-            rc.joystick(GamepadAxes(0.09f, -0.09f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(0.09f, -0.09f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             assertEquals(
                 """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
                 fixture.writer.bodies()[1],
@@ -792,7 +903,9 @@ class RcControllerTest {
             runCurrent()
 
             advanceTimeBy(40)
-            rc.joystick(GamepadAxes(0.5f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(0.5f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             assertEquals(
                 """[{"axis":0,"value":191},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
                 fixture.writer.bodies()[2],
@@ -806,8 +919,8 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
 
             // The bounded wait expires and revokes, but must not fabricate a
             // certain NotWritten: no up is sent (or suppressed) on a guess.
@@ -828,8 +941,8 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
-            rc.keyUp(RemoteKey.UP)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.turn { rc.keyUp(RemoteKey.UP) }
             advanceTimeBy(3_000)
             runCurrent()
 
@@ -848,52 +961,55 @@ class RcControllerTest {
             fixture.connected()
             val rc = fixture.controller
 
-            rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
 
-            rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
+            fixture.turn {
+                rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
+            }
             fixture.writer.handles[2].outcome.complete(
                 IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
 
-            // The required neutral frame is refused QUEUE_FULL while this session
-            // stays alive in DeviceLink: mode unchanged, axes fact preserved.
+            // The required neutral+CHANGETYPE batch is refused Busy while this session
+            // stays alive in DeviceLink: published mode unchanged, axes fact preserved.
             fixture.writer.busyNext = true
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.publishedMode)
-            assertEquals(RemoteMode.JOYSTICK, rc.desiredMode)
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
             assertEquals(3, fixture.writer.batches.size)
 
-            // Retrying the switch recentres first, only then changes type.
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
+            // Retrying the switch sends neutral before CHANGETYPE [32].
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             assertEquals(4, fixture.writer.batches.size)
             assertEquals(
-                """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
-                fixture.writer.bodies()[3],
+                listOf(
+                    """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
+                    "[32]",
+                ),
+                fixture.writer.batches[3].map { it.body },
             )
             fixture.writer.handles[3].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
-            assertEquals("[32]", fixture.writer.bodies()[4])
-            fixture.writer.handles[4].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(RemoteMode.TOUCHPAD, rc.publishedMode)
+            assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
         }
 
     @Test
-    fun modeSwitchSettlesHeldRepeatKeyAndStopsRepeats() =
+    fun modeSwitchCancelsHeldRepeatKeyAndStopsRepeats() =
         runTest {
             val fixture = Fixture(this)
             fixture.connected()
             val rc = fixture.controller
 
-            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             fixture.writer.handles[0].completeWritten(atMillis = 0)
             runCurrent()
             advanceTimeBy(500)
@@ -902,15 +1018,8 @@ class RcControllerTest {
             fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
 
-            rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID)
-
-            // The held key is settled (up) ahead of the mode-change batch.
-            assertEquals("[1,103,0,0,0]", fixture.writer.bodies()[2])
-            assertEquals("[32]", fixture.writer.bodies()[3])
-            fixture.writer.handles[2].completeWritten(atMillis = testScheduler.currentTime)
-            fixture.writer.handles[3].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(RemoteMode.TOUCHPAD, rc.publishedMode)
+            fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
+            assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
 
             advanceTimeBy(1_000)
             runCurrent()

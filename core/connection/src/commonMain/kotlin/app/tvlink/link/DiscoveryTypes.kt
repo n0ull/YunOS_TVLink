@@ -31,9 +31,6 @@ data class DiscoveredDevice(
 
 fun interface DiscoveryHandle {
     fun stop()
-
-    /** Waits up to [timeoutMs] for started workers to actually exit; false means still running. */
-    fun awaitStopped(timeoutMs: Long): Boolean = true
 }
 
 /**

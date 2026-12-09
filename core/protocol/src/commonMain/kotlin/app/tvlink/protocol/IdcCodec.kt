@@ -10,7 +10,6 @@ object IdcConst {
     const val MAX_FRAME_BYTES = 1024 * 1024
 
     const val ID_LOGIN_REQ = 10000
-    const val ID_LOGIN_ENCRYPTION_RESP = 10090
     const val ID_LOGIN_RESP = 10100
     const val ID_HEARTBEAT = 10200
     const val ID_OPCMD_KEY = 10500
@@ -27,10 +26,8 @@ object IdcConst {
     /** Largest payload one VConn data frame may carry; larger payloads are never written. */
     const val MAX_VCONN_PAYLOAD_BYTES = 65_536
 
-    /** OpCmd_Key operations: the fallback path only ever sends click, never down/up pairs. */
+    /** OpCmd_Key operation: the fallback path only ever sends click. */
     const val KEY_OP_CLICK = 0
-    const val KEY_OP_DOWN = 1
-    const val KEY_OP_UP = 2
 }
 
 /**

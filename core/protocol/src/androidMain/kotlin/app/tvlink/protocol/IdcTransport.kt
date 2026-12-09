@@ -137,12 +137,11 @@ class IdcTransport internal constructor(
     private val ordinaryWrites = Semaphore(ORDINARY_WRITE_QUOTA)
     private val managementWrites = Semaphore(MANAGEMENT_WRITE_QUOTA)
     private val heartbeat =
-        IdcHeartbeat(monotonicMillis) { sequence, permission ->
+        IdcHeartbeat { sequence ->
             enqueue(
                 IdcConst.ID_HEARTBEAT,
                 IdcCodec.encodeHeartbeatBody(sequence),
                 management = true,
-                permission = permission,
             )
         }
 
@@ -173,6 +172,7 @@ class IdcTransport internal constructor(
         timeoutMs: Int,
         loginType: IdcLoginType,
         startSession: Boolean = true,
+        startReader: Boolean = true,
         permission: () -> Boolean = { true },
     ): IdcDeviceInfo? {
         val deadline = HandshakeDeadline(timeoutMs)
@@ -217,7 +217,7 @@ class IdcTransport internal constructor(
                                 remoteDialHost = IpAddresses.endpointHost(established.inetAddress),
                             )
                         isOpen = true
-                        if (startSession) startSessionThreads(established)
+                        if (startSession) startSessionThreads(established, startReader)
                         true
                     }
                 }
@@ -234,60 +234,36 @@ class IdcTransport internal constructor(
         return info
     }
 
-    /** Sends one probe with separate write and echo budgets. A false result leaves closing to the holder. */
-    suspend fun ping(timeoutMillis: Long = 3_000): Boolean = isOpen && heartbeat.ping(timeoutMillis)
-
-    /** One frame of a multi-frame write; the frames of one call share a single FIFO task. */
-    data class PendingFrame(
-        val packetId: Int,
-        val body: ByteArray,
-    )
+    /** Starts the reader thread for a session connected with `startReader = false`. */
+    fun startReader() {
+        synchronized(lifecycleLock) {
+            val established = socket ?: return
+            if (!isOpen || readerThread != null) return
+            readerThread =
+                Thread({ runReaderLoop(established) }, "idc-reader").apply {
+                    isDaemon = true
+                    start()
+                }
+        }
+    }
 
     /**
      * Queues one frame for the single writer thread. [management] writes draw on the small
      * reserved quota instead of the ordinary one. [permission] is checked at write time.
+     * VConn packet ids are refused here: they must go through [enqueueModuleData].
      */
     fun enqueue(
         packetId: Int,
         body: ByteArray,
         management: Boolean = false,
         permission: () -> Boolean = { true },
-    ): CompletableDeferred<WriteResult> = enqueueFrames(listOf(PendingFrame(packetId, body)), management, permission)
-
-    /**
-     * Queues several frames as one FIFO task. [permission] is re-checked before every frame.
-     * One ordinary quota slot covers the whole task, released when the task settles or is
-     * discarded. VConn packet ids are refused here: they must go through [enqueueModuleData],
-     * which owns the SYN edge, never the generic command entry.
-     */
-    fun enqueueFrames(
-        frames: List<PendingFrame>,
-        management: Boolean = false,
-        permission: () -> Boolean = { true },
     ): CompletableDeferred<WriteResult> {
-        if (frames.any { IdcCodec.isVConnPacket(it.packetId) }) {
+        if (IdcCodec.isVConnPacket(packetId)) {
             return CompletableDeferred(WriteResult.NotWritten("VConnModuleOnly"))
         }
-        if (frames.isEmpty()) {
-            return CompletableDeferred(WriteResult.NotWritten("EmptyWrite"))
-        }
-        val payloads = frames.map { it.packetId to it.body.copyOf() }
-        return enqueueTask(management) task@{
-            var outcome: WriteResult = WriteResult.Written(monotonicMillis())
-            var index = 0
-            while (index < payloads.size && outcome is WriteResult.Written) {
-                val frame = payloads[index]
-                outcome =
-                    if (permission()) {
-                        writeFrame(frame.first, frame.second)
-                    } else if (index == 0) {
-                        WriteResult.NotWritten("Revoked")
-                    } else {
-                        WriteResult.Uncertain("RevokedAfterPartialWrite")
-                    }
-                index++
-            }
-            outcome
+        val payload = body.copyOf()
+        return enqueueTask(management) {
+            if (permission()) writeFrame(packetId, payload) else WriteResult.NotWritten("Revoked")
         }
     }
 
@@ -401,7 +377,6 @@ class IdcTransport internal constructor(
         runCatching { currentSocket?.close() }
         heartbeats?.takeUnless { it === Thread.currentThread() }?.interrupt()
         sendExecutor?.shutdownNow()?.forEach { queued -> (queued as? WriteTask)?.discard() }
-        heartbeat.stopped()
     }
 
     private fun writeFrame(
@@ -425,7 +400,10 @@ class IdcTransport internal constructor(
         }
     }
 
-    private fun startSessionThreads(established: Socket) {
+    private fun startSessionThreads(
+        established: Socket,
+        startReader: Boolean,
+    ) {
         writer =
             ThreadPoolExecutor(
                 1,
@@ -434,12 +412,13 @@ class IdcTransport internal constructor(
                 TimeUnit.MILLISECONDS,
                 ArrayBlockingQueue(ORDINARY_WRITE_QUOTA + MANAGEMENT_WRITE_QUOTA),
             ) { runnable -> Thread(runnable, "idc-send").apply { isDaemon = true } }
-        // Start under the lifecycle lock so close cannot miss a thread about to start.
-        readerThread =
-            Thread({ runReaderLoop(established) }, "idc-reader").apply {
-                isDaemon = true
-                start()
-            }
+        if (startReader) {
+            readerThread =
+                Thread({ runReaderLoop(established) }, "idc-reader").apply {
+                    isDaemon = true
+                    start()
+                }
+        }
         heartbeatThread =
             Thread({ runHeartbeatLoop() }, "idc-heartbeat").apply {
                 isDaemon = true
@@ -540,7 +519,7 @@ class IdcTransport internal constructor(
 
     private companion object {
         const val ORDINARY_WRITE_QUOTA = 64
-        const val MANAGEMENT_WRITE_QUOTA = 2
+        const val MANAGEMENT_WRITE_QUOTA = 1
         const val HEARTBEAT_INTERVAL_MS = 20_000L
     }
 }

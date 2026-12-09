@@ -6,7 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-/** Serializes reads and replacements, keeping only the newest unsaved intent for the next write. */
+/** Serializes history loads and replacements, keeping only the newest unsaved intent. */
 internal class HistoryStore(
     private val control: ControlLoop,
     private val scope: CoroutineScope,
@@ -15,63 +15,31 @@ internal class HistoryStore(
     private val onLoaded: (HistoryRead) -> Unit,
     private val onSaveFailed: () -> Unit,
 ) {
-    private class Write(
+    private class PendingWrite(
         val target: DeviceTarget?,
     )
-
-    private class Operation(
-        val write: Write?,
-        val deadline: Long,
-    ) {
-        var watchdog: Job? = null
-        var timedOut = false
-    }
-
-    private class Closing(
-        val deadline: Long,
-    ) {
-        val done = CompletableDeferred<CloseReport>()
-    }
 
     var record: DeviceTarget? = null
         private set
 
-    /** True while [record] is still exactly the record loaded from disk at startup. */
     private var recordFromColdStartLoad = false
     private var latestSelectionId = 0L
     private var hasStartedLoad = false
-    private var unsaved: Write? = null
-    private var active: Operation? = null
-    private var closing: Closing? = null
+    private var isClosing = false
+    private var activeIo: Job? = null
+    private var activeIoWatchdog: Job? = null
+    private var activeIoTimedOut = false
+    private var activeWrite: PendingWrite? = null
+    private var unsaved: PendingWrite? = null
+    private var closeDone: CompletableDeferred<Boolean>? = null
+    private var closeDeadline = 0L
+    private var tailAttempted = false
 
     fun loadOnce() {
         control.requireTurn()
-        if (hasStartedLoad || latestSelectionId != 0L || closing != null) return
+        if (hasStartedLoad || latestSelectionId != 0L || isClosing) return
         hasStartedLoad = true
-        val operation = beginOperation(write = null)
-        scope.launch {
-            val result =
-                try {
-                    storage.load()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    HistoryRead.Failed
-                }
-            val completedAt = clock.nowMillis()
-            control.turn {
-                finishOperation(operation, completedAt)
-                if (continueClose(completedAt)) return@turn
-                val next = unsaved
-                if (next != null) {
-                    startWrite(next)
-                } else if (!operation.timedOut) {
-                    record = (result as? HistoryRead.Found)?.target
-                    recordFromColdStartLoad = record != null
-                    onLoaded(result)
-                }
-            }
-        }
+        launchIo(write = null)
     }
 
     fun remember(
@@ -79,11 +47,8 @@ internal class HistoryStore(
         target: DeviceTarget,
     ) {
         control.requireTurn()
-        if (closing != null || selectionId < latestSelectionId) return
+        if (isClosing || selectionId < latestSelectionId) return
         if (recordFromColdStartLoad && record == target) {
-            // The cold-start record reconnected with metadata completely unchanged and is
-            // already on disk verbatim: adopt this selection without rewriting it. A record
-            // written during this session still goes through the normal write path.
             latestSelectionId = selectionId
             return
         }
@@ -94,117 +59,138 @@ internal class HistoryStore(
 
     fun forget(selectionId: Long) {
         control.requireTurn()
-        if (closing != null || record == null) return
-        // Retain the selection identity even after the record is cleared. IDC may still be logging in.
+        if (isClosing || record == null) return
         latestSelectionId = selectionId
         queueWrite(null)
     }
 
-    fun beginClose(deadline: Long): CompletableDeferred<CloseReport> {
+    /** Begins final history persistence within [deadlineMillis]; settles true iff saved in time. */
+    fun beginClose(deadlineMillis: Long): CompletableDeferred<Boolean> {
         control.requireTurn()
-        val close = Closing(deadline)
-        closing = close
-        active?.watchdog?.cancel()
-        if (active == null) continueClose(clock.nowMillis())
-        return close.done
+        closeDone?.let { return it }
+        isClosing = true
+        closeDeadline = deadlineMillis
+        val done = CompletableDeferred<Boolean>()
+        closeDone = done
+        activeIoWatchdog?.cancel()
+        if (activeIo == null) {
+            advanceClose(clock.nowMillis())
+        } else {
+            scope.launch {
+                val remaining = (deadlineMillis - clock.nowMillis()).coerceAtLeast(0L)
+                if (remaining > 0) clock.sleep(remaining)
+                done.complete(false)
+            }
+        }
+        return done
     }
 
     private fun queueWrite(target: DeviceTarget?) {
-        val write = Write(target)
+        val write = PendingWrite(target)
         recordFromColdStartLoad = false
         record = target
         unsaved = write
-        if (active == null) startWrite(write)
+        if (activeIo == null) launchIo(write)
     }
 
-    private fun startWrite(
-        write: Write,
-        tail: Closing? = null,
-    ) {
-        val operation = beginOperation(write, tail)
-        scope.launch {
-            val saved =
-                try {
-                    val hasTime = tail == null || clock.nowMillis() < tail.deadline
-                    hasTime && storage.replace(write.target)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    false
-                }
-            val completedAt = clock.nowMillis()
-            control.turn {
-                finishOperation(operation, completedAt)
-                if (saved && unsaved === write) unsaved = null
-                if (tail != null) {
-                    val settled = unsaved == null && completedAt < tail.deadline
-                    tail.done.complete(closeReport(settled))
-                    return@turn
-                }
-                if (continueClose(completedAt)) return@turn
-                val next = unsaved ?: return@turn
-                if (next !== write) {
-                    startWrite(next)
-                } else if (!operation.timedOut) {
-                    onSaveFailed()
+    private fun launchIo(write: PendingWrite?) {
+        activeWrite = write
+        activeIoTimedOut = false
+        val deadline = if (isClosing) closeDeadline else clock.nowMillis() + IO_BUDGET_MS
+        activeIoWatchdog =
+            scope.launch {
+                val remaining = (deadline - clock.nowMillis()).coerceAtLeast(0L)
+                if (remaining > 0) clock.sleep(remaining)
+                control.turn {
+                    if (activeWrite === write && !activeIoTimedOut) {
+                        activeIoTimedOut = true
+                        if (isClosing) {
+                            closeDone?.complete(false)
+                        } else if (write == null) {
+                            onLoaded(HistoryRead.Failed)
+                        } else if (unsaved === write) {
+                            onSaveFailed()
+                        }
+                    }
                 }
             }
-        }
+        activeIo =
+            scope.launch {
+                val outcome =
+                    try {
+                        if (write == null) {
+                            storage.load()
+                        } else {
+                            val hasTime = !isClosing || clock.nowMillis() < closeDeadline
+                            hasTime && storage.replace(write.target)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        if (write == null) HistoryRead.Failed else false
+                    }
+                val completedAt = clock.nowMillis()
+                control.turn { settleIo(write, outcome, completedAt, deadline) }
+            }
     }
 
-    private fun beginOperation(
-        write: Write?,
-        tail: Closing? = null,
-    ): Operation {
-        check(active == null)
-        val deadline = tail?.deadline ?: (clock.nowMillis() + IO_BUDGET_MS)
-        val operation = Operation(write, deadline)
-        active = operation
-        if (tail == null) {
-            operation.watchdog =
-                scope.launch {
-                    val remaining = (deadline - clock.nowMillis()).coerceAtLeast(0)
-                    if (remaining > 0) clock.sleep(remaining)
-                    control.turn { expire(operation) }
-                }
-        }
-        return operation
-    }
-
-    private fun expire(operation: Operation) {
-        if (active !== operation || operation.timedOut || closing != null) return
-        // A timed-out filesystem call can still commit. Keep its slot until it actually returns.
-        operation.timedOut = true
-        if (operation.write === unsaved) {
-            if (operation.write == null) onLoaded(HistoryRead.Failed) else onSaveFailed()
-        }
-    }
-
-    private fun finishOperation(
-        operation: Operation,
+    private fun settleIo(
+        write: PendingWrite?,
+        outcome: Any,
         completedAt: Long,
+        deadline: Long,
     ) {
-        check(active === operation)
-        operation.watchdog?.cancel()
-        if (completedAt >= operation.deadline) expire(operation)
-        active = null
+        activeIoWatchdog?.cancel()
+        activeIoWatchdog = null
+        activeIo = null
+        val timedOut = activeIoTimedOut || completedAt >= deadline
+        activeWrite = null
+        if (write != null && outcome == true && unsaved === write) {
+            unsaved = null
+        }
+        if (isClosing) {
+            advanceClose(completedAt)
+            return
+        }
+        val next = unsaved
+        if (write == null) {
+            if (next != null) {
+                launchIo(next)
+            } else if (!timedOut) {
+                val read = outcome as HistoryRead
+                record = (read as? HistoryRead.Found)?.target
+                recordFromColdStartLoad = record != null
+                onLoaded(read)
+            }
+        } else if (next != null && next !== write) {
+            launchIo(next)
+        } else if (next === write && !activeIoTimedOut) {
+            onSaveFailed()
+        }
     }
 
-    private fun continueClose(completedAt: Long): Boolean {
-        val close = closing ?: return false
+    private fun advanceClose(nowMillis: Long) {
+        val done = closeDone ?: return
+        if (done.isCompleted) return
         val next = unsaved
         when {
-            completedAt >= close.deadline -> close.done.complete(closeReport(false))
-            next == null -> close.done.complete(closeReport(true))
-            clock.nowMillis() >= close.deadline -> close.done.complete(closeReport(false))
-            else -> startWrite(next, tail = close)
-        }
-        return true
-    }
+            nowMillis >= closeDeadline -> {
+                done.complete(false)
+            }
 
-    private fun closeReport(settled: Boolean): CloseReport {
-        if (settled) return CloseReport(closed = true)
-        return CloseReport(closed = false, failedOwner = HISTORY_PERSISTENCE, unsettled = 1)
+            next == null -> {
+                done.complete(true)
+            }
+
+            tailAttempted -> {
+                done.complete(false)
+            }
+
+            else -> {
+                tailAttempted = true
+                launchIo(next)
+            }
+        }
     }
 
     private companion object {
