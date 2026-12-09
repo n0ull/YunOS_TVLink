@@ -144,7 +144,9 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
                     violations.add("$path: new code must not reference old code: ${line.trim()}")
                 }
                 // Slice 4c: production discovery and Wi-Fi identity are owned by DeviceLink.
-                if ((isHostSource || isAppSource) && (line.contains("SocketDiscovery") || line.contains("WifiIdentityTracker") || line.contains("productionDiscoveryInput"))) {
+                val codeLine = line.substringBefore("//").trim()
+                val isCommentLine = codeLine.isEmpty() || codeLine.startsWith("*") || codeLine.startsWith("/*")
+                if (!isCommentLine && (isHostSource || isAppSource) && (codeLine.contains("SocketDiscovery") || codeLine.contains("WifiIdentityTracker") || codeLine.contains("productionDiscoveryInput"))) {
                     violations.add(
                         "$path: Host/AppControl must not construct SocketDiscovery, own WifiIdentityTracker or assemble productionDiscoveryInput; " +
                             "DeviceLink assembles production discovery and owns Wi-Fi identity: ${line.trim()}",
@@ -290,7 +292,13 @@ val checkDomainContracts = tasks.register("checkDomainContracts") {
         val javaName = if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"
         val java = File(System.getProperty("java.home"), "bin/$javaName").absolutePath
         val directory = layout.buildDirectory.dir("contract-fixtures").get().asFile.apply { mkdirs() }
-        fun compile(name: String, source: String, classpath: String, shouldPass: Boolean, diagnostic: String = "") {
+        fun compile(
+            name: String,
+            source: String,
+            classpath: String,
+            shouldPass: Boolean,
+            vararg diagnostics: String,
+        ) {
             val input = File(directory, "$name.kt").apply { writeText(source) }
             val output = File(directory, name).apply { mkdirs() }
             val process = ProcessBuilder(
@@ -301,7 +309,8 @@ val checkDomainContracts = tasks.register("checkDomainContracts") {
             val result = process.inputStream.bufferedReader().readText()
             val passed = process.waitFor() == 0
             File(directory, "$name.log").writeText(result)
-            check(passed == shouldPass && (shouldPass || result.contains(diagnostic))) {
+            val diagnosticMatched = diagnostics.isEmpty() || diagnostics.any { result.contains(it) }
+            check(passed == shouldPass && (shouldPass || diagnosticMatched)) {
                 "$name did not produce its required contract verdict:\n$result"
             }
             logger.lifecycle("Contract fixture $name: ${if (shouldPass) "compiled" else "rejected as required"}")
@@ -398,15 +407,15 @@ val checkDomainContracts = tasks.register("checkDomainContracts") {
         compile("host-protocol-idc-transport", "import app.tvlink.protocol.IdcTransport\nfun bypass(t: IdcTransport) = t", hostClasspath, false, "unresolved reference 'IdcTransport'")
         compile("acceptance-protocol-idc-codec", "import app.tvlink.protocol.IdcCodec\nfun bypass(c: IdcCodec) = c", acceptanceClasspath, false, "unresolved reference 'IdcCodec'")
         compile("host-protocol-ib-transport", "import app.tvlink.protocol.IbTransport\nfun bypass(t: IbTransport) = t", hostClasspath, false, "unresolved reference 'IbTransport'")
-        // Negatives: module internals are not product surface.
-        compile("host-notice-queue", "import app.tvlink.app.NoticeQueue\nfun bypass() = NoticeQueue()", hostClasspath, false, "cannot access 'class NoticeQueue")
-        compile("host-control-loop", "import app.tvlink.app.ControlLoop\nfun bypass(l: ControlLoop) = l", hostClasspath, false, "cannot access 'class ControlLoop")
-        compile("acceptance-cast-controller", "import app.tvlink.app.CastController\nfun bypass(c: CastController) = c", acceptanceClasspath, false, "cannot access 'class CastController")
-        compile("host-cast-feature", "import app.tvlink.app.CastFeature\nfun bypass(c: CastFeature) = c", hostClasspath, false, "cannot access 'class CastFeature")
-        compile("acceptance-media-http-server", "import app.tvlink.app.MediaHttpServer\nfun bypass(s: MediaHttpServer) = s", acceptanceClasspath, false, "cannot access 'class MediaHttpServer")
-        compile("acceptance-screenshot-service", "import app.tvlink.app.ScreenshotService\nfun bypass(s: ScreenshotService) = s", acceptanceClasspath, false, "cannot access 'class ScreenshotService")
-        compile("host-apps-service", "import app.tvlink.app.AppsService\nfun bypass(s: AppsService) = s", hostClasspath, false, "cannot access 'class AppsService")
-        compile("acceptance-rc-controller", "import app.tvlink.app.RcController\nfun bypass(c: RcController) = c", acceptanceClasspath, false, "cannot access 'class RcController")
+        // Negatives: module internals are not product surface (hidden or removed both uphold the contract).
+        compile("host-notice-queue", "import app.tvlink.app.NoticeQueue\nfun bypass() = NoticeQueue()", hostClasspath, false, "cannot access 'class NoticeQueue", "unresolved reference 'NoticeQueue'")
+        compile("host-control-loop", "import app.tvlink.app.ControlLoop\nfun bypass(l: ControlLoop) = l", hostClasspath, false, "cannot access 'class ControlLoop", "unresolved reference 'ControlLoop'")
+        compile("acceptance-cast-controller", "import app.tvlink.app.CastController\nfun bypass(c: CastController) = c", acceptanceClasspath, false, "cannot access 'class CastController", "unresolved reference 'CastController'")
+        compile("host-cast-feature", "import app.tvlink.app.CastFeature\nfun bypass(c: CastFeature) = c", hostClasspath, false, "cannot access 'class CastFeature", "unresolved reference 'CastFeature'")
+        compile("acceptance-media-http-server", "import app.tvlink.app.MediaHttpServer\nfun bypass(s: MediaHttpServer) = s", acceptanceClasspath, false, "cannot access 'class MediaHttpServer", "unresolved reference 'MediaHttpServer'")
+        compile("acceptance-screenshot-service", "import app.tvlink.app.ScreenshotService\nfun bypass(s: ScreenshotService) = s", acceptanceClasspath, false, "cannot access 'class ScreenshotService", "unresolved reference 'ScreenshotService'")
+        compile("host-apps-service", "import app.tvlink.app.AppsService\nfun bypass(s: AppsService) = s", hostClasspath, false, "cannot access 'class AppsService", "unresolved reference 'AppsService'")
+        compile("acceptance-rc-controller", "import app.tvlink.app.RcController\nfun bypass(c: RcController) = c", acceptanceClasspath, false, "cannot access 'class RcController", "unresolved reference 'RcController'")
         // Negatives: lower layers never reference the product snapshot.
         compile("connection-app-snapshot", "import app.tvlink.app.AppSnapshot\nfun bypass(s: AppSnapshot) = s", connectionClasspath, false, "unresolved reference 'AppSnapshot'")
         compile("protocol-app-snapshot", "import app.tvlink.app.AppSnapshot\nfun bypass(s: AppSnapshot) = s", protocolClasspath, false, "unresolved reference 'AppSnapshot'")

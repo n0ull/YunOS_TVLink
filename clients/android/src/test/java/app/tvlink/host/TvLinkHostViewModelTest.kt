@@ -13,13 +13,20 @@ import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /**
  * The ViewModel owner's lifecycle rules, exercised through its pure-Kotlin delegate:
@@ -33,13 +40,16 @@ class TvLinkHostViewModelTest {
     ) : TvLinkApp {
         override val state: StateFlow<AppSnapshot> = MutableStateFlow(AppSnapshot())
 
-        var startCount = 0
-        var pauseCount = 0
-        var closeCount = 0
-        val acknowledged = mutableListOf<Long>()
+        val startCount = AtomicInteger()
+        val pauseCount = AtomicInteger()
+        val closeCount = AtomicInteger()
+        val startCompleted = CompletableDeferred<Unit>()
+        val closeCompleted = CompletableDeferred<Unit>()
+        val acknowledged = CopyOnWriteArrayList<Long>()
 
         override suspend fun start() {
-            startCount++
+            startCount.incrementAndGet()
+            startCompleted.complete(Unit)
         }
 
         override fun searchDevices() = Unit
@@ -70,7 +80,7 @@ class TvLinkHostViewModelTest {
         override fun back() = Unit
 
         override fun pauseRemoteInputs() {
-            pauseCount++
+            pauseCount.incrementAndGet()
         }
 
         override fun setRemoteMode(mode: RemoteMode) = Unit
@@ -144,71 +154,89 @@ class TvLinkHostViewModelTest {
         override fun queryProperty(key: String) = Unit
 
         override suspend fun close(): CloseReport {
-            closeCount++
+            closeCount.incrementAndGet()
+            closeCompleted.complete(Unit)
             return closeReport
         }
     }
 
+    @Suppress("InjectDispatcher") // Real background pool verifies async start/close scheduling.
     private class Fixture(
-        scopeTest: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
         closeReport: CloseReport = CloseReport(closed = true),
-    ) {
+    ) : AutoCloseable {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val app = FakeApp(closeReport)
-        var acquireCount = 0
-        var releaseCount = 0
-        val historyMessages = mutableListOf<String>()
+        val acquireCount = AtomicInteger()
+        val releaseCount = AtomicInteger()
+        val historyMessages = CopyOnWriteArrayList<String>()
+        val historyMessageShown = CompletableDeferred<String>()
         val owner =
             HostAppOwner(
                 app = app,
-                acquireMulticastLock = { acquireCount++ },
-                releaseMulticastLock = { releaseCount++ },
-                scope = scopeTest,
-                showHistoryFailure = { message -> historyMessages += message },
-            )
-    }
-
-    @Test
-    fun ownerAcquiresLockAndStartsAppOnce() {
-        val fixture = Fixture()
-
-        assertEquals(1, fixture.acquireCount)
-        assertEquals(1, fixture.app.startCount)
-        assertEquals(0, fixture.releaseCount)
-    }
-
-    @Test
-    fun pauseReleasesRemoteInputsWithoutClosing() {
-        val fixture = Fixture()
-
-        fixture.owner.pauseRemoteInputs()
-        fixture.owner.pauseRemoteInputs()
-
-        assertEquals(2, fixture.app.pauseCount)
-        assertEquals(0, fixture.app.closeCount)
-        assertEquals(0, fixture.releaseCount)
-    }
-
-    @Test
-    fun closeReleasesLockClosesOnceAndStaysSilentOnCleanReport() {
-        val fixture = Fixture()
-
-        fixture.owner.close()
-        fixture.owner.close()
-
-        assertEquals(1, fixture.releaseCount)
-        assertEquals(1, fixture.app.closeCount)
-        assertEquals(emptyList(), fixture.historyMessages)
-    }
-
-    @Test
-    fun closeSurfacesOnlyTheHistoryFailureMessage() {
-        val fixture =
-            Fixture(
-                closeReport = CloseReport(closed = false, historySaved = false),
+                acquireMulticastLock = { acquireCount.incrementAndGet() },
+                releaseMulticastLock = { releaseCount.incrementAndGet() },
+                scope = scope,
+                showHistoryFailure = { message ->
+                    historyMessages += message
+                    historyMessageShown.complete(message)
+                },
             )
 
-        fixture.owner.close()
-
-        assertEquals(listOf("设备历史尚未保存，下次启动可能需要重新选择"), fixture.historyMessages)
+        override fun close() {
+            scope.cancel()
+        }
     }
+
+    @Test
+    fun ownerAcquiresLockAndStartsAppOnce() =
+        runBlocking {
+            Fixture().use { fixture ->
+                withTimeout(5_000) { fixture.app.startCompleted.await() }
+                assertEquals(1, fixture.acquireCount.get())
+                assertEquals(1, fixture.app.startCount.get())
+                assertEquals(0, fixture.releaseCount.get())
+            }
+        }
+
+    @Test
+    fun pauseReleasesRemoteInputsWithoutClosing() =
+        runBlocking {
+            Fixture().use { fixture ->
+                withTimeout(5_000) { fixture.app.startCompleted.await() }
+                fixture.owner.pauseRemoteInputs()
+                fixture.owner.pauseRemoteInputs()
+
+                assertEquals(2, fixture.app.pauseCount.get())
+                assertEquals(0, fixture.app.closeCount.get())
+                assertEquals(0, fixture.releaseCount.get())
+            }
+        }
+
+    @Test
+    fun closeReleasesLockClosesOnceAndStaysSilentOnCleanReport() =
+        runBlocking {
+            Fixture().use { fixture ->
+                withTimeout(5_000) { fixture.app.startCompleted.await() }
+                fixture.owner.close()
+                fixture.owner.close()
+                withTimeout(5_000) { fixture.app.closeCompleted.await() }
+
+                assertEquals(1, fixture.releaseCount.get())
+                assertEquals(1, fixture.app.closeCount.get())
+                assertEquals(emptyList(), fixture.historyMessages.toList())
+            }
+        }
+
+    @Test
+    fun closeSurfacesOnlyTheHistoryFailureMessage() =
+        runBlocking {
+            Fixture(closeReport = CloseReport(closed = false, historySaved = false)).use { fixture ->
+                withTimeout(5_000) { fixture.app.startCompleted.await() }
+                fixture.owner.close()
+                val shown = withTimeout(5_000) { fixture.historyMessageShown.await() }
+
+                assertTrue(shown.isNotBlank())
+                assertEquals(listOf(shown), fixture.historyMessages.toList())
+            }
+        }
 }

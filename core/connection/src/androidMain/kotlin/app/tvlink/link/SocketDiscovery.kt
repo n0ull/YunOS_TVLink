@@ -22,6 +22,12 @@ class SocketDiscovery(
     internal var probeHostsProvider: (Inet4Address, Int) -> List<String> =
         { address, prefix -> LanAddress.probeHosts(address, prefix, MAX_PROBES) }
 
+    /** Test seam substituting mDNS socket I/O so host tests never join UDP 224.0.0.251:5353. */
+    internal var mdnsDiscoverer: (Inet4Address?, () -> Boolean, (Mdns.MdnsDevice) -> Unit) -> Unit =
+        { local, isActive, onDevice ->
+            Mdns.discoverOnce(listenMs = MDNS_LISTEN_MS, bindAddr = local, isActive = isActive, onDevice = onDevice)
+        }
+
     override fun start(
         onCandidate: (RawCandidate) -> Unit,
         onMdnsFailed: () -> Unit,
@@ -68,7 +74,7 @@ class SocketDiscovery(
         onMdnsFailed: () -> Unit,
     ) {
         try {
-            Mdns.discoverOnce(listenMs = MDNS_LISTEN_MS, bindAddr = local, isActive = { isActive.get() }) { device ->
+            mdnsDiscoverer(local, { isActive.get() }) { device ->
                 if (isActive.get()) {
                     onCandidate(
                         RawCandidate(

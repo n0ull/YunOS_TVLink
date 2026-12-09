@@ -107,15 +107,30 @@ class IdcTransportTest {
         runBlocking {
             ScriptedTv().use { tv ->
                 val transport = IdcTransport("127.0.0.1", tv.port)
+                val writerEntered = CountDownLatch(1)
+                val releaseWriter = CountDownLatch(1)
                 try {
                     transport.connectAndLogin(3000, IdcLoginType.NORMAL)
-                    val result =
-                        transport.enqueue(42, byteArrayOf(1), permission = { false })
-                    val outcome = withTimeout(3000) { result.await() }
-                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), outcome)
-                    delay(150)
-                    assertTrue(tv.receivedFrames().none { it.packetId == 42 })
+                    val blocker =
+                        transport.enqueue(1, byteArrayOf(1)) {
+                            writerEntered.countDown()
+                            releaseWriter.await(5, TimeUnit.SECONDS)
+                        }
+                    assertTrue(writerEntered.await(3, TimeUnit.SECONDS))
+
+                    val revoked = AtomicBoolean(false)
+                    val queued = transport.enqueue(42, byteArrayOf(1), permission = { !revoked.get() })
+                    val sentinel = transport.enqueue(43, byteArrayOf(2), permission = { true })
+                    revoked.set(true)
+                    releaseWriter.countDown()
+
+                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { queued.await() })
+                    assertTrue(withTimeout(3000) { blocker.await() } is IdcTransport.WriteResult.Written)
+                    assertTrue(withTimeout(3000) { sentinel.await() } is IdcTransport.WriteResult.Written)
+                    val received = tv.awaitFrames(2)
+                    assertEquals(listOf(1, 43), received.map { it.packetId })
                 } finally {
+                    releaseWriter.countDown()
                     transport.close()
                 }
             }
@@ -173,28 +188,27 @@ class IdcTransportTest {
         runBlocking {
             ScriptedTv().use { tv ->
                 val transport = IdcTransport("127.0.0.1", tv.port)
+                val beforeDataCheck = CountDownLatch(1)
+                val releaseDataCheck = CountDownLatch(1)
                 try {
                     transport.connectAndLogin(3000, IdcLoginType.NORMAL)
                     val synState = IdcTransport.ModuleSynState()
                     val revokedA = AtomicBoolean(false)
-                    val synCommitted = CountDownLatch(1)
-                    val releaseSyn = CountDownLatch(1)
-                    val isFirstPermissionCall = AtomicBoolean(true)
-                    // The first permission call stands in for the committed native SYN write:
-                    // it blocks there, the caller revokes and releases A, and only then does
-                    // the write proceed — too late to take the SYN back, in time for DATA.
+                    // Before SYN is written, task A is permitted; once SYN has actually been
+                    // written to the wire (synState.isWritten == true), pause before DATA so
+                    // revocation lands strictly between SYN and DATA.
                     val permissionA: () -> Boolean = {
-                        if (isFirstPermissionCall.compareAndSet(true, false)) {
-                            synCommitted.countDown()
-                            releaseSyn.await(5, TimeUnit.SECONDS)
-                        } else {
-                            !revokedA.get()
+                        if (synState.isWritten) {
+                            beforeDataCheck.countDown()
+                            releaseDataCheck.await(5, TimeUnit.SECONDS)
                         }
+                        !revokedA.get()
                     }
                     val taskA = transport.enqueueModuleData(7, "a".toByteArray(), permissionA, synState)
-                    assertTrue(synCommitted.await(3, TimeUnit.SECONDS))
+                    assertTrue(beforeDataCheck.await(3, TimeUnit.SECONDS))
+                    assertEquals(listOf(IdcConst.ID_VCONN_SYN), tv.awaitFrames(1).map { it.packetId })
                     revokedA.set(true)
-                    releaseSyn.countDown()
+                    releaseDataCheck.countDown()
 
                     // The SYN landed and stays consumed; A's payload certainly never did.
                     assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
@@ -211,6 +225,7 @@ class IdcTransportTest {
                     assertEquals(1, received.count { it.packetId == IdcConst.ID_VCONN_SYN })
                     assertEquals("b", String(IdcCodec.decodeVConnDataBody(received[1].body).payload, Charsets.UTF_8))
                 } finally {
+                    releaseDataCheck.countDown()
                     transport.close()
                 }
             }

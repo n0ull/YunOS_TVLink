@@ -126,14 +126,15 @@ class AsrSysPropServiceTest {
         val moduleWriter = FakeModuleWriter()
         val commandWriter = FakeCommandWriter()
         val notices = mutableListOf<String>()
-        val observers = mutableListOf<IdcInboundObserver>()
+        private val subscriptions = mutableListOf<Pair<IdcInboundFilter, IdcInboundObserver>>()
 
         val control = ControlLoop()
 
         private val observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable =
-            { _, observer ->
-                observers += observer
-                AutoCloseable { observers.remove(observer) }
+            { filter, observer ->
+                val entry = filter to observer
+                subscriptions += entry
+                AutoCloseable { subscriptions.remove(entry) }
             }
 
         val asr =
@@ -167,7 +168,9 @@ class AsrSysPropServiceTest {
 
         fun emit(event: IdcInboundEvent) {
             control.turn {
-                observers.toList().forEach { it.onEvent(event) }
+                subscriptions.toList().forEach { (filter, observer) ->
+                    if (filter.matches(event)) observer.onEvent(event)
+                }
             }
         }
 
@@ -556,15 +559,19 @@ class AsrSysPropServiceTest {
     fun propertyQueryTimesOutAsUnconfirmedAndRevokesTheWrite() =
         runTest {
             val fixture = Fixture(this)
+            // Keep the command write unsettled so timeout genuinely revokes an in-flight handle.
+            fixture.commandWriter.autoOutcome = null
             fixture.connected()
 
             fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
+            val writeHandle = fixture.commandWriter.handles.single()
+            assertTrue(!writeHandle.revoked)
+
             advanceTimeBy(5_000)
             runCurrent()
 
             assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
-            val writeHandle = fixture.commandWriter.handles.single()
             assertTrue(writeHandle.revoked)
         }
 
@@ -641,17 +648,20 @@ class AsrSysPropServiceTest {
     fun sessionChangeCancelsThePendingQueryAndClearsTheResult() =
         runTest {
             val fixture = Fixture(this)
+            fixture.commandWriter.autoOutcome = null
             fixture.connected()
 
             fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
+            val writeHandle = fixture.commandWriter.handles.single()
+            assertTrue(!writeHandle.revoked)
+
             fixture.control.turn {
                 fixture.sysProp.onSelectionState(SELECTION_ID, IDC_SESSION_ID + 1, connected = true)
             }
             runCurrent()
 
             assertNull(fixture.sysProp.result)
-            val writeHandle = fixture.commandWriter.handles.single()
             assertTrue(writeHandle.revoked)
 
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.product.model", value = "LATE"))

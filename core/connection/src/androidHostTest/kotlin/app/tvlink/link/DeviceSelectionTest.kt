@@ -13,40 +13,46 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DeviceSelectionTest {
-    /** Blocks the next turn until released, so a disconnect can win the turn race deterministically. */
-    private class GatingControlAccess : ControlAccess {
+    /** Blocks the IDC handshake publish turn until released, so a disconnect can win the race deterministically. */
+    private class GatingControlAccess : SerialControlAccess() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-
-        @Volatile
-        var gateArmed = false
+        val exited = CountDownLatch(1)
+        private val gateArmed = AtomicBoolean(true)
 
         override fun <T> turn(block: () -> T): T {
-            if (gateArmed) {
-                gateArmed = false
+            val shouldGate = Thread.currentThread().name == "link-idc" && gateArmed.compareAndSet(true, false)
+            if (shouldGate) {
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS)) { "test never released the turn gate" }
+                return try {
+                    super.turn(block)
+                } finally {
+                    exited.countDown()
+                }
             }
-            return block()
+            return super.turn(block)
         }
     }
 
     @Test
     fun staleConnectedIsNotPublishedWhenDisconnectWinsTheTurn() {
         LoopbackTv(responseDelayMs = 0).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
-            val gate = GatingControlAccess().apply { gateArmed = true }
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val gate = GatingControlAccess()
             val published = mutableListOf<DeviceSelection.State>()
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), gate) { state ->
-                    synchronized(published) { published += state }
+                gate.turn {
+                    selection.select(DeviceSelection.Target(ip = "127.0.0.1"), gate) { state ->
+                        synchronized(published) { published += state }
+                    }
                 }
-                // Handshake result is ready but blocked before publishing.
+                // Handshake result is ready on link-idc, blocked before entering the serial turn.
                 assertTrue(gate.entered.await(5, TimeUnit.SECONDS))
-                selection.disconnect()
+                gate.turn { selection.disconnect() }
                 gate.release.countDown()
+                assertTrue(gate.exited.await(5, TimeUnit.SECONDS))
 
-                Thread.sleep(300)
                 val publishedStates = synchronized(published) { published.toList() }
                 assertTrue(publishedStates.none { it.phase == LanePhase.CONNECTED })
                 assertEquals(LanePhase.IDLE, selection.state.phase)
@@ -60,14 +66,11 @@ class DeviceSelectionTest {
     @Test
     fun effectiveRouteTracksTheAcceptedIdcSessionAndDiesWithIt() {
         LoopbackTv(responseDelayMs = 0).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
-            val immediate =
-                object : ControlAccess {
-                    override fun <T> turn(block: () -> T): T = block()
-                }
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val control = SerialControlAccess()
             try {
                 assertEquals(null, selection.effectiveRoute())
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediate) { }
+                control.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), control) { } }
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
                 while (selection.state.phase != LanePhase.CONNECTED && System.nanoTime() < deadline) {
                     Thread.sleep(10)
@@ -84,7 +87,7 @@ class DeviceSelectionTest {
                 assertEquals(route.localHost, route.localBindHost)
                 assertEquals(route.remoteHost, route.remoteDialHost)
 
-                selection.disconnect()
+                control.turn { selection.disconnect() }
                 assertEquals(null, selection.effectiveRoute())
             } finally {
                 selection.close()

@@ -470,7 +470,27 @@ class CastControllerTest {
     }
 
     @Test
-    fun overlongBodyIsDeliveredTruncatedThenTheChannelCloses() {
+    fun rawUtf8ServerInfoDisplayNameIsDecodedWithoutMojibake() {
+        ScriptedCastServer().use { server ->
+            val bodyBytes =
+                """{"server_vers":"3.2.0","protocol_vers":"1.0","display_name":"客厅电视","features":"127"}"""
+                    .toByteArray(Charsets.UTF_8)
+            val headBytes =
+                "HTTP/1.1 200 OK\r\nContent-Length: ${bodyBytes.size}\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+            server.rawResponse = headBytes + bodyBytes
+            val controller = connectedController(server)
+            try {
+                val serverInfo = assertNotNull(controller.serverInfo())
+                assertEquals("客厅电视", serverInfo.displayName)
+                assertEquals("3.2.0", serverInfo.serverVers)
+            } finally {
+                controller.disconnect()
+            }
+        }
+    }
+
+    @Test
+    fun overlongBodyAcceptsStatusAndClosesTheChannel() {
         ScriptedCastServer().use { server ->
             val body = "a".repeat(70_000)
             server.rawResponse =

@@ -6,34 +6,22 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class MdnsTest {
-    /** Build a minimal DNS response: 1 answer PTR + 1 answer TXT on the service name. */
+    /** Build a minimal RFC 6763 DNS-SD response: 1 PTR (service -> instance) + 1 TXT owned by the instance. */
     private fun buildResponse(txtFirst: Boolean = false): ByteArray {
-        val name = encodeName(Mdns.SERVICE)
-        val ptr = ByteArrayOutputStream()
-        ptr.write(name)
-        ptr.write(byteArrayOf(0, 12, 0, 1, 0, 0, 0, 60)) // TYPE=PTR, CLASS=IN, TTL=60
-        // The service name begins immediately after the 12-byte DNS header.
-        val ptrTarget = byteArrayOf(5) + "MyBox".toByteArray() + byteArrayOf(0xC0.toByte(), 12)
-        ptr.write(byteArrayOf((ptrTarget.size shr 8).toByte(), ptrTarget.size.toByte()))
-        ptr.write(ptrTarget)
-
-        val txt = ByteArrayOutputStream()
-        txt.write(name)
-        txt.write(byteArrayOf(0, 16, 0, 1, 0, 0, 0, 60)) // TYPE=TXT, CLASS=IN, TTL=60
+        val instance = "MyBox." + Mdns.SERVICE
+        val ptr = record(Mdns.SERVICE, 12, encodeName(instance))
         val txtBody = ByteArrayOutputStream()
         for (kv in listOf("deviceid=AA:BB:CC:DD:EE:FF", "projectionPort=13520")) {
             txtBody.write(kv.length)
             txtBody.write(kv.toByteArray())
         }
-        val txtBytes = txtBody.toByteArray()
-        txt.write(byteArrayOf((txtBytes.size shr 8).toByte(), txtBytes.size.toByte()))
-        txt.write(txtBytes)
+        val txt = record(instance, 16, txtBody.toByteArray())
 
         val out = ByteArrayOutputStream()
         // header: qd=0, an=2
         out.write(byteArrayOf(0, 0, 0x84.toByte(), 0, 0, 0, 0, 2, 0, 0, 0, 0))
         val records = if (txtFirst) listOf(txt, ptr) else listOf(ptr, txt)
-        records.forEach { out.write(it.toByteArray()) }
+        records.forEach { out.write(it) }
         return out.toByteArray()
     }
 
@@ -99,8 +87,8 @@ class MdnsTest {
     fun instanceTextTakesPriorityAndNewServiceHostDropsTheOldAddress() {
         val instance = "MyBox." + Mdns.SERVICE
         val source = "192.168.1.40"
-        val devices = LinkedHashMap<String, Mdns.MdnsDevice>()
         for (isInstanceFirst in listOf(true, false)) {
+            val devices = LinkedHashMap<String, Mdns.MdnsDevice>()
             val oldHost = "mybox.local"
             val first = ByteArrayOutputStream()
             first.write(byteArrayOf(0, 0, 0x84.toByte(), 0, 0, 0, 0, 5, 0, 0, 0, 0))
@@ -113,12 +101,12 @@ class MdnsTest {
             Mdns.parse(first.toByteArray(), source, devices)
             assertEquals(13521, devices.getValue(source).projectionPort)
             assertEquals("192.168.1.50", devices.getValue(source).ip)
-        }
 
-        val replyHeader = byteArrayOf(0, 0, 0x84.toByte(), 0, 0, 0, 0, 1, 0, 0, 0, 0)
-        Mdns.parse(replyHeader + serviceRecord(instance, "newbox.local", 13524), source, devices)
-        assertEquals(source, devices.getValue(source).ip)
-        assertEquals(13524, devices.getValue(source).port)
+            val replyHeader = byteArrayOf(0, 0, 0x84.toByte(), 0, 0, 0, 0, 1, 0, 0, 0, 0)
+            Mdns.parse(replyHeader + serviceRecord(instance, "newbox.local", 13524), source, devices)
+            assertEquals(source, devices.getValue(source).ip)
+            assertEquals(13524, devices.getValue(source).port)
+        }
     }
 
     private fun portText(

@@ -132,8 +132,13 @@ class DiscoveryTest {
         val input = ScriptedInput()
         val discovery = Discovery(input)
         discovery.start()
+        val firstScanId = discovery.state.value.scanId
         input.failMdns()
-        assertTrue(discovery.state.value.mdnsFailed)
+        val afterFirst = discovery.state.value
+        assertTrue(afterFirst.mdnsFailed)
+        input.failMdns()
+        assertEquals(afterFirst, discovery.state.value)
+        assertEquals(firstScanId, discovery.state.value.scanId)
         discovery.start()
         assertFalse(discovery.state.value.mdnsFailed)
     }

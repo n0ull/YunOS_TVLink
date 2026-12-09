@@ -135,6 +135,7 @@ class AppsServiceTest {
         val notices = mutableListOf<String>()
         val publishedReadiness = mutableListOf<AppsReadiness>()
         val filters = mutableListOf<IdcInboundFilter>()
+        private val subscriptions = mutableListOf<Pair<IdcInboundFilter, IdcInboundObserver>>()
         var observer: IdcInboundObserver? = null
 
         val control = ControlLoop()
@@ -146,8 +147,13 @@ class AppsServiceTest {
                 control = control,
                 observeInboundFiltered = { filter, inboundObserver ->
                     filters += filter
+                    val entry = filter to inboundObserver
+                    subscriptions += entry
                     observer = inboundObserver
-                    AutoCloseable { if (observer === inboundObserver) observer = null }
+                    AutoCloseable {
+                        subscriptions.remove(entry)
+                        if (observer === inboundObserver) observer = null
+                    }
                 },
                 writeFrame = commandWriter::write,
                 writeModule = moduleWriter::write,
@@ -168,7 +174,9 @@ class AppsServiceTest {
 
         fun emit(event: IdcInboundEvent) {
             control.turn {
-                checkNotNull(observer).onEvent(event)
+                subscriptions.toList().forEach { (filter, inboundObserver) ->
+                    if (filter.matches(event)) inboundObserver.onEvent(event)
+                }
             }
         }
 
@@ -562,36 +570,40 @@ class AppsServiceTest {
                 0,
                 """{"appInfo":{"packageName":"a.pkg"},"appStatus":18,"errorCode":0}""",
             )
-            var entries =
-                fixture.apps.view.operations.filter {
-                    it.kind == AppsOperationKind.INSTALL && it.packageName == "a.pkg"
-                }
-            assertEquals(1, entries.size)
-            assertEquals(AppsStage.CONFIRMED, entries.single().stage)
-
-            // The identical push again is still applied: no content-based dedupe.
-            fixture.emitPayload(
-                RpmCodec.INSTALL_STATUS,
-                0,
-                """{"appInfo":{"packageName":"a.pkg"},"appStatus":18,"errorCode":0}""",
-            )
-            entries =
-                fixture.apps.view.operations.filter {
-                    it.kind == AppsOperationKind.INSTALL && it.packageName == "a.pkg"
-                }
-            assertEquals(1, entries.size)
-            assertEquals(AppsStage.CONFIRMED, entries.single().stage)
-
+            // Interleave a second package so repeating a.pkg's identical status visibly
+            // refreshes its tail position, proving no content-based deduplication dropped it.
             fixture.emitPayload(
                 RpmCodec.INSTALL_STATUS,
                 0,
                 """{"appInfo":{"packageName":"b.pkg"},"appStatus":10,"errorCode":0}""",
             )
-            val other =
+            assertEquals(
+                listOf("a.pkg", "b.pkg"),
+                fixture.apps.view.operations
+                    .map { it.packageName },
+            )
+
+            fixture.emitPayload(
+                RpmCodec.INSTALL_STATUS,
+                0,
+                """{"appInfo":{"packageName":"a.pkg"},"appStatus":18,"errorCode":0}""",
+            )
+            assertEquals(
+                listOf("b.pkg", "a.pkg"),
+                fixture.apps.view.operations
+                    .map { it.packageName },
+            )
+            val aEntries =
+                fixture.apps.view.operations.filter {
+                    it.kind == AppsOperationKind.INSTALL && it.packageName == "a.pkg"
+                }
+            assertEquals(1, aEntries.size)
+            assertEquals(AppsStage.CONFIRMED, aEntries.single().stage)
+            val bEntries =
                 fixture.apps.view.operations.filter {
                     it.kind == AppsOperationKind.INSTALL && it.packageName == "b.pkg"
                 }
-            assertEquals(listOf(AppsStage.DOWNLOAD_STARTED), other.map { it.stage })
+            assertEquals(listOf(AppsStage.DOWNLOAD_STARTED), bEntries.map { it.stage })
         }
 
     @Test
@@ -732,18 +744,23 @@ class AppsServiceTest {
     fun initialDirectoryOnlineDoesNotRevokeQueuedWake() =
         runTest {
             val fixture = Fixture(this)
+            // Keep the wake write genuinely queued (unsettled) so an erroneous revoke on
+            // ModuleOnline would actually flip wakeHandle.revoked.
+            fixture.commandWriter.autoOutcome = null
             fixture.connected(pageActive = true)
             runCurrent()
             val wakeHandle = fixture.commandWriter.handles.single()
             assertTrue(!wakeHandle.revoked)
 
             // The module was already known from the initial directory: its online
-            // event lands right after the wake was queued in the same flow.
+            // event lands while the wake write is still queued.
             fixture.online()
             runCurrent()
 
             assertTrue(!wakeHandle.revoked, "queued wake write must survive the directory replay")
             assertEquals(1, fixture.moduleWriter.count(RpmCodec.SYSTEM_REQUEST))
+            wakeHandle.completeWritten()
+            runCurrent()
         }
 
     @Test
@@ -922,7 +939,7 @@ class AppsServiceTest {
     // ------------------------------------------------------------------ close
 
     @Test
-    fun closeWithoutUnsettledWorkReportsClosed() =
+    fun closeRevokesUnsettledOperationsAndRejectsFurtherActions() =
         runTest {
             val fixture = Fixture(this)
             fixture.readyWith(emptyList())

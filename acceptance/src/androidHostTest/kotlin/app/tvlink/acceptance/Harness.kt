@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -208,7 +209,8 @@ class FakeHost(
     private fun handleIdcSession(socket: Socket) {
         if (!idcAvailable) return
         val reader = WireFrameReader(socket.getInputStream())
-        reader.readFrame() ?: return
+        val login = reader.readFrame() ?: return
+        if (login.packetId != ID_LOGIN_REQ) return
         idcLoginGate?.await()
         val output = socket.getOutputStream()
         currentIdcOutput = output
@@ -227,7 +229,7 @@ class FakeHost(
             )
         }
         while (true) {
-            val frame = reader.readFrame() ?: break
+            val frame = reader.readFrame()?.takeIf { it.key == ACCEPTANCE_CONN_KEY } ?: break
             if (frame.packetId == ID_HEARTBEAT) {
                 writeIdcFrame(output, wireFrame(ID_HEARTBEAT, frame.key, frame.body))
             } else {
@@ -651,6 +653,16 @@ class FakeHost(
                 record(TvMessage.CastRequest(request.target))
                 return
             }
+            if (request.target.substringBefore('?') == "/rate") {
+                val rateValue = request.target.substringAfter("value=", "")
+                if (rateValue.toIntOrNull() == null) {
+                    output.write(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.ISO_8859_1),
+                    )
+                    output.flush()
+                    return
+                }
+            }
             val body = castResponseBody(request).toByteArray(Charsets.UTF_8)
             output.write(
                 "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray(Charsets.ISO_8859_1) + body,
@@ -771,16 +783,19 @@ class FakeHost(
     private fun handleIbSession(socket: Socket) {
         if (!ibAvailable) return
         val reader = IbWireReader(socket.getInputStream())
-        val firstFrame = reader.readFrame() ?: return
+        val firstFrame = reader.readFrame(expectedSid = 0) ?: return
         val isHelloRequest = firstFrame.type == IB_REQ_HELLO
-        if (isHelloRequest) {
-            socket.getOutputStream().write(helloResponseFrame())
-            socket.getOutputStream().flush()
-        } else {
-            recordIbFrame(firstFrame)
-        }
+        val sessionSid =
+            if (isHelloRequest) {
+                socket.getOutputStream().write(helloResponseFrame())
+                socket.getOutputStream().flush()
+                ACCEPTANCE_IB_SID
+            } else {
+                recordIbFrame(firstFrame)
+                0
+            }
         while (true) {
-            val frame = reader.readFrame() ?: break
+            val frame = reader.readFrame(expectedSid = sessionSid) ?: break
             recordIbFrame(frame)
         }
     }
@@ -855,8 +870,7 @@ class FakeHost(
     }
 
     private fun jsonString(value: String): String {
-        // Escape non-ASCII as \uXXXX: cast HTTP bodies are read as ISO-8859-1 by the
-        // product, so raw UTF-8 names would mojibake in /server-info display_name.
+        // Send raw UTF-8 like a real YunOS TV; only escape JSON syntax and ASCII control chars.
         val escaped = StringBuilder()
         for (char in value) {
             when (char) {
@@ -868,8 +882,20 @@ class FakeHost(
                     escaped.append("\\\"")
                 }
 
+                '\n' -> {
+                    escaped.append("\\n")
+                }
+
+                '\r' -> {
+                    escaped.append("\\r")
+                }
+
+                '\t' -> {
+                    escaped.append("\\t")
+                }
+
                 else -> {
-                    if (char.code < 0x20 || char.code > 0x7E) {
+                    if (char.code < 0x20) {
                         escaped.append("\\u%04x".format(java.util.Locale.ROOT, char.code))
                     } else {
                         escaped.append(char)
@@ -980,7 +1006,11 @@ class TestEnvironment(
     /** When true, history saves fail: drives the S15 error-priority path through the app. */
     var failHistorySaves: Boolean = false
 
+    /** Optional gate holding [LanDiscoveryInput] open before `onFinished` so mid-scan cancellation is testable. */
+    var discoveryFinishGate: CompletableDeferred<Unit>? = null
+
     override fun close() {
+        discoveryFinishGate?.complete(Unit)
         lan.closeServers()
         root.toFile().deleteRecursively()
     }
@@ -996,7 +1026,8 @@ fun TestEnvironment.platformServices(historyStorageOverride: HistoryStorage? = n
     val historyDelegate = FileHistoryStorage(historyFile())
     return object : PlatformServices {
         override val clock: MonotonicClock = environment.clock
-        override val discoveryInput = LanDiscoveryInput(environment.lan, environment.dispatcher)
+        override val discoveryInput =
+            LanDiscoveryInput(environment.lan, environment.dispatcher) { environment.discoveryFinishGate }
         override val wifiObservations = environment.network.events
         override val dispatcher = environment.dispatcher
         override val historyStorage: HistoryStorage =
@@ -1326,12 +1357,15 @@ private fun ibWireFrame(
     return frame.array()
 }
 
+private const val ID_LOGIN_REQ = 10_000
+private const val ACCEPTANCE_IB_SID = -310
+
 private class IbWireReader(
     input: java.io.InputStream,
 ) {
     private val source = java.io.DataInputStream(input)
 
-    fun readFrame(): IbWireFrame? =
+    fun readFrame(expectedSid: Int): IbWireFrame? =
         try {
             val header = ByteArray(IB_HEADER_BYTES)
             source.readFully(header)
@@ -1339,7 +1373,10 @@ private class IbWireReader(
             if (head.int != IB_MAGIC) return null
             val size = head.int
             val type = head.int
+            val reserve = head.int
+            val checkSum = head.int
             if (size !in 0..1024 * 1024) return null
+            if (checkSum != ((size + reserve) xor expectedSid)) return null
             val body = ByteArray(size)
             if (body.isNotEmpty()) source.readFully(body)
             IbWireFrame(type = type, body = body)

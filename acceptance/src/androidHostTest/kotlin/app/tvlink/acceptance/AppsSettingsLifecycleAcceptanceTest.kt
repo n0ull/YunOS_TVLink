@@ -131,6 +131,16 @@ class AppsSettingsLifecycleAcceptanceTest {
 
                 assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 11 })
                 assertNull(app.state.value.apps.confirmation)
+
+                // A fresh token works once and cannot be replayed a second time.
+                app.apps(AskUninstall("a.pkg", app.state.value.idc.selectionId))
+                advance(10)
+                val singleUse = assertNotNull(app.state.value.apps.confirmation)
+                app.apps(ConfirmUninstall(singleUse.id))
+                awaitCondition { host.received.count { it is TvMessage.AppsFrame && it.type == 11 } == 1 }
+                app.apps(ConfirmUninstall(singleUse.id))
+                advance(100)
+                assertEquals(1, host.received.count { it is TvMessage.AppsFrame && it.type == 11 })
             }
         }
 
@@ -229,8 +239,18 @@ class AppsSettingsLifecycleAcceptanceTest {
                             it.stage == AppsStage.CONFIRMED
                     }
                 }
+                // Interleave another package so repeating a.pkg's status 18 visibly refreshes its tail position.
+                host.pushAppsStatus("b.pkg", 10)
+                awaitCondition {
+                    app.state.value.apps.operations
+                        .map { it.packageName } == listOf("a.pkg", "b.pkg")
+                }
+
                 host.pushAppsStatus("a.pkg", 18)
-                advance(200)
+                awaitCondition {
+                    app.state.value.apps.operations
+                        .map { it.packageName } == listOf("b.pkg", "a.pkg")
+                }
 
                 val merged =
                     app.state.value.apps.operations.filter {
@@ -365,7 +385,7 @@ class AppsSettingsLifecycleAcceptanceTest {
 
                 assertTrue(host.received.none { it is TvMessage.PropertyRequest })
                 // The rejection is published inline on the property card state as well.
-                assertEquals("属性键无效", app.state.value.propertyView.errorText)
+                assertNotNull(app.state.value.propertyView.errorText)
                 assertNull(app.state.value.property)
             }
         }

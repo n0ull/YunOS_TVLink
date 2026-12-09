@@ -16,7 +16,6 @@ import app.tvlink.app.Tab
 import app.tvlink.app.createApp
 import app.tvlink.app.historyFailureMessage
 import java.nio.file.Files
-import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -31,16 +30,12 @@ import kotlinx.coroutines.test.runTest
 
 class HistoryAcceptanceTest {
     @Test
-    fun `S3 upgrading ignores both old history sources and leaves their data intact`() =
+    fun `S3 upgrading ignores schema 1 history file and leaves it untouched until overwritten`() =
         runTest {
             TestEnvironment(this).use { env ->
-                val preferences = env.writeOldPreferences("127.0.0.2")
                 val oldFile = "schema=1\nip=127.0.0.1\nname=Old TV\n"
                 Files.writeString(env.historyFile(), oldFile)
                 val oldTv = env.lan.addHost("127.0.0.1", "Old TV")
-                val preferenceTv = env.lan.addHost("127.0.0.2", "Preference TV")
-                assertEquals(LegacyRead.Found("127.0.0.1"), readAsLegacy(env, preferences))
-                val originalPreferences = Files.readString(preferences)
 
                 val upgraded = createApp(env.platformServices())
                 try {
@@ -52,41 +47,17 @@ class HistoryAcceptanceTest {
                     assertEquals(ChannelPhase.IDLE, upgraded.state.value.ib.phase)
                     assertEquals(oldFile, Files.readString(env.historyFile()))
                     assertTrue(oldTv.received.isEmpty())
-                    assertTrue(preferenceTv.received.isEmpty())
                 } finally {
                     assertTrue(upgraded.close().closed)
                 }
                 assertEquals(oldFile, Files.readString(env.historyFile()))
-                assertEquals(originalPreferences, Files.readString(preferences))
             }
         }
 
     @Test
-    fun `S3 startup with only the old preference does not import it`() =
-        runTest {
-            withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("127.0.0.1", "Preference TV")
-                val preferences = env.writeOldPreferences(host.ip)
-                assertEquals(LegacyRead.Found(host.ip), readAsLegacy(env, preferences))
-
-                app.start()
-                runCurrent()
-
-                assertNull(app.state.value.history)
-                assertEquals(DevicePicker, app.state.value.screen)
-                assertEquals(ChannelPhase.IDLE, app.state.value.idc.phase)
-                assertEquals(ChannelPhase.IDLE, app.state.value.ib.phase)
-                assertTrue(host.received.isEmpty())
-                assertFalse(Files.exists(env.historyFile()))
-            }
-        }
-
-    @Test
-    fun `S3 first save and forget both keep the old reader from falling back`() =
+    fun `S3 first save writes schema 2 and forget persists an empty schema 2 record`() =
         runTest {
             TestEnvironment(this).use { env ->
-                val preferences = env.writeOldPreferences("127.0.0.2")
-                val originalPreferences = Files.readString(preferences)
                 Files.writeString(env.historyFile(), "schema=1\nip=127.0.0.2\n")
                 val host = env.lan.addHost("127.0.0.1", "New TV")
                 val oldTv = env.lan.addHost("127.0.0.2", "Old TV")
@@ -94,12 +65,11 @@ class HistoryAcceptanceTest {
                 try {
                     app.start()
                     runCurrent()
-                    assertEquals(LegacyRead.Found(oldTv.ip), readAsLegacy(env, preferences))
+                    assertNull(app.state.value.history)
 
                     app.connect(host.ip)
                     awaitCondition { env.readHistory().getProperty("ip") == host.ip }
                     assertEquals("2", env.readHistory().getProperty("schema"))
-                    assertEquals(LegacyRead.Unsupported, readAsLegacy(env, preferences))
 
                     app.openMore(MorePage.SETTINGS)
                     val shownHistory = app.state.value.history
@@ -113,8 +83,6 @@ class HistoryAcceptanceTest {
                     assertTrue(app.close().closed)
                 }
                 assertTrue(Files.isRegularFile(env.historyFile()))
-                assertEquals(LegacyRead.Unsupported, readAsLegacy(env, preferences))
-                assertEquals(originalPreferences, Files.readString(preferences))
 
                 val attempts = host.received.size
                 val restarted = createApp(env.platformServices())
@@ -370,36 +338,4 @@ class HistoryAcceptanceTest {
                 }
             }
         }
-}
-
-private sealed interface LegacyRead {
-    data class Found(
-        val ip: String,
-    ) : LegacyRead
-
-    data object Unsupported : LegacyRead
-}
-
-private fun TestEnvironment.writeOldPreferences(ip: String): Path {
-    val directory = Files.createDirectories(filesDir.resolveSibling("shared_prefs"))
-    val path = directory.resolve("device-history.xml")
-    return Files.writeString(path, """<map><string name="last.ip">$ip</string></map>""")
-}
-
-private fun readAsLegacy(
-    env: TestEnvironment,
-    preferences: Path,
-): LegacyRead {
-    // The old reader checks schema 1 whenever the file exists. Only absence can reach preferences.
-    if (Files.notExists(env.historyFile())) {
-        val xml = Files.readString(preferences)
-        val savedIp = xml.substringAfter("""<string name="last.ip">""").substringBefore("</string>")
-        return LegacyRead.Found(savedIp)
-    }
-    val properties = env.readHistory()
-    return if (properties.getProperty("schema") == "1") {
-        LegacyRead.Found(properties.getProperty("ip"))
-    } else {
-        LegacyRead.Unsupported
-    }
 }

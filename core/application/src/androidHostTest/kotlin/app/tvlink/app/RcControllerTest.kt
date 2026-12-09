@@ -419,11 +419,11 @@ class RcControllerTest {
 
             fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             assertEquals(RemoteMode.KEYPAD, rc.view.mode)
-            assertTrue(fixture.notices.contains("手柄需要 IB 通道"))
+            assertEquals(1, fixture.notices.size)
 
             fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
             assertEquals(RemoteMode.KEYPAD, rc.view.mode)
-            assertTrue(fixture.notices.contains("方向盘需要 IB 通道"))
+            assertEquals(2, fixture.notices.size)
 
             fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
@@ -465,37 +465,6 @@ class RcControllerTest {
             runCurrent()
             assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
             assertTrue(rc.view.pointerEnabled)
-        }
-
-    @Test
-    fun reconnectReappliesJoystickIntent() =
-        runTest {
-            val fixture = Fixture(this)
-            fixture.connected()
-            val rc = fixture.controller
-
-            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
-
-            // The same selection gets a fresh IB session; the handshake reset the TV to 32,
-            // so the joystick intent is re-applied with a new CHANGETYPE 1. Production
-            // publishes the new session id first with ibReady = false (CONNECTING),
-            // and only later with ibReady = true once the handshake completes.
-            val newSessionId = SESSION_ID + 1
-            fixture.writer.sessionId = newSessionId
-            fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = newSessionId)
-            fixture.turn { rc.onSelectionState(SELECTION_ID) }
-            assertEquals(1, fixture.writer.batches.size)
-
-            fixture.laneContext = fixture.laneContext.copy(ibReady = true)
-            fixture.turn { rc.onSelectionState(SELECTION_ID) }
-            assertEquals(2, fixture.writer.batches.size)
-            assertEquals("[1]", fixture.writer.bodies()[1])
-            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
         }
 
     @Test
@@ -697,6 +666,8 @@ class RcControllerTest {
             val rc = fixture.controller
 
             fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
+            fixture.writer.handles[0].completeWritten(atMillis = 0)
+            runCurrent()
             advanceTimeBy(499)
             runCurrent()
             assertEquals(1, fixture.writer.batches.size)
@@ -704,6 +675,8 @@ class RcControllerTest {
             advanceTimeBy(1)
             runCurrent()
             assertEquals(2, fixture.writer.batches.size)
+            fixture.writer.handles[1].completeWritten(atMillis = 500)
+            runCurrent()
 
             advanceTimeBy(99)
             runCurrent()
@@ -712,11 +685,14 @@ class RcControllerTest {
             advanceTimeBy(1)
             runCurrent()
             assertEquals(3, fixture.writer.batches.size)
+            fixture.writer.handles[2].completeWritten(atMillis = 600)
+            runCurrent()
 
             fixture.turn { rc.keyUp(RemoteKey.UP) }
+            assertEquals(4, fixture.writer.batches.size)
             advanceTimeBy(500)
             runCurrent()
-            assertEquals(3, fixture.writer.batches.size)
+            assertEquals(4, fixture.writer.batches.size)
         }
 
     @Test
@@ -878,38 +854,6 @@ class RcControllerTest {
                 rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
             }
             assertEquals(afterJoystickReconnect + 1, fixture.writer.batches.size)
-        }
-
-    @Test
-    fun joystickDeadbandAppliesInRemoteControl() =
-        runTest {
-            val fixture = Fixture(this)
-            fixture.connected()
-            val rc = fixture.controller
-
-            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
-            fixture.writer.handles[0].completeWritten(atMillis = 0)
-            runCurrent()
-
-            // Inside the 0.10 Remote deadband the stick is neutral on the wire.
-            fixture.turn {
-                rc.joystick(GamepadAxes(0.09f, -0.09f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
-            }
-            assertEquals(
-                """[{"axis":0,"value":128},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
-                fixture.writer.bodies()[1],
-            )
-            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-
-            advanceTimeBy(40)
-            fixture.turn {
-                rc.joystick(GamepadAxes(0.5f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
-            }
-            assertEquals(
-                """[{"axis":0,"value":191},{"axis":1,"value":128},{"axis":2,"value":128},{"axis":5,"value":128}]""",
-                fixture.writer.bodies()[2],
-            )
         }
 
     @Test

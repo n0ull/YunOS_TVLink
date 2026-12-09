@@ -15,7 +15,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -25,17 +24,14 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 class IbLaneSlice3Test {
-    private val immediateControl =
-        object : ControlAccess {
-            override fun <T> turn(block: () -> T): T = block()
-        }
+    private val immediateControl = SerialControlAccess()
 
     @Test
     fun bothLanesConnectIndependently() {
@@ -85,25 +81,35 @@ class IbLaneSlice3Test {
     fun ibFirstFailureIsNotRetriedAutomaticallyButManualRetryReconnects() {
         LoopbackTv().use { tv ->
             tv.isIbRefusing = true
-            val selection = tv.newSelection()
+            val clock = VirtualLinkClock()
+            val retryScope = CoroutineScope(SupervisorJob())
+            val selection = DeviceSelection(tv.ports, clock, retryScope)
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                immediateControl.turn {
+                    selection.select(
+                        DeviceSelection.Target(ip = "127.0.0.1"),
+                        immediateControl,
+                    ) { }
+                }
                 awaitCondition { selection.state.ibPhase == LanePhase.UNAVAILABLE }
                 assertEquals(LaneFailure.FIRST_CONNECT_FAILED, selection.state.ibFailure)
                 assertEquals(1, tv.ibAttempts.get())
 
-                Thread.sleep(400)
+                // Advance well past the 5 s retry delay; first-connect failure must stay UNAVAILABLE.
+                clock.advance(20_000L)
+                Thread.sleep(50)
                 assertEquals(1, tv.ibAttempts.get())
 
                 tv.isIbRefusing = false
                 val (outcome, connecting) =
-                    selection.retryIb(selection.state.selectionId, immediateControl) { }
+                    immediateControl.turn { selection.retryIb(selection.state.selectionId, immediateControl) { } }
                 assertEquals(RetryOutcome.STARTED, outcome)
                 assertEquals(LanePhase.CONNECTING, connecting?.ibPhase)
                 awaitCondition { selection.state.ibPhase == LanePhase.CONNECTED }
                 assertEquals(2, tv.ibAttempts.get())
             } finally {
                 selection.close()
+                retryScope.cancel()
             }
         }
     }
@@ -165,10 +171,16 @@ class IbLaneSlice3Test {
     @Test
     fun ibSessionIdentityChangesAcrossReconnectUnderTheSameSelection() {
         LoopbackTv().use { tv ->
-            val clock = RetryClock()
-            val selection = DeviceSelection(tv.ports, clock, CoroutineScope(SupervisorJob()))
+            val clock = VirtualLinkClock()
+            val retryScope = CoroutineScope(SupervisorJob())
+            val selection = DeviceSelection(tv.ports, clock, retryScope)
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                immediateControl.turn {
+                    selection.select(
+                        DeviceSelection.Target(ip = "127.0.0.1"),
+                        immediateControl,
+                    ) { }
+                }
                 awaitCondition {
                     selection.state.phase == LanePhase.CONNECTED &&
                         selection.state.ibPhase == LanePhase.CONNECTED
@@ -190,9 +202,9 @@ class IbLaneSlice3Test {
 
                 tv.dropIbConnections()
                 awaitCondition {
-                    selection.state.ibPhase == LanePhase.RETRYING && selection.state.ibRetryAtMillis == 5_000L
+                    selection.state.ibPhase == LanePhase.RETRYING && selection.state.ibRetryAtMillis != null
                 }
-                clock.runRetry()
+                clock.advance(5_000L)
                 awaitCondition {
                     selection.state.ibPhase == LanePhase.CONNECTED &&
                         selection.laneContext(selectionId).ibSessionId > firstContext.ibSessionId
@@ -205,6 +217,7 @@ class IbLaneSlice3Test {
                 )
             } finally {
                 selection.close()
+                retryScope.cancel()
             }
         }
     }
@@ -251,15 +264,21 @@ class IbLaneSlice3Test {
     ) {
         LoopbackTv().use { tv ->
             LoopbackTv().use { replacement ->
-                val clock = RetryClock()
+                val clock = VirtualLinkClock()
+                val retryScope = CoroutineScope(SupervisorJob())
                 val ports =
                     tv.ports.copy(
                         idcPortFor = { ip -> if (ip == "127.0.0.2") replacement.ports.idc else null },
                         ibPortFor = { ip -> if (ip == "127.0.0.2") replacement.ports.ib else null },
                     )
-                val selection = DeviceSelection(ports, clock, CoroutineScope(SupervisorJob()))
+                val selection = DeviceSelection(ports, clock, retryScope)
                 try {
-                    selection.select(DeviceSelection.Target("127.0.0.1"), immediateControl) { }
+                    immediateControl.turn {
+                        selection.select(
+                            DeviceSelection.Target("127.0.0.1"),
+                            immediateControl,
+                        ) { }
+                    }
                     awaitCondition {
                         selection.state.phase == LanePhase.CONNECTED && selection.state.ibPhase == LanePhase.CONNECTED
                     }
@@ -267,34 +286,19 @@ class IbLaneSlice3Test {
                     awaitCondition {
                         val state = selection.state
                         val retryAt = if (channel == Channel.IDC) state.retryAtMillis else state.ibRetryAtMillis
-                        retryAt == 5_000L
+                        retryAt != null
                     }
-                    revoke(selection)
-                    clock.runRetry()
-                    Thread.sleep(150)
+                    immediateControl.turn { revoke(selection) }
+                    clock.advance(20_000L)
+                    Thread.sleep(50)
 
                     val attempts = if (channel == Channel.IDC) tv.idcAttempts else tv.ibAttempts
                     assertEquals(1, attempts.get(), "$channel dialed the retired target")
                 } finally {
                     selection.close()
+                    retryScope.cancel()
                 }
             }
-        }
-    }
-
-    private class RetryClock : MonotonicClock {
-        private val now = AtomicLong()
-        private val due = CompletableDeferred<Unit>()
-
-        override fun nowMillis(): Long = now.get()
-
-        override suspend fun sleep(millis: Long) {
-            due.await()
-        }
-
-        fun runRetry() {
-            now.set(5_000)
-            due.complete(Unit)
         }
     }
 

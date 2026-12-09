@@ -10,24 +10,20 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 // Picks are exercised on a real Default pool so cancellation races stay real.
 @Suppress("InjectDispatcher")
 class AndroidMediaPickerTest {
-    private fun awaitPending(
+    private suspend fun awaitPending(
         picks: PendingMediaPicks,
         requestId: Long,
-    ): PendingMediaPicks.PendingPick {
-        val deadline = System.nanoTime() + 5_000_000_000L
-        while (true) {
-            val current = picks.pendingPick.value
-            if (current != null && current.requestId == requestId) return current
-            check(System.nanoTime() < deadline) { "pick $requestId never became pending" }
-            Thread.sleep(5)
+    ): PendingMediaPicks.PendingPick =
+        withTimeout(5_000) {
+            checkNotNull(picks.pendingPick.first { it != null && it.requestId == requestId })
         }
-    }
 
     @Test
     fun aStaleResultIsDroppedAndNeverCompletesTheNextPick() =

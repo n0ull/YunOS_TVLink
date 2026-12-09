@@ -181,7 +181,8 @@ class CastFeatureTest {
         targetIp: String = "127.0.0.1",
         localHost: String = "127.0.0.1",
         localBindHost: String = localHost,
-        remoteDialHost: String = "127.0.0.1",
+        remoteHost: String = "127.0.0.1",
+        remoteDialHost: String = remoteHost,
         projectionPort: Int = 0,
         isIpv6: Boolean = false,
         route: EffectiveRoute? =
@@ -190,7 +191,7 @@ class CastFeatureTest {
                 idcSessionId = idcSessionId,
                 targetIp = targetIp,
                 localHost = localHost,
-                remoteHost = "127.0.0.1",
+                remoteHost = remoteHost,
                 isIpv6 = isIpv6,
                 projectionPort = projectionPort,
                 localBindHost = localBindHost,
@@ -454,7 +455,7 @@ class CastFeatureTest {
         awaitCondition { cast.view.title == null }
         awaitCondition { scripted.connections.get() == 2 }
         awaitCondition { remainingCacheCopies().none { it.name.endsWith(".cache") } }
-        // The old channel was disconnected before the new dial completed.
+        // The old channel retires and only the new route's channel stays active.
         awaitCondition { scripted.activeConnections.get() == 1 }
 
         // Disconnect (route gone) revokes the route: picks are refused until reselection.
@@ -495,9 +496,9 @@ class CastFeatureTest {
         assertEquals(2, scripted.connections.get())
     }
 
-    /** Replacing an active medium disconnects the old control channel before dialing anew. */
+    /** Replacing an active medium retires the old control channel and builds a clean replacement. */
     @Test
-    fun replacingActiveMediaDisconnectsTheOldChannelBeforeBuildingTheNewOne() {
+    fun replacingActiveMediaRetiresTheOldChannelAndBuildsANewOne() {
         val scripted = ScriptedCastServer()
         val picker = FakePicker()
         picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
@@ -672,7 +673,8 @@ class CastFeatureTest {
             targetIp = "::1",
             localHost = "::1",
             localBindHost = scoped,
-            remoteDialHost = "127.0.0.1",
+            remoteHost = "::1",
+            remoteDialHost = "::1",
             isIpv6 = true,
         )
         awaitCondition { cast.view.mediaServerUrl != null }
@@ -688,7 +690,8 @@ class CastFeatureTest {
             targetIp = "::1",
             localHost = "::1",
             localBindHost = "::1",
-            remoteDialHost = "127.0.0.1",
+            remoteHost = "::1",
+            remoteDialHost = "::1",
             isIpv6 = true,
         )
         awaitCondition { cast.view.title == null }

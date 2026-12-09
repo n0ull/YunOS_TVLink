@@ -10,29 +10,36 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
 class IdcLaneSlice2Test {
-    private val immediateControl =
-        object : ControlAccess {
-            override fun <T> turn(block: () -> T): T = block()
-        }
+    private val serialControl = SerialControlAccess()
 
     @Test
     fun firstConnectFailureSettlesAndIsNotRetriedAutomatically() {
         SwitchableTv(Mode.CLOSE_IMMEDIATELY).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val clock = VirtualLinkClock()
+            val retryScope = CoroutineScope(SupervisorJob())
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()), clock, retryScope)
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                serialControl.turn {
+                    selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { }
+                }
                 awaitCondition { selection.state.phase == LanePhase.UNAVAILABLE }
                 assertEquals(LaneFailure.FIRST_CONNECT_FAILED, selection.state.failure)
                 assertEquals(1, tv.attempts.get())
 
-                Thread.sleep(400)
+                // Advance well past the 5 s first-retry delay; no automatic retry may fire.
+                clock.advance(20_000L)
+                Thread.sleep(50)
 
                 assertEquals(1, tv.attempts.get())
                 assertEquals(LanePhase.UNAVAILABLE, selection.state.phase)
             } finally {
                 selection.close()
+                retryScope.cancel()
             }
         }
     }
@@ -40,19 +47,20 @@ class IdcLaneSlice2Test {
     @Test
     fun retryChecksTheSelectionIdBeforeDialing() {
         SwitchableTv(Mode.CLOSE_IMMEDIATELY).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                serialControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { } }
                 awaitCondition { selection.state.phase == LanePhase.UNAVAILABLE }
                 val selectionId = selection.state.selectionId
 
-                val (staleOutcome, _) = selection.retry(selectionId + 1, immediateControl) { }
+                val (staleOutcome, _) =
+                    serialControl.turn { selection.retry(selectionId + 1, serialControl) { } }
                 assertEquals(RetryOutcome.STALE, staleOutcome)
-                Thread.sleep(200)
                 assertEquals(1, tv.attempts.get())
 
                 tv.mode = Mode.LOGIN
-                val (outcome, connecting) = selection.retry(selectionId, immediateControl) { }
+                val (outcome, connecting) =
+                    serialControl.turn { selection.retry(selectionId, serialControl) { } }
                 assertEquals(RetryOutcome.STARTED, outcome)
                 assertEquals(LanePhase.CONNECTING, connecting?.phase)
                 awaitCondition { selection.state.phase == LanePhase.CONNECTED }
@@ -66,16 +74,16 @@ class IdcLaneSlice2Test {
     @Test
     fun retryWhileConnectingIsBusyAndDisconnectMakesItStale() {
         SwitchableTv(Mode.DELAYED_LOGIN).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                serialControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { } }
                 val selectionId = selection.state.selectionId
 
-                val (outcome, _) = selection.retry(selectionId, immediateControl) { }
+                val (outcome, _) = serialControl.turn { selection.retry(selectionId, serialControl) { } }
                 assertEquals(RetryOutcome.BUSY, outcome)
 
-                selection.disconnect()
-                val (afterDisconnect, _) = selection.retry(selectionId, immediateControl) { }
+                serialControl.turn { selection.disconnect() }
+                val (afterDisconnect, _) = serialControl.turn { selection.retry(selectionId, serialControl) { } }
                 assertEquals(RetryOutcome.STALE, afterDisconnect)
             } finally {
                 selection.close()
@@ -86,9 +94,9 @@ class IdcLaneSlice2Test {
     @Test
     fun establishedSessionDropWaitsForRetryAndManualRetryReconnects() {
         SwitchableTv(Mode.LOGIN).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             try {
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                serialControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { } }
                 awaitCondition { selection.state.phase == LanePhase.CONNECTED }
                 val selectionId = selection.state.selectionId
 
@@ -97,7 +105,7 @@ class IdcLaneSlice2Test {
                 assertEquals(null, selection.state.failure)
                 assertTrue(selection.state.retryAtMillis != null)
 
-                val (outcome, _) = selection.retry(selectionId, immediateControl) { }
+                val (outcome, _) = serialControl.turn { selection.retry(selectionId, serialControl) { } }
                 assertEquals(RetryOutcome.STARTED, outcome)
                 awaitCondition { selection.state.phase == LanePhase.CONNECTED }
                 assertEquals(null, selection.state.retryAtMillis)
@@ -110,20 +118,36 @@ class IdcLaneSlice2Test {
     @Test
     fun rapidReselectionSupersedesEarlierAttempts() {
         DelayedLoginTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             val published = mutableListOf<DeviceSelection.State>()
             try {
                 val onChange: (DeviceSelection.State) -> Unit = { state ->
                     synchronized(published) { published += state }
                 }
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl, onChange)
-                selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl, onChange)
-                val latest = selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl, onChange)
+                serialControl.turn {
+                    selection.select(
+                        DeviceSelection.Target(ip = "127.0.0.1"),
+                        serialControl,
+                        onChange,
+                    )
+                }
+                awaitCondition { tv.acceptedCount.get() >= 1 }
+                serialControl.turn {
+                    selection.select(
+                        DeviceSelection.Target(ip = "127.0.0.1"),
+                        serialControl,
+                        onChange,
+                    )
+                }
+                val latest =
+                    serialControl.turn {
+                        selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl, onChange)
+                    }
 
                 awaitCondition {
                     synchronized(published) {
                         published.any { it.selectionId == latest.selectionId && it.phase == LanePhase.CONNECTED }
-                    }
+                    } && tv.settledCount.get() >= tv.acceptedCount.get() - 1
                 }
                 assertEquals(LanePhase.CONNECTED, selection.state.phase)
                 assertEquals(latest.selectionId, selection.state.selectionId)
@@ -228,6 +252,9 @@ class IdcLaneSlice2Test {
         private val serverSocket = ServerSocket(0)
         val port: Int = serverSocket.localPort
 
+        val acceptedCount = AtomicInteger()
+        val settledCount = AtomicInteger()
+
         private val thread =
             Thread({ serve() }, "slice2-delayed-tv").apply {
                 isDaemon = true
@@ -242,6 +269,7 @@ class IdcLaneSlice2Test {
                     } catch (_: Exception) {
                         return
                     }
+                acceptedCount.incrementAndGet()
                 Thread({ handle(socket) }, "slice2-delayed-session").apply {
                     isDaemon = true
                     start()
@@ -253,7 +281,7 @@ class IdcLaneSlice2Test {
             try {
                 val reader = IdcCodec.FrameReader(socket.getInputStream())
                 reader.readFrame() ?: return
-                Thread.sleep(600)
+                Thread.sleep(150)
                 socket.getOutputStream().write(loginFrame())
                 socket.getOutputStream().flush()
                 while (reader.readFrame() != null) {
@@ -262,6 +290,7 @@ class IdcLaneSlice2Test {
             } catch (_: Exception) {
                 // Client disconnect mid-test is an expected way for this loop to end.
             } finally {
+                settledCount.incrementAndGet()
                 runCatching { socket.close() }
             }
         }

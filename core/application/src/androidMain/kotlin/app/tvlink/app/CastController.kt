@@ -1,7 +1,7 @@
 package app.tvlink.app
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -241,9 +241,9 @@ internal class CastController(
 
     private fun runReader(created: Socket) {
         try {
-            val reader = BufferedReader(InputStreamReader(created.inputStream, Charsets.ISO_8859_1))
+            val input = BufferedInputStream(created.inputStream)
             while (isConnected) {
-                if (!readMessage(reader)) break
+                if (!readMessage(input)) break
             }
         } catch (_: Exception) {
             // Fall through to disconnect.
@@ -252,11 +252,11 @@ internal class CastController(
         }
     }
 
-    private fun readMessage(reader: BufferedReader): Boolean {
-        val startLine = readLine(reader) ?: return false
+    private fun readMessage(input: InputStream): Boolean {
+        val startLine = readLine(input) ?: return false
         if (startLine.isBlank()) return true
-        val rawLength = readContentLength(reader) ?: return false
-        val body = readBody(reader, rawLength.coerceAtMost(MAX_BODY_CHARS), rawLength) ?: return false
+        val rawLength = readContentLength(input) ?: return false
+        val body = readBody(input, rawLength.coerceAtMost(MAX_BODY_BYTES), rawLength) ?: return false
         when {
             startLine.startsWith("HTTP/1.1") -> {
                 val code = startLine.split(' ').getOrNull(1).orEmpty()
@@ -267,7 +267,7 @@ internal class CastController(
                 handleEvent(startLine)
             }
         }
-        return rawLength <= MAX_BODY_CHARS
+        return rawLength <= MAX_BODY_BYTES
     }
 
     private fun handleEvent(startLine: String) {
@@ -299,10 +299,10 @@ internal class CastController(
         }
     }
 
-    private fun readLine(reader: BufferedReader): String? {
+    private fun readLine(input: InputStream): String? {
         val line = StringBuilder()
         while (true) {
-            when (val next = reader.read()) {
+            when (val next = input.read()) {
                 -1 -> {
                     return null
                 }
@@ -312,21 +312,21 @@ internal class CastController(
                 }
 
                 '\r'.code -> {
-                    return if (reader.read() == '\n'.code) line.toString() else null
+                    return if (input.read() == '\n'.code) line.toString() else null
                 }
 
                 else -> {
-                    if (line.length >= MAX_LINE_CHARS) return null
+                    if (line.length >= MAX_LINE_BYTES) return null
                     line.append(next.toChar())
                 }
             }
         }
     }
 
-    private fun readContentLength(reader: BufferedReader): Int? {
+    private fun readContentLength(input: InputStream): Int? {
         var contentLength: Int? = null
         while (true) {
-            val line = readLine(reader) ?: return null
+            val line = readLine(input) ?: return null
             if (line.isEmpty()) return contentLength ?: 0
             val colon = line.indexOf(':')
             if (colon <= 0 || !line.substring(0, colon).trim().equals("Content-Length", ignoreCase = true)) continue
@@ -340,27 +340,27 @@ internal class CastController(
     }
 
     private fun readBody(
-        reader: BufferedReader,
+        input: InputStream,
         keep: Int,
         total: Int,
     ): String? {
-        val bodyChars = CharArray(keep)
+        val bodyBytes = ByteArray(keep)
         var read = 0
         while (read < keep) {
-            val count = reader.read(bodyChars, read, keep - read)
+            val count = input.read(bodyBytes, read, keep - read)
             if (count < 0) return null
             read += count
         }
         var left = total - keep
         if (left > 0) {
-            val discard = CharArray(DISCARD_CHUNK_CHARS)
+            val discard = ByteArray(DISCARD_CHUNK_BYTES)
             while (left > 0) {
-                val count = reader.read(discard, 0, minOf(discard.size, left))
+                val count = input.read(discard, 0, minOf(discard.size, left))
                 if (count < 0) return null
                 left -= count
             }
         }
-        return String(bodyChars, 0, read)
+        return String(bodyBytes, 0, read, Charsets.UTF_8)
     }
 
     private fun parseJson(body: String): JsonObject =
@@ -374,8 +374,8 @@ internal class CastController(
         val json = Json { isLenient = true }
         const val CONNECT_TIMEOUT_MS = 10_000
         const val RESPONSE_TIMEOUT_SECONDS = 10L
-        const val MAX_BODY_CHARS = 64 * 1024
-        const val MAX_LINE_CHARS = 8 * 1024
-        const val DISCARD_CHUNK_CHARS = 8 * 1024
+        const val MAX_BODY_BYTES = 64 * 1024
+        const val MAX_LINE_BYTES = 8 * 1024
+        const val DISCARD_CHUNK_BYTES = 8 * 1024
     }
 }

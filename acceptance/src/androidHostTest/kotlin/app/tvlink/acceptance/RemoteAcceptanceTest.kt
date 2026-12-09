@@ -95,6 +95,17 @@ class RemoteAcceptanceTest {
                 advance(100)
                 assertEquals(3, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
                 app.keyUp(RemoteKey.UP)
+                advance(300)
+                assertEquals(3, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
+
+                app.keyDown(RemoteKey.VOLUME_UP)
+                advance(499)
+                assertEquals(1, host.received.count { it == TvMessage.Key(Channel.IB, 115, true) })
+                advance(1)
+                assertEquals(2, host.received.count { it == TvMessage.Key(Channel.IB, 115, true) })
+                app.keyUp(RemoteKey.VOLUME_UP)
+                advance(300)
+                assertEquals(2, host.received.count { it == TvMessage.Key(Channel.IB, 115, true) })
 
                 app.keyDown(RemoteKey.OK)
                 advance(600)
@@ -156,8 +167,11 @@ class RemoteAcceptanceTest {
                 assertEquals(RemoteMode.TOUCHPAD, app.state.value.remote.mode)
                 assertFalse(app.state.value.remote.pointerEnabled)
                 app.touchpadMove(10, 10, app.state.value.remote.modeEpoch)
+                app.keyDown(RemoteKey.UP)
+                app.keyUp(RemoteKey.UP)
                 advance(100)
                 assertTrue(host.received.none { it is TvMessage.MouseMove })
+                assertTrue(host.received.any { it == TvMessage.Key(Channel.IDC, 19, null) })
             }
         }
 

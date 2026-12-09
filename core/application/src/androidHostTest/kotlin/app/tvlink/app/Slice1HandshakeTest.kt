@@ -63,16 +63,16 @@ class Slice1HandshakeTest {
     @Test
     fun `a handshake result arriving after disconnect is ignored`() =
         runBlocking {
-            LoopbackTv(responseDelayMs = 800).use { tv ->
+            LoopbackTv(responseDelayMs = 250).use { tv ->
                 val app = createApp(platformServices(tv.port))
                 try {
                     app.start()
                     app.connect("127.0.0.1")
-                    delay(150)
+                    tv.awaitLogin()
                     app.disconnect()
 
                     // Give the delayed login response time to reach the closed transport.
-                    delay(1_500)
+                    delay(450)
 
                     assertEquals(Screen.DevicePicker, app.state.value.screen)
                     assertEquals(ChannelPhase.IDLE, app.state.value.idc.phase)
@@ -167,22 +167,25 @@ class Slice1HandshakeTest {
     @Test
     fun `a restarted scan never revives the previous scan's cards`() =
         runTest {
+            val scanCallbacks = mutableListOf<(RawCandidate) -> Unit>()
             val discoveryInput =
-                ScriptedDiscoveryInput(
-                    listOf(
-                        RawCandidate(
-                            ip = "127.0.0.1",
-                            name = "TV",
-                            source = DiscoveredSource.SCAN,
-                        ),
-                    ),
-                )
+                object : DiscoveryInput {
+                    override fun start(
+                        onCandidate: (RawCandidate) -> Unit,
+                        onMdnsFailed: () -> Unit,
+                        onFinished: () -> Unit,
+                    ): DiscoveryHandle {
+                        scanCallbacks += onCandidate
+                        return DiscoveryHandle { }
+                    }
+                }
             val app =
                 createApp(
                     platformServices(
                         idcPort = 1,
                         discoveryInput = discoveryInput,
                         dispatcher = StandardTestDispatcher(testScheduler),
+                        clock = testClock(),
                     ),
                 )
             try {
@@ -190,20 +193,39 @@ class Slice1HandshakeTest {
                 runCurrent()
                 app.searchDevices()
                 runCurrent()
-                assertEquals(1, app.state.value.devices.size)
+                scanCallbacks[0](RawCandidate(ip = "192.168.1.10", name = "OldTV", source = DiscoveredSource.SCAN))
+                runCurrent()
+                assertEquals(
+                    listOf("192.168.1.10"),
+                    app.state.value.devices
+                        .map { it.ip },
+                )
+                val firstScanId =
+                    app.state.value.devices
+                        .single()
+                        .scanId
 
-                // The synchronous clear must be visible before the queued collector runs;
-                // after it runs, only the current scan's state may be published.
+                app.stopSearch()
                 app.searchDevices()
                 assertTrue(
                     app.state.value.devices
                         .isEmpty(),
                 )
-                app.stopSearch()
+                // A late candidate from scan 1 must be ignored once scan 2 is active.
+                scanCallbacks[0](RawCandidate(ip = "192.168.1.11", name = "StaleTV", source = DiscoveredSource.SCAN))
+                scanCallbacks[1](RawCandidate(ip = "192.168.1.20", name = "NewTV", source = DiscoveredSource.SCAN))
                 runCurrent()
 
-                assertEquals(false, app.state.value.searching)
-                assertEquals(1, app.state.value.devices.size)
+                assertEquals(
+                    listOf("192.168.1.20"),
+                    app.state.value.devices
+                        .map { it.ip },
+                )
+                assertTrue(
+                    app.state.value.devices
+                        .single()
+                        .scanId > firstScanId,
+                )
             } finally {
                 app.close()
             }
@@ -221,7 +243,7 @@ class Slice1HandshakeTest {
                         onFinished: () -> Unit,
                     ): DiscoveryHandle = DiscoveryHandle { stopped = true }
                 }
-            val app = createApp(platformServices(1, input, StandardTestDispatcher(testScheduler)))
+            val app = createApp(platformServices(1, input, StandardTestDispatcher(testScheduler), testClock()))
             app.start()
             runCurrent()
             app.searchDevices()
@@ -231,6 +253,15 @@ class Slice1HandshakeTest {
             assertTrue(stopped)
         }
 
+    private fun TestScope.testClock(): MonotonicClock =
+        object : MonotonicClock {
+            override fun nowMillis(): Long = testScheduler.currentTime
+
+            override suspend fun sleep(millis: Long) {
+                if (millis > 0) delay(millis)
+            }
+        }
+
     private fun platformServices(
         idcPort: Int,
         discoveryInput: DiscoveryInput = EmptyDiscoveryInput,
@@ -238,12 +269,13 @@ class Slice1HandshakeTest {
         clock: MonotonicClock = SystemMonotonicClock,
     ): PlatformServices =
         object : PlatformServices {
+            private val closedPort = ServerSocket(0).use { it.localPort }
             override val clock = clock
             override val discoveryInput: DiscoveryInput = discoveryInput
             override val wifiObservations = emptyFlow<WifiObservation>()
             override val dispatcher: CoroutineDispatcher = dispatcher
             override val historyStorage: HistoryStorage = MemoryHistoryStorage()
-            override val ports = ConnectionPorts(idc = idcPort)
+            override val ports = ConnectionPorts(idc = idcPort, ib = closedPort, castPort = closedPort)
         }
 
     private object EmptyDiscoveryInput : DiscoveryInput {

@@ -159,18 +159,18 @@ class WifiIdentityTrackerTest {
             ),
         )
         val probedWith = mutableListOf<Pair<String, Int>>()
-        val probed = java.util.concurrent.CountDownLatch(1)
+        val finished = java.util.concurrent.CountDownLatch(1)
         val discovery =
             productionDiscoveryInput(tracker, ConnectionPorts(idcDetect = 1, ib = 1)).apply {
+                mdnsDiscoverer = { _, _, _ -> }
                 probeHostsProvider = { address, prefix ->
                     synchronized(probedWith) { probedWith += address.hostAddress to prefix }
-                    probed.countDown()
                     emptyList()
                 }
             }
 
-        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { })
-        assertTrue(probed.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { finished.countDown() })
+        assertTrue(finished.await(3, java.util.concurrent.TimeUnit.SECONDS))
         handle.stop()
 
         val observed = synchronized(probedWith) { probedWith.toList() }
@@ -180,21 +180,30 @@ class WifiIdentityTrackerTest {
     @Test
     fun productionDiscoveryWithoutAKnownPrefixSkipsTheSubnetSweep() {
         val tracker = WifiIdentityTracker()
+        tracker.onObservation(
+            available(
+                "wifi-a",
+                WifiIdentity(address = "10.0.0.1", prefixLength = null),
+            ),
+        )
         val probedWith = mutableListOf<Pair<String?, Int>>()
+        val finished = java.util.concurrent.CountDownLatch(1)
         val discovery =
             productionDiscoveryInput(tracker, ConnectionPorts(idcDetect = 1, ib = 1)).apply {
+                mdnsDiscoverer = { _, _, _ -> }
                 probeHostsProvider = { address, prefix ->
                     synchronized(probedWith) { probedWith += address.hostAddress to prefix }
                     emptyList()
                 }
             }
 
-        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { })
-        Thread.sleep(100)
+        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { finished.countDown() })
+        assertTrue(finished.await(3, java.util.concurrent.TimeUnit.SECONDS))
         handle.stop()
 
         val observed = synchronized(probedWith) { probedWith.toList() }
         assertEquals(emptyList(), observed)
-        assertNull(tracker.current())
+        assertEquals("10.0.0.1", tracker.current()?.address)
+        assertNull(tracker.current()?.prefixLength)
     }
 }

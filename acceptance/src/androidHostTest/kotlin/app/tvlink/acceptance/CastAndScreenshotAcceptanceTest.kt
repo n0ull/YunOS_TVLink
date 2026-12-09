@@ -95,10 +95,7 @@ class CastAndScreenshotAcceptanceTest {
                     host.received.count { it == TvMessage.CastRequest("/playback-info") },
                 )
                 // Natural completion also retires the finished copy's cache file.
-                val remaining =
-                    Files.list(env.cacheDir.resolve("cast")).use { stream ->
-                        stream.filter { it.fileName.toString().startsWith("cast-") }.count()
-                    }
+                val remaining = Files.list(env.cacheDir.resolve("cast")).use { it.count() }
                 assertEquals(0, remaining)
             }
         }
@@ -198,10 +195,7 @@ class CastAndScreenshotAcceptanceTest {
 
                 // Stop is a real write on the live channel, not a pre-write rejection.
                 assertTrue(host.received.contains(TvMessage.CastRequest("/stop")), host.received.toString())
-                val remaining =
-                    Files.list(env.cacheDir.resolve("cast")).use { stream ->
-                        stream.filter { it.fileName.toString().startsWith("cast-") }.count()
-                    }
+                val remaining = Files.list(env.cacheDir.resolve("cast")).use { it.count() }
                 assertEquals(0, remaining)
 
                 // The same control channel stays usable: the next cast reuses it instead of
@@ -405,10 +399,17 @@ class CastAndScreenshotAcceptanceTest {
                 awaitConditionWithoutAdvancingTime {
                     host.received.count { it is TvMessage.ScreenshotRequest } == 1
                 }
-                advance(299)
-                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
-                advance(1)
-                assertEquals(2, host.received.count { it is TvMessage.ScreenshotRequest })
+                for (expected in 2..5) {
+                    advance(299)
+                    assertEquals(expected - 1, host.received.count { it is TvMessage.ScreenshotRequest })
+                    advance(1)
+                    awaitConditionWithoutAdvancingTime {
+                        host.received.count { it is TvMessage.ScreenshotRequest } == expected
+                    }
+                }
+                advance(1_000)
+                assertEquals(5, host.received.count { it is TvMessage.ScreenshotRequest })
+                awaitCondition { app.state.value.screenshot.received == 5 }
             }
         }
 

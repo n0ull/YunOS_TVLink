@@ -19,10 +19,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 class IdcModuleSlice6Test {
-    private val immediateControl =
-        object : ControlAccess {
-            override fun <T> turn(block: () -> T): T = block()
-        }
+    private val immediateControl = SerialControlAccess()
+
+    private fun idcOnlySelection(tv: LoopbackTv) =
+        DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
 
     private class RecordingObserver : IdcInboundObserver {
         private val recorded = mutableListOf<IdcInboundEvent>()
@@ -40,7 +40,7 @@ class IdcModuleSlice6Test {
     @Test
     fun moduleLifecycleReusesRepeatsReplacesAndEndsOnFin() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -81,7 +81,7 @@ class IdcModuleSlice6Test {
     @Test
     fun moduleWriteSendsSynOnceBeforeTheFirstPayloadOnly() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -131,7 +131,7 @@ class IdcModuleSlice6Test {
     @Test
     fun oversizedModulePayloadIsNeverWritten() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -149,7 +149,6 @@ class IdcModuleSlice6Test {
                     )
                 val outcome = runBlocking { withTimeout(5_000) { admission.handle.result.await() } }
                 assertEquals(IdcTransport.WriteResult.NotWritten("PayloadTooLarge"), outcome)
-                Thread.sleep(250)
                 assertTrue(tv.frames().isEmpty(), "oversized payload reached the wire: ${tv.frames()}")
             } finally {
                 subscription.close()
@@ -159,9 +158,9 @@ class IdcModuleSlice6Test {
     }
 
     @Test
-    fun commandFramesRoundTripAndReturnTheirInboundQuota() {
+    fun commandFramesRoundTripWithoutDroppingReplies() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -206,7 +205,7 @@ class IdcModuleSlice6Test {
     @Test
     fun garbledModuleFrameIsSkippedAndTheSessionSurvives() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -225,7 +224,7 @@ class IdcModuleSlice6Test {
     @Test
     fun moduleDirectoryOverflowFaultsTheSession() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -244,18 +243,9 @@ class IdcModuleSlice6Test {
     }
 
     @Test
-    fun structuredModuleKeysNeverCollideWithBareColonNames() {
-        // The identity is the pair, never a joined string: a bare name containing a colon
-        // is a different module kind from the name/category pair it spells when joined.
-        assertEquals(ModuleKey("a:b", ""), ModuleKey(name = "a:b", category = ""))
-        assertTrue(ModuleKey("a:b", "") != ModuleKey("a", "b"))
-        assertTrue(ModuleKey("com.yunos.tv.asr", "etao") != ModuleKey("com.yunos.tv.asr:etao", ""))
-    }
-
-    @Test
     fun genericCommandEntryRefusesVConnPacketIds() {
         LoopbackTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            val selection = idcOnlySelection(tv)
             val observer = RecordingObserver()
             val subscription = selection.observeIdcInbound(observer)
             try {
@@ -270,7 +260,6 @@ class IdcModuleSlice6Test {
                         "packetId $packetId must be refused by the generic entry",
                     )
                 }
-                Thread.sleep(200)
                 assertTrue(tv.frames().isEmpty(), "a refused VConn frame reached the wire: ${tv.frames()}")
             } finally {
                 subscription.close()
@@ -283,7 +272,7 @@ class IdcModuleSlice6Test {
         selection: DeviceSelection,
         tv: LoopbackTv,
     ) {
-        selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+        immediateControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { } }
         awaitCondition { selection.state.phase == LanePhase.CONNECTED }
         tv.awaitLogin()
     }

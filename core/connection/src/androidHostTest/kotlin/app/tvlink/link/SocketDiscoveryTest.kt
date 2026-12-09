@@ -11,21 +11,21 @@ class SocketDiscoveryTest {
     @Test
     fun scanUsesTheActualLocalAddressAndPrefix() {
         val probedWith = mutableListOf<Pair<String, Int>>()
-        val probed = CountDownLatch(1)
+        val finished = CountDownLatch(1)
         val discovery =
             SocketDiscovery(
                 ports = ConnectionPorts(idcDetect = 1, ib = 1),
                 localAddress = { Inet4Address.getByName("10.0.0.1") as Inet4Address },
                 prefixLength = { 30 },
             )
+        discovery.mdnsDiscoverer = { _, _, _ -> }
         discovery.probeHostsProvider = { address, prefix ->
             synchronized(probedWith) { probedWith += address.hostAddress to prefix }
-            probed.countDown()
             emptyList()
         }
 
-        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { })
-        assertTrue(probed.await(3, TimeUnit.SECONDS))
+        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { finished.countDown() })
+        assertTrue(finished.await(3, TimeUnit.SECONDS))
         handle.stop()
 
         val observed = synchronized(probedWith) { probedWith.toList() }
@@ -35,19 +35,21 @@ class SocketDiscoveryTest {
     @Test
     fun unknownPrefixSkipsTheSubnetSweep() {
         val probedWith = mutableListOf<Pair<String, Int>>()
+        val finished = CountDownLatch(1)
         val discovery =
             SocketDiscovery(
                 ports = ConnectionPorts(idcDetect = 1, ib = 1),
                 localAddress = { Inet4Address.getByName("10.0.0.1") as Inet4Address },
                 prefixLength = { null },
             )
+        discovery.mdnsDiscoverer = { _, _, _ -> }
         discovery.probeHostsProvider = { address, prefix ->
             synchronized(probedWith) { probedWith += address.hostAddress to prefix }
             emptyList()
         }
 
-        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { })
-        Thread.sleep(100)
+        val handle = discovery.start(onCandidate = { }, onMdnsFailed = { }, onFinished = { finished.countDown() })
+        assertTrue(finished.await(3, TimeUnit.SECONDS))
         handle.stop()
         assertEquals(emptyList(), synchronized(probedWith) { probedWith.toList() })
     }

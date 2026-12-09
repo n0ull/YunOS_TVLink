@@ -49,11 +49,11 @@ class NoticeQueueTest {
     @Test
     fun `same text with a different severity does not merge`() {
         val queue = NoticeQueue()
-        queue.push("text")
-        queue.push("text", Severity.ERROR)
+        val first = queue.push("text", Severity.ERROR)
+        val second = queue.push("text", Severity.NORMAL)
 
-        assertEquals(1, queue.snapshot().size)
-        assertEquals(Severity.ERROR, queue.snapshot().single().severity)
+        assertTrue(second.id > first.id)
+        assertEquals(listOf(Severity.ERROR, Severity.NORMAL), queue.snapshot().map { it.severity })
     }
 
     @Test

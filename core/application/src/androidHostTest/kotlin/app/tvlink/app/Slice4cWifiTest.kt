@@ -10,6 +10,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -124,7 +125,14 @@ class Slice4cWifiTest {
         val app: TvLinkApp =
             createApp(
                 object : PlatformServices {
-                    override val clock = SystemMonotonicClock
+                    override val clock =
+                        object : MonotonicClock {
+                            override fun nowMillis(): Long = scope.testScheduler.currentTime
+
+                            override suspend fun sleep(millis: Long) {
+                                if (millis > 0) delay(millis)
+                            }
+                        }
                     override val discoveryInput: DiscoveryInput = input
                     override val wifiObservations = observations.receiveAsFlow()
                     override val dispatcher: CoroutineDispatcher = StandardTestDispatcher(scope.testScheduler)

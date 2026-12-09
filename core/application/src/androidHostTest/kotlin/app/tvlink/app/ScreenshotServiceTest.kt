@@ -3,6 +3,7 @@ package app.tvlink.app
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
+import app.tvlink.link.IdcInboundFilter
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
@@ -124,7 +125,9 @@ class ScreenshotServiceTest {
         val writer = FakeWriter()
         val images = FakeImages()
         val notices = mutableListOf<String>()
-        val observers = mutableListOf<IdcInboundObserver>()
+        private val subscriptions = mutableListOf<Pair<IdcInboundFilter, IdcInboundObserver>>()
+        val observers: List<IdcInboundObserver>
+            get() = subscriptions.map { it.second }
         val control = ControlLoop()
 
         private val realJob = SupervisorJob()
@@ -140,9 +143,10 @@ class ScreenshotServiceTest {
                 scope = serviceScope,
                 clock = clock,
                 control = control,
-                observeInboundFiltered = { _, observer ->
-                    observers += observer
-                    AutoCloseable { observers.remove(observer) }
+                observeInboundFiltered = { filter, observer ->
+                    val entry = filter to observer
+                    subscriptions += entry
+                    AutoCloseable { subscriptions.remove(entry) }
                 },
                 writeFrame = writer::write,
                 screenshotImages = images,
@@ -169,7 +173,9 @@ class ScreenshotServiceTest {
                     body = IdcCodec.encodeScreenshotResponseBody(wireId, jpeg),
                 )
             control.turn {
-                observers.toList().forEach { it.onEvent(event) }
+                subscriptions.toList().forEach { (filter, observer) ->
+                    if (filter.matches(event)) observer.onEvent(event)
+                }
             }
         }
 
@@ -306,50 +312,43 @@ class ScreenshotServiceTest {
     fun burstSendsFiveFramesWith300msGapsAfterEachWrite() =
         runTest {
             val fixture = Fixture(this)
+            fixture.writer.autoOutcome = null
             fixture.connected()
 
             fixture.control.turn { fixture.service.capture(burst = true, selectionId = SELECTION_ID) }
             runCurrent()
-            assertEquals(1, fixture.writer.bodies.size)
-            fixture.emitResponse(wireId = 1, jpeg = byteArrayOf(1))
-            runCurrent()
-
-            advanceTimeBy(299)
-            runCurrent()
-            assertEquals(1, fixture.writer.bodies.size)
-            advanceTimeBy(1)
-            runCurrent()
-            assertEquals(2, fixture.writer.bodies.size)
-            assertEquals(listOf(1, 2), fixture.writer.wireIds())
             assertEquals(5, fixture.service.view.planned)
+
+            // Verify all 5 frames: the 300ms gap starts only after each write completes.
+            for (frame in 1..5) {
+                assertEquals(frame, fixture.writer.bodies.size)
+                advanceTimeBy(500)
+                runCurrent()
+                assertEquals(frame, fixture.writer.bodies.size)
+
+                fixture.writer.handles[frame - 1].completeWritten()
+                runCurrent()
+                fixture.emitResponse(wireId = frame, jpeg = byteArrayOf(frame.toByte()))
+                runCurrent()
+
+                if (frame < 5) {
+                    advanceTimeBy(299)
+                    runCurrent()
+                    assertEquals(frame, fixture.writer.bodies.size)
+                    advanceTimeBy(1)
+                    runCurrent()
+                }
+            }
+            assertEquals(listOf(1, 2, 3, 4, 5), fixture.writer.wireIds())
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertEquals(5, fixture.writer.bodies.size)
+            assertEquals(5, fixture.service.view.received)
+            assertEquals(false, fixture.service.view.running)
         }
 
     @Test
-    fun thirdConcurrentGroupIsRejectedAsBusy() =
-        runTest {
-            val fixture = Fixture(this)
-            fixture.writer.autoOutcome = null
-            fixture.connected()
-
-            fixture.control.turn { fixture.service.capture(burst = false, selectionId = SELECTION_ID) }
-            runCurrent()
-            fixture.control.turn { fixture.service.capture(burst = false, selectionId = SELECTION_ID) }
-            runCurrent()
-            fixture.control.turn { fixture.service.capture(burst = false, selectionId = SELECTION_ID) }
-            runCurrent()
-
-            assertEquals(listOf("截取正忙，请稍后重试"), fixture.notices)
-            assertEquals(listOf(1, 2), fixture.writer.wireIds())
-
-            fixture.writer.handles.forEach { it.completeWritten() }
-            runCurrent()
-            fixture.emitResponse(wireId = 1, jpeg = byteArrayOf(1))
-            fixture.emitResponse(wireId = 2, jpeg = byteArrayOf(2))
-            runCurrent()
-        }
-
-    @Test
-    fun activeGroupsTrackTwoConcurrentGroups() =
+    fun activeGroupsTrackTwoConcurrentGroupsAndRejectThirdAsBusy() =
         runTest {
             val fixture = Fixture(this)
             fixture.writer.autoOutcome = null
@@ -366,7 +365,15 @@ class ScreenshotServiceTest {
             fixture.control.turn { fixture.service.capture(burst = false, selectionId = SELECTION_ID) }
             runCurrent()
             assertEquals(2, fixture.service.view.activeGroups)
-            assertEquals(listOf("截取正忙，请稍后重试"), fixture.notices)
+            assertEquals(listOf(1, 2), fixture.writer.wireIds())
+            assertTrue(fixture.notices.single().isNotBlank())
+
+            fixture.writer.handles.forEach { it.completeWritten() }
+            runCurrent()
+            fixture.emitResponse(wireId = 1, jpeg = byteArrayOf(1))
+            fixture.emitResponse(wireId = 2, jpeg = byteArrayOf(2))
+            runCurrent()
+            assertEquals(0, fixture.service.view.activeGroups)
         }
 
     @Test

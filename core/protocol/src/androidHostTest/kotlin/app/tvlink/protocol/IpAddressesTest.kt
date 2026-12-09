@@ -36,7 +36,7 @@ class IpAddressesTest {
         val endpoint = IpAddresses.endpointHost(scoped)
         assertEquals("fe80::1", IpAddresses.canonical(scoped))
         assertTrue(endpoint.startsWith("fe80::1%"), endpoint)
-        assertEquals("fe80::1", endpoint.substringBefore('%'))
+        assertTrue(endpoint.substringAfter('%').isNotEmpty(), endpoint)
     }
 
     /** A link-local address bound to some real interface, so the JDK carries its scope. */

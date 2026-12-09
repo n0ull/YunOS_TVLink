@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
@@ -59,7 +60,8 @@ class Slice2ConnectionTest {
         runBlocking {
             SwitchableTv(loginName = "").use { tv ->
                 tv.acceptsLogins = false
-                val app = createApp(platformServices(tv.port))
+                val clock = ManualClock()
+                val app = createApp(platformServices(tv.port, clock))
                 try {
                     app.start()
                     app.connect("127.0.0.1")
@@ -69,7 +71,8 @@ class Slice2ConnectionTest {
                     val failedSettings = app.state.value.settings
                     assertEquals("127.0.0.1", failedSettings.deviceName)
                     val attempts = tv.attempts.get()
-                    delay(400)
+                    clock.advance(20_000L)
+                    delay(50)
                     assertEquals(attempts, tv.attempts.get())
 
                     tv.acceptsLogins = true
@@ -86,9 +89,13 @@ class Slice2ConnectionTest {
 
     // Loopback-TV fixture on a real IO dispatcher by design.
     @Suppress("InjectDispatcher")
-    private fun platformServices(idcPort: Int): PlatformServices =
+    private fun platformServices(
+        idcPort: Int,
+        clock: MonotonicClock = SystemMonotonicClock,
+    ): PlatformServices =
         object : PlatformServices {
-            override val clock = SystemMonotonicClock
+            private val closedPort = ServerSocket(0).use { it.localPort }
+            override val clock = clock
             override val discoveryInput =
                 object : DiscoveryInput {
                     override fun start(
@@ -100,9 +107,43 @@ class Slice2ConnectionTest {
             override val wifiObservations = emptyFlow<WifiObservation>()
             override val dispatcher = Dispatchers.IO
             override val historyStorage: HistoryStorage = MemoryHistoryStorage()
-            override val ports = ConnectionPorts(idc = idcPort)
+            override val ports = ConnectionPorts(idc = idcPort, ib = closedPort, castPort = closedPort)
             override val appVersion = "9.9-test"
         }
+
+    private class ManualClock : MonotonicClock {
+        private data class Waiter(
+            val wakeAt: Long,
+            val signal: CompletableDeferred<Unit>,
+        )
+
+        private val lock = Any()
+        private var now = 0L
+        private val waiters = mutableListOf<Waiter>()
+
+        override fun nowMillis(): Long = synchronized(lock) { now }
+
+        override suspend fun sleep(millis: Long) {
+            if (millis <= 0L) return
+            val waiter = synchronized(lock) { Waiter(now + millis, CompletableDeferred()).also { waiters += it } }
+            try {
+                waiter.signal.await()
+            } finally {
+                synchronized(lock) { waiters.remove(waiter) }
+            }
+        }
+
+        fun advance(millis: Long) {
+            val due =
+                synchronized(lock) {
+                    now += millis
+                    val ready = waiters.filter { it.wakeAt <= now }
+                    waiters.removeAll(ready.toSet())
+                    ready
+                }
+            due.forEach { it.signal.complete(Unit) }
+        }
+    }
 
     private fun awaitRealTime(condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
