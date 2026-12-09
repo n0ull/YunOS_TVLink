@@ -389,4 +389,4 @@ TVLink 是 Android 端的 YunOS 电视/盒子局域网遥控客户端：在同�
 
 ## 7. 未决问题
 
-1. **seek 单位**：已用 jadx 核对原厂商 APK（`ori.apk`）：`TVMKMediaController` 的 SeekBar 按播放时长（毫秒）换算后调用 `seekTo(ms)`，最终发 `POST /seek?value=<ms>`（`MediaMessageFactory.createMediaSeekActionMessage`）；`TVMusicPlayer`/`VideoTVProjectionPlayer` 把电视回传的 `PositionInfo` 秒数 ×1000 与 seek 目标比较，即原客户端假定电视按毫秒解释。电视端真实语义仍需真机确认。
+1. **seek 与回传进度单位（已由 `ori.apk` jadx 确认双端均为毫秒）**：反编译核对原厂商 APK（`ori.apk`）完整调用链确认：发送侧 `MediaMessageFactory.createMediaSeekActionMessage(int)` 发 `POST /seek?value=<ms>`；回传侧 `MediaClientMessageProcessor` 从电视 `GET /playback-info` 原样读取整型 `duration`/`position` 回调至 `TVProjectionPlayer.onPlaybackInfo`，后者显式除以 1000（`formatTime(i / 1000)`、`formatTime(i2 / 1000)`）转成旧 DLNA 风格 `PositionInfo` 秒文本，上层 `TVMusicPlayer`/`VideoTVProjectionPlayer` 才再 ×1000 还原为毫秒比较。因此电视端 `/playback-info` 与 `/seek` 均为毫秒（ms），与 2026-07-21 真机轮询记录一致；R6 门禁 #4 真机冒烟时再同步复核实际机型表现。

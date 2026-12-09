@@ -153,8 +153,12 @@
 
 - R6 确认独立 `:acceptance` 使用的 Android 插件与实际单测任务名。当前 JVM 入口是 `:acceptance:test`。
 - **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型（`ScreenshotImageLease` 中的 `AtomicBoolean` 已在复盘 #2 C2 迁出 `Contract.kt`；切片 8 的 `MediaSource`/`MediaInput` 须直接使用纯 Kotlin common 签名）。签收随 R6 发布门禁复核。
-- **C5（切片 8 已落实）**：DeviceLink 已交付已接纳 IDC 会话的有效路由（选台、会话、本地/对端地址与地址族），供 Cast 生成同地址族媒体 URL 与来源校验。
-- **C6（切片 9 已落实）**：DeviceLink 已提供带过滤与初始目录的 IDC 订阅（接纳前广播只入目录、接纳回合内有序回放、迟订阅回合内回放），`AppControl` 的选台合并已改为一次原子发布；见切片 9 状态。
+- **C5（切片 8 + 复盘 #3 波次 1 `3fa6420` 已落实）**：DeviceLink 交付已接纳 IDC 会话的有效路由（选台、会话、规范化与带 `%zone` scope 的本地/对端地址、地址族及有效投屏端口），Cast 严格分离拨号/绑定端点与规范化 URL/来源校验，同选台端点/scope/端口变化退休重建。
+- **C6（切片 9 + 复盘 #3 波次 2 `30a7ad6` 已落实）**：DeviceLink 在同一控制回合内原子完成 IDC 过滤订阅注册、快照读取与「接纳会话 → 初始目录 → 上下线」回放，`AppControl` 在回合末（含异常路径 `finally`）一次性公开一致快照，Apps/ASR/SysProp/Screenshot 对齐统一过滤订阅，`AppsService.onSystemResponse` 合并 `READY` 与首轮列表 `LOADING` 一次发布。
+- **复盘 #3 R6 前修补已全部收口**（波次 1 `3fa6420` + 波次 2 `30a7ad6`，本机 `--rerun` 全绿：Protocol 107 / Connection 108 / Application 206 / Android 15 / Acceptance 104，五模块 ktlint/detekt、`checkTargetArchitecture`、`:androidApp:assembleDebug` 通过）：
+  - **C7（`3fa6420`）**：`MediaHttpServer` 单锁终态 `seal` 与 bind token 身份止停（`stopIfCurrent`）、全量已接连接跟踪与回合零阻塞 I/O；`FileCastCache.FileWriter.commit()` 失败清理 `.tmp` 与退休条目待真正删除成功才释放容量；`COMPLETED` 清理缓存；`cacheReady.await()` 纳入取消清理、`AndroidMediaPicker` 单调 `requestId` 与根部 SAF launcher、16 MiB 封面决策收归 Cast；普通控制写出区分 `NOT_SENT`/`ACCEPTED`/`REJECTED`/`UNCERTAIN` 绝不重放未确认 POST、活跃媒体替换先断旧控制通道；投屏进度单位已由 `ori.apk` jadx 确认为双端毫秒（见 `docs/spec.md` §7）。
+  - **C2/C3/C8/C9（`30a7ad6`）**：`ScreenshotPreviewHandoff` 驱动 `latestId` 解码与跨 dispatcher 原子 Pin 交接防泄漏、2 组并行额度与设备页离线截屏保存入口；移除遥控 5 个连续动作 `modeEpoch = -1L` 旁路、摇杆手势锁定原始代次、切模式停重复、IB 超时与回中 `QUEUE_FULL` 准确结算；Apps 按包名投影安装状态、状态码 `22` 映射已卸载、收紧包名/IPv6 URL 校验、初始目录不撤销唤醒且 `SYSTEM` 失败可刷新恢复、卸载确认先核对 ID、动作携带呈现 `selectionId` 与单一“取消全部等待”按钮；设备页在双首连失败时显示两通道状态与单通道重试、手输 IP 停搜、IB-only 页内不可用说明（Cast 保留存活会话操控并仅禁选媒）。
+- **随切片 10 / R6 合并收口**：**C4**（五模块 KMP 单 Android target 与公共契约收口）、**C1**（合并 Protocol/DeviceLink VConn 分类）、**C10**（根部统一 `SnackbarHost`、Activity 稳定所有者与 `onPause` 释放、Manifest 遗留权限清理）、**C11**（独立验收移除 `COMPAT`/`sessionEndpoint`/`NoticeQueue` 直接访问）、**C12**（三套架构/契约检查迁移与 14 个旧项目/桌面/CMP/脚本退出）。
 
 ## 架构检查方案
 
