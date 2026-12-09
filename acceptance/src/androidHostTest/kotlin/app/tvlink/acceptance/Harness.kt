@@ -5,7 +5,6 @@ package app.tvlink.acceptance
 import app.tvlink.app.Channel
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ConnectionPorts
-import app.tvlink.app.DeviceTarget
 import app.tvlink.app.FileCastCache
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.MediaInput as ProductMediaInput

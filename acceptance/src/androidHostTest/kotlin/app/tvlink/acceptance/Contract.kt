@@ -1,11 +1,10 @@
 package app.tvlink.acceptance
 
-import app.tvlink.app.Channel
-import app.tvlink.app.TvApp
 import app.tvlink.app.WifiObservation
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
+
 // Acceptance harness boundaries, living in the test source set only: the scripted LAN/TV
 // surface tests drive, plus the messages a TV observes. Product types are imported
 // directly from app.tvlink.app by each test; no compatibility aliases remain here.

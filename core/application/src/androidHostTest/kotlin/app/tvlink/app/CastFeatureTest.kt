@@ -6,9 +6,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.net.Inet6Address
-import java.net.InetSocketAddress
 import java.net.NetworkInterface
-import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch

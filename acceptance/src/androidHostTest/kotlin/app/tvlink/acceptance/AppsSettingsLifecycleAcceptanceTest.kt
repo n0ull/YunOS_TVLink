@@ -24,7 +24,6 @@ import app.tvlink.app.Tab
 import app.tvlink.app.TvApp
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue

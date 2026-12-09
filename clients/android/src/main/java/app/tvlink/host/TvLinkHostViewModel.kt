@@ -5,7 +5,6 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import app.tvlink.app.PlatformServices
 import app.tvlink.app.TvLinkApp
 import app.tvlink.app.createApp
 import app.tvlink.app.historyFailureMessage
