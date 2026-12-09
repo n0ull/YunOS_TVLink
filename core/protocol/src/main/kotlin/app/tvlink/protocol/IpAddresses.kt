@@ -3,6 +3,7 @@ package app.tvlink.protocol
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 
 /**
  * Canonical text form of an IP literal: IPv4 dotted decimal without leading zeros, IPv6
@@ -36,6 +37,33 @@ object IpAddresses {
     }
 
     fun isIpv6Literal(value: String): Boolean = value.trim().substringBefore('%').contains(':')
+
+    /**
+     * Endpoint text for dialing/binding: like [canonical] but an IPv6 zone (`%scope`) is
+     * preserved, because the OS needs the local interface to reach a link-local peer (and
+     * to bind the matching local address). Never hand this form to the TV in a URL — the
+     * TV cannot resolve a phone-local interface name; URLs use [canonical] only.
+     */
+    fun endpointHost(address: InetAddress): String {
+        val canonical = canonical(address)
+        if (address !is Inet6Address) return canonical
+        val zone =
+            address.scopedInterface?.name
+                ?: address.hostAddress.substringAfter('%', "").takeIf { it.isNotEmpty() }
+                ?: address.scopeId.takeIf { it != 0 }?.let { scopeId ->
+                    runCatching { NetworkInterface.getByIndex(scopeId)?.name }.getOrNull()
+                }
+        return if (zone.isNullOrEmpty()) canonical else "$canonical%$zone"
+    }
+
+    /** [canonicalLiteral] plus the literal's own `%zone`, when it carries one. */
+    fun endpointLiteral(value: String): String {
+        val trimmed = value.trim()
+        val zone = trimmed.substringAfter('%', "")
+        val canonical = canonicalLiteral(trimmed)
+        val isIpv6 = ':' in canonical
+        return if (zone.isEmpty() || !isIpv6) canonical else "$canonical%$zone"
+    }
 
     private fun canonical4(bytes: ByteArray): String = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
 

@@ -82,6 +82,8 @@ class DeviceSelectionTest {
                 assertEquals("127.0.0.1", route.localHost)
                 assertEquals("127.0.0.1", route.remoteHost)
                 assertFalse(route.isIpv6)
+                assertEquals(route.localHost, route.localBindHost)
+                assertEquals(route.remoteHost, route.remoteDialHost)
 
                 selection.disconnect()
                 assertEquals(null, selection.effectiveRoute())

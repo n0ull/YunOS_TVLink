@@ -27,6 +27,17 @@ import java.util.concurrent.atomic.AtomicInteger
  * other methods 405. Every header/body write runs under a per-write deadline
  * ([writeTimeoutMillis]): a slow client that stops reading gets its socket closed, which
  * ends the handler, returns its reader lease and its global slot.
+ *
+ * Lifecycle: [start]/[stop]/[shutdown] never block the caller on socket work. A single
+ * lifecycle lock owns the terminal seal, the listener generation and every detach, so a
+ * [stop] landing while a worker is still binding only bumps the generation — the worker
+ * re-checks its token after the bind and closes the freshly bound socket itself when the
+ * turn already rejected it (no late listener can leak). [stop] detaches and hands the
+ * close work to the lifecycle thread; [shutdown] additionally seals the instance so no
+ * later [start] can bind again. Every accepted socket is tracked from [Listener.admit]
+ * (before headers are read or the handler queued) until its handler finishes, and
+ * [unsettledHandlers] reports all of it: active handlers, accepted-but-unfinished
+ * connections, retiring listeners and pending retirement/writes timer work.
  */
 internal class MediaHttpServer(
     @Volatile
@@ -34,10 +45,11 @@ internal class MediaHttpServer(
 ) {
     /**
      * One registered medium. Sealing, the reader lease and the in-flight socket set are
-     * guarded by this entry's own lock: [acquire] checks the seal, opens the lease and
-     * records the socket in one critical section, and [seal] flips the flag and hands out
-     * every recorded socket inside the same section. A retire racing a just-admitted read
-     * therefore either refuses the read or closes its socket, never leaves it serving.
+     * guarded by this entry's own lock: [acquire] checks the seal, opens the lease outside
+     * the lock (a blocking cache open must not stall a retire), then re-checks the seal
+     * while recording the socket, and [seal] flips the flag and hands out every recorded
+     * socket inside the same section. A retire racing a just-admitted read therefore
+     * either refuses the read or closes its socket, never leaves it serving.
      */
     private class Entry(
         val mime: String,
@@ -47,13 +59,26 @@ internal class MediaHttpServer(
         private val sockets = mutableSetOf<Socket>()
         private var isSealed = false
 
-        fun acquire(client: Socket): CastCacheReader? =
+        fun acquire(client: Socket): CastCacheReader? {
             synchronized(this) {
-                if (isSealed) return@synchronized null
-                val lease = openReader() ?: return@synchronized null
-                sockets += client
-                lease
+                if (isSealed) return null
             }
+            val lease = openReader() ?: return null
+            val admitted =
+                synchronized(this) {
+                    if (isSealed) {
+                        false
+                    } else {
+                        sockets += client
+                        true
+                    }
+                }
+            if (!admitted) {
+                runCatching { lease.close() }
+                return null
+            }
+            return lease
+        }
 
         fun release(client: Socket) {
             synchronized(this) { sockets -= client }
@@ -70,16 +95,22 @@ internal class MediaHttpServer(
     private class Listener(
         val server: ServerSocket,
         val allowedClientIp: String?,
+        /** Bind token of the [start] call that installed this listener. */
+        val generation: Long,
     ) {
         @Volatile
         var isOpen = true
+
+        var isRetireScheduled = false
 
         val clients = mutableSetOf<Socket>()
         val pool =
             ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue(4)) { task ->
                 Thread(task, "media-http-io").apply { isDaemon = true }
             }
-        lateinit var acceptor: Thread
+
+        @Volatile
+        var acceptor: Thread? = null
     }
 
     private sealed interface RangeOutcome {
@@ -101,7 +132,15 @@ internal class MediaHttpServer(
             Thread(task, "media-http-timer").apply { isDaemon = true }
         }
     private val activeHandlers = AtomicInteger(0)
+    private val lifecycleExecutor =
+        Executors.newSingleThreadExecutor { task ->
+            Thread(task, "media-http-lifecycle").apply { isDaemon = true }
+        }
 
+    private val lifecycleLock = Any()
+    private var isSealedInstance = false
+    private var generation = 0L
+    private var retirementTasksPending = 0
     private var listener: Listener? = null
     private val retiring = mutableListOf<Listener>()
 
@@ -113,12 +152,45 @@ internal class MediaHttpServer(
     var baseUrl: String = ""
         private set
 
-    val isRunning: Boolean
-        get() = synchronized(registryLock) { listener?.isOpen == true }
+    /** Test barrier: runs on the binding worker after a successful bind, before install. */
+    internal var beforeBindInstall: (boundPort: Int) -> Unit = {}
 
-    /** Number of handlers currently serving; settles the cast close report. */
+    val isRunning: Boolean
+        get() = synchronized(lifecycleLock) { listener?.isOpen == true }
+
+    /**
+     * Everything not yet settled: active handlers, accepted-but-unfinished connections
+     * (including queued and still-reading-headers ones), retiring listeners whose
+     * acceptor/workers have not exited, pending retirement tasks, and — once sealed —
+     * a write timer that has not terminated. Zero only when the server is fully quiet.
+     */
     val unsettledHandlers: Int
-        get() = activeHandlers.get()
+        get() {
+            var count = activeHandlers.get()
+            synchronized(lifecycleLock) {
+                pruneRetiringLocked()
+                count += retirementTasksPending
+                count += retiring.size
+                count += acceptedClientCountLocked()
+                if (isSealedInstance && !timer.isTerminated) count += 1
+            }
+            // A prune here may have dropped the last terminated retiring listener.
+            shutdownLifecycleExecutorIfIdle()
+            return count
+        }
+
+    /** Accepted connections not yet finished, across current and retiring listeners. */
+    internal val acceptedClientCount: Int
+        get() = synchronized(lifecycleLock) { acceptedClientCountLocked() }
+
+    private fun acceptedClientCountLocked(): Int {
+        var total = 0
+        listener?.let { total += synchronized(it) { it.clients.size } }
+        for (retiredListener in retiring) {
+            total += synchronized(retiredListener) { retiredListener.clients.size }
+        }
+        return total
+    }
 
     fun register(
         id: String,
@@ -139,23 +211,95 @@ internal class MediaHttpServer(
     }
 
     private fun closeEntrySockets(entry: Entry) {
-        entry.seal().forEach { runCatching { it.close() } }
+        val sockets = entry.seal()
+        if (sockets.isEmpty()) return
+        enqueueLifecycleTask {
+            sockets.forEach { runCatching { it.close() } }
+        }
     }
 
     /**
-     * (Re)binds to [localHost] on the first free port from 8192, allowing only
-     * [allowedClientIp] (compared canonically) as the source. False when every candidate
-     * port is taken or too many retired listeners are still draining.
+     * (Re)binds to [localBindHost] on the first free port from 8192, allowing only
+     * [allowedClientIp] (compared canonically) as the source. [urlHost] is the canonical
+     * address advertised to the TV; it defaults to the canonical form of the bind host,
+     * so a scoped binding address never leaks a phone-local `%zone` into the URL.
+     * False when every candidate port is taken, too many retired listeners are still
+     * draining, this instance is sealed, or a concurrent [stop]/[shutdown] rejected the
+     * bind while it was in flight (the worker then closes the bound socket itself).
      */
-    @Synchronized
     fun start(
-        localHost: String,
+        localBindHost: String,
         allowedClientIp: String?,
-    ): Boolean {
-        stopLocked()
-        pruneRetiring()
-        if (retiring.size >= MAX_RETIRING) return false
-        val bindAddress = runCatching { InetAddress.getByName(localHost) }.getOrNull() ?: return false
+        urlHost: String = IpAddresses.canonicalLiteral(localBindHost),
+    ): Boolean = startWithToken(localBindHost, allowedClientIp, urlHost) != null
+
+    /**
+     * Like [start] but returns the installed listener's bind token (null on failure).
+     * The caller keeps the token so a late rejection can stop exactly its own listener
+     * via [stopIfCurrent] without ever touching a newer generation's listener.
+     */
+    fun startWithToken(
+        localBindHost: String,
+        allowedClientIp: String?,
+        urlHost: String = IpAddresses.canonicalLiteral(localBindHost),
+    ): Long? {
+        val token: Long
+        val previous: Listener?
+        synchronized(lifecycleLock) {
+            if (isSealedInstance) return null
+            pruneRetiringLocked()
+            // The current listener would become one more retiring listener on rebind.
+            val retiringAfterRebind = retiring.size + if (listener != null) 1 else 0
+            if (retiringAfterRebind >= MAX_RETIRING && listener != null) return null
+            if (retiring.size >= MAX_RETIRING) return null
+            token = ++generation
+            previous = listener
+            listener = null
+            port = 0
+            baseUrl = ""
+            synchronized(registryLock) { registry.clear() }
+        }
+        previous?.let { retireListenerAsync(it) }
+        val bindAddress = runCatching { InetAddress.getByName(localBindHost) }.getOrNull() ?: return null
+        val server = bindFirstAvailable(bindAddress) ?: return null
+        beforeBindInstall(server.localPort)
+        val current = Listener(server, allowedClientIp?.let { IpAddresses.canonicalLiteral(it) }, token)
+        if (!installBoundListener(current, token, urlHost)) {
+            // Rejected after binding (stop/shutdown/another start won): this worker owns
+            // the socket and closes it here, so no listener can appear after the seal.
+            runCatching { server.close() }
+            return null
+        }
+        current.acceptor =
+            Thread({ acceptLoop(current) }, "media-http").apply {
+                isDaemon = true
+                start()
+            }
+        return token
+    }
+
+    /**
+     * Stops the current listener only when it is the one installed under [token];
+     * a newer generation's listener (and its registry) is never touched. The caller
+     * uses this to reject its own late bind result after its generation expired.
+     * Detaching is non-blocking; socket closes run on the lifecycle thread.
+     */
+    fun stopIfCurrent(token: Long) {
+        val old: Listener?
+        synchronized(lifecycleLock) {
+            old = listener?.takeIf { it.generation == token }
+            if (old != null) {
+                listener = null
+                port = 0
+                baseUrl = ""
+                synchronized(registryLock) { registry.clear() }
+            }
+        }
+        old?.let { retireListenerAsync(it) }
+    }
+
+    /** First free port from [FIRST_PORT] on [bindAddress], or null when all are taken. */
+    private fun bindFirstAvailable(bindAddress: InetAddress): ServerSocket? {
         var bound: ServerSocket? = null
         var candidate = FIRST_PORT
         while (bound == null && candidate < FIRST_PORT + PORT_TRIES) {
@@ -168,75 +312,165 @@ internal class MediaHttpServer(
                 candidate++
             }
         }
-        val server = bound ?: return false
-        val current =
-            Listener(server, allowedClientIp?.let { IpAddresses.canonicalLiteral(it) })
-        listener = current
-        port = server.localPort
-        baseUrl = if (IpAddresses.isIpv6Literal(localHost)) "http://[$localHost]:$port" else "http://$localHost:$port"
-        current.acceptor =
-            Thread({ acceptLoop(current) }, "media-http").apply {
+        return bound
+    }
+
+    /** Installs [current] iff its bind token is still the live generation. Caller thread. */
+    private fun installBoundListener(
+        current: Listener,
+        token: Long,
+        urlHost: String,
+    ): Boolean =
+        synchronized(lifecycleLock) {
+            if (isSealedInstance || generation != token) {
+                false
+            } else {
+                listener = current
+                port = current.server.localPort
+                baseUrl =
+                    if (IpAddresses.isIpv6Literal(urlHost)) "http://[$urlHost]:$port" else "http://$urlHost:$port"
+                true
+            }
+        }
+
+    /**
+     * Detaches the current listener and clears the registry without blocking: the
+     * generation bump rejects any in-flight [start], and socket closes run on the
+     * lifecycle thread. The instance stays usable for a later [start].
+     */
+    fun stop() {
+        val old: Listener?
+        synchronized(lifecycleLock) {
+            generation++
+            old = listener
+            listener = null
+            port = 0
+            baseUrl = ""
+            synchronized(registryLock) { registry.clear() }
+        }
+        old?.let { retireListenerAsync(it) }
+    }
+
+    /** [stop] plus sealing this instance terminally and releasing the write timer. */
+    fun shutdown() {
+        val old: Listener?
+        synchronized(lifecycleLock) {
+            if (isSealedInstance) {
+                old = null
+            } else {
+                isSealedInstance = true
+                generation++
+                old = listener
+                listener = null
+                port = 0
+                baseUrl = ""
+                synchronized(registryLock) { registry.clear() }
+            }
+        }
+        old?.let { retireListenerAsync(it) }
+        timer.shutdownNow()
+        shutdownLifecycleExecutorIfIdle()
+    }
+
+    private fun retireListenerAsync(retiringListener: Listener) {
+        val clients =
+            synchronized(retiringListener) {
+                if (retiringListener.isRetireScheduled) {
+                    emptyList()
+                } else {
+                    retiringListener.isRetireScheduled = true
+                    retiringListener.isOpen = false
+                    retiringListener.clients.toList().also { retiringListener.clients.clear() }
+                }
+            }
+        synchronized(lifecycleLock) {
+            if (retiringListener !in retiring) retiring += retiringListener
+        }
+        enqueueLifecycleTask {
+            runCatching { retiringListener.server.close() }
+            clients.forEach { runCatching { it.close() } }
+            retiringListener.pool.shutdown()
+        }
+    }
+
+    private fun enqueueLifecycleTask(task: () -> Unit) {
+        synchronized(lifecycleLock) { retirementTasksPending++ }
+        try {
+            lifecycleExecutor.execute {
+                try {
+                    task()
+                } finally {
+                    finishLifecycleTask()
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // The executor was already shut down because the instance sealed idle;
+            // run the retirement on a fresh daemon instead of dropping it.
+            Thread({
+                try {
+                    task()
+                } finally {
+                    finishLifecycleTask()
+                }
+            }, "media-http-lifecycle-late").apply {
                 isDaemon = true
                 start()
             }
-        return true
-    }
-
-    /** Stops listening, clears the registry and closes every active client connection. */
-    @Synchronized
-    fun stop() = stopLocked()
-
-    /** [stop] plus releasing the write-timeout scheduler; terminal for this instance. */
-    fun shutdown() {
-        stop()
-        timer.shutdownNow()
-    }
-
-    private fun stopLocked() {
-        val old = listener
-        listener = null
-        port = 0
-        baseUrl = ""
-        if (old != null) {
-            val clients =
-                synchronized(old) {
-                    old.isOpen = false
-                    old.clients.toList().also { old.clients.clear() }
-                }
-            runCatching { old.server.close() }
-            clients.forEach { runCatching { it.close() } }
-            old.pool.shutdown()
-            retiring += old
         }
-        synchronized(registryLock) { registry.clear() }
-        pruneRetiring()
     }
 
-    private fun pruneRetiring() {
-        retiring.removeAll { it.pool.isTerminated && !it.acceptor.isAlive }
+    private fun finishLifecycleTask() {
+        synchronized(lifecycleLock) {
+            retirementTasksPending--
+            pruneRetiringLocked()
+        }
+        shutdownLifecycleExecutorIfIdle()
     }
 
-    /** Waits (bounded, real time) for the acceptor and workers of stopped listeners to exit. */
+    private fun shutdownLifecycleExecutorIfIdle() {
+        val shouldShutdown =
+            synchronized(lifecycleLock) {
+                pruneRetiringLocked()
+                isSealedInstance && retirementTasksPending == 0 && retiring.isEmpty()
+            }
+        if (shouldShutdown) lifecycleExecutor.shutdown()
+    }
+
+    private fun pruneRetiringLocked() {
+        retiring.removeAll { listener ->
+            val acceptor = listener.acceptor
+            listener.pool.isTerminated && (acceptor == null || !acceptor.isAlive)
+        }
+    }
+
+    /** Waits (bounded, real time) for retired listeners and retirement tasks to settle. */
     fun awaitStopped(timeoutMillis: Long): Boolean {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(0))
-        val listeners =
-            synchronized(registryLock) {
-                pruneRetiring()
-                retiring.toList()
+        while (true) {
+            val snapshot =
+                synchronized(lifecycleLock) {
+                    pruneRetiringLocked()
+                    retiring.toList() to retirementTasksPending
+                }
+            val listeners = snapshot.first
+            val pending = snapshot.second
+            if (listeners.isEmpty() && pending == 0) {
+                shutdownLifecycleExecutorIfIdle()
+                return true
             }
-        for (current in listeners) {
-            val remaining = deadline - System.nanoTime()
-            if (remaining <= 0) return false
-            current.acceptor.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
-            if (current.acceptor.isAlive) return false
+            if (System.nanoTime() >= deadline) return false
+            for (current in listeners) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) return false
+                current.acceptor?.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
+            }
+            for (current in listeners) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) return false
+                current.pool.awaitTermination(remaining, TimeUnit.NANOSECONDS)
+            }
+            Thread.sleep(2)
         }
-        for (current in listeners) {
-            val remaining = deadline - System.nanoTime()
-            if (remaining <= 0) return false
-            if (!current.pool.awaitTermination(remaining, TimeUnit.NANOSECONDS)) return false
-        }
-        pruneRetiring()
-        return true
     }
 
     private fun acceptLoop(current: Listener) {

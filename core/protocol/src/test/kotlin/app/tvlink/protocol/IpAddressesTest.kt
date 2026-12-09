@@ -1,6 +1,8 @@
 package app.tvlink.protocol
 
+import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -15,6 +17,43 @@ class IpAddressesTest {
         assertEquals("::", IpAddresses.canonicalLiteral("0:0:0:0:0:0:0:0"))
         assertEquals("fe80::1", IpAddresses.canonicalLiteral("fe80:0:0:0:0:0:0:1"))
         assertEquals("::ffff:102:304", IpAddresses.canonicalLiteral("::ffff:1.2.3.4"))
+    }
+
+    @Test
+    fun endpointFormsKeepTheZoneWhileCanonicalFormsStripIt() {
+        // Dial/bind endpoints keep the interface scope; comparison/URL forms never do
+        // (the TV cannot resolve a phone-local interface name such as %wlan0).
+        assertEquals("fe80::1%wlan0", IpAddresses.endpointLiteral("fe80:0:0:0:0:0:0:1%wlan0"))
+        assertEquals("fe80::1", IpAddresses.canonicalLiteral("fe80:0:0:0:0:0:0:1%wlan0"))
+        assertEquals("::1", IpAddresses.endpointLiteral("::1"))
+        assertEquals("192.168.1.20", IpAddresses.endpointLiteral("192.168.1.20"))
+    }
+
+    @Test
+    fun endpointHostPreservesAScopedInet6AddressZone() {
+        val scoped = scopedLinkLocal()
+        val endpoint = IpAddresses.endpointHost(scoped)
+        assertEquals("fe80::1", IpAddresses.canonical(scoped))
+        assertTrue(endpoint.startsWith("fe80::1%"), endpoint)
+        assertEquals("fe80::1", endpoint.substringBefore('%'))
+    }
+
+    /** A link-local address bound to some real interface, so the JDK carries its scope. */
+    private fun scopedLinkLocal(): Inet6Address {
+        val interfaces = NetworkInterface.getNetworkInterfaces().toList()
+        check(interfaces.isNotEmpty()) { "no network interface to scope an address with" }
+        val addressBytes =
+            ByteArray(16).also {
+                it[0] = 0xFE.toByte()
+                it[1] = 0x80.toByte()
+                it[15] = 1
+            }
+        for (networkInterface in interfaces) {
+            val candidate =
+                runCatching { Inet6Address.getByAddress("fe80::1", addressBytes, networkInterface) }.getOrNull()
+            if (candidate != null) return candidate
+        }
+        error("no scoped IPv6 address could be constructed")
     }
 
     @Test

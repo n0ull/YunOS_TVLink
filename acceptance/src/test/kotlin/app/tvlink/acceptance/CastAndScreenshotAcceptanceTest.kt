@@ -87,6 +87,12 @@ class CastAndScreenshotAcceptanceTest {
                     pollsAfterCompletion,
                     host.received.count { it == TvMessage.CastRequest("/playback-info") },
                 )
+                // Natural completion also retires the finished copy's cache file.
+                val remaining =
+                    Files.list(env.cacheDir.resolve("cast")).use { stream ->
+                        stream.filter { it.fileName.toString().startsWith("cast-") }.count()
+                    }
+                assertEquals(0, remaining)
             }
         }
 
@@ -117,6 +123,49 @@ class CastAndScreenshotAcceptanceTest {
                 assertTrue(
                     app.state.value.notices
                         .isNotEmpty(),
+                )
+            }
+        }
+
+    /** S10 投屏：POST 已发出但无应答时绝不重放；提示未确认，下次显式操作才重建。 */
+    @Test
+    fun `S10 an unanswered control POST is never replayed and the next operation rebuilds`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                app.openTab(Tab.CAST)
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                awaitCondition { host.received.contains(TvMessage.CastRequest("/play")) }
+                val playsBefore = host.received.count { it == TvMessage.CastRequest("/play") }
+                val connectionsBefore = host.received.count { it == TvMessage.CastConnectionAttempt }
+
+                // The TV records the next /play and swallows the answer by closing.
+                host.closeCastWithoutResponseTarget = "/play"
+                app.cast(CastAction.PLAY)
+                advance(2_000)
+
+                // Exactly one such POST reached the TV: zero replay, with a notice shown.
+                assertEquals(playsBefore + 1, host.received.count { it == TvMessage.CastRequest("/play") })
+                assertEquals(
+                    connectionsBefore,
+                    host.received.count { it == TvMessage.CastConnectionAttempt },
+                )
+                assertTrue(
+                    app.state.value.notices
+                        .any { it.text.contains("未确认") },
+                )
+
+                // Only the next explicit operation rebuilds the channel and succeeds.
+                host.closeCastWithoutResponseTarget = null
+                app.cast(CastAction.PLAY)
+                awaitCondition {
+                    host.received.count { it == TvMessage.CastRequest("/play") } == playsBefore + 2
+                }
+                assertEquals(
+                    connectionsBefore + 1,
+                    host.received.count { it == TvMessage.CastConnectionAttempt },
                 )
             }
         }

@@ -219,6 +219,13 @@ class BytesMediaSource(
 /** System media selection; see [PlatformServices.mediaPicker]. */
 interface MediaPicker {
     suspend fun pick(kind: MediaKind): MediaSource?
+
+    /**
+     * Drops any in-flight [pick] (the suspended call returns null). The owner calls this
+     * on cancel/disconnect/reselection so a late system-picker result can never land on
+     * the next pick. Default is a no-op for pickers backed by plain suspension.
+     */
+    fun cancelPick() = Unit
 }
 
 /** One committed cache copy: an opaque entry id plus its exact byte size. */

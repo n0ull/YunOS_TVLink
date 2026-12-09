@@ -83,15 +83,20 @@ class FileCastCache(
         @Synchronized
         override fun commit(): StoredMedia? {
             if (!settled.compareAndSet(false, true)) return null
-            stream.flush()
-            stream.close()
-            val committed = File(tempFile.parentFile, "$id$CACHE_SUFFIX")
-            if (!tempFile.renameTo(committed)) {
-                // A half-written temp copy must never outlive a failed commit.
-                runCatching { tempFile.delete() }
+            // Any failure (flush/close/rename) must close the stream and remove the temp
+            // copy: a half-written .tmp left behind would only be cleared at next startup.
+            try {
+                stream.flush()
+                stream.close()
+                val committed = File(tempFile.parentFile, "$id$CACHE_SUFFIX")
+                if (!tempFile.renameTo(committed)) return null
+                return if (committed.isFile) StoredMedia(id, committed.length()) else null
+            } catch (_: Exception) {
                 return null
+            } finally {
+                runCatching { stream.close() }
+                runCatching { tempFile.delete() }
             }
-            return if (committed.isFile) StoredMedia(id, committed.length()) else null
         }
 
         @Synchronized

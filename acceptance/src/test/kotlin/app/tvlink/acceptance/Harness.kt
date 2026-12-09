@@ -70,6 +70,11 @@ class FakeHost(
     override var playbackState: String = "idle"
     override var playbackVolume: Int = 0
     override var playbackRate: Int = 1
+
+    /** Cast path recorded, then the connection closes with no response written. */
+    @Volatile
+    override var closeCastWithoutResponseTarget: String? = null
+
     override val modules: MutableSet<String> = mutableSetOf()
 
     @Volatile
@@ -610,6 +615,11 @@ class FakeHost(
         val output = socket.outputStream
         while (true) {
             val request = readCastRequest(reader) ?: break
+            val swallowTarget = closeCastWithoutResponseTarget
+            if (swallowTarget != null && request.target.substringBefore('?') == swallowTarget) {
+                record(TvMessage.CastRequest(request.target))
+                return
+            }
             val body = castResponseBody(request).toByteArray(Charsets.UTF_8)
             output.write(
                 "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray(Charsets.ISO_8859_1) + body,

@@ -63,6 +63,10 @@ class IdcTransportTest {
                     assertEquals("127.0.0.1", endpoints.localHost)
                     assertEquals("127.0.0.1", endpoints.remoteHost)
                     assertFalse(endpoints.isIpv6)
+                    // No zone on an IPv4 loopback socket: dial/bind forms fall back to
+                    // the canonical hosts.
+                    assertEquals(endpoints.localHost, endpoints.localBindHost)
+                    assertEquals(endpoints.remoteHost, endpoints.remoteDialHost)
                 } finally {
                     transport.close()
                 }

@@ -73,6 +73,10 @@ internal class ScriptedCastServer : AutoCloseable {
     @Volatile
     var eventAfterFirstRequest: ByteArray? = null
 
+    /** Path prefix whose request is recorded, then the connection closes with no response. */
+    @Volatile
+    var closeWithoutResponseTarget: String? = null
+
     val eventAckLatch = CountDownLatch(1)
 
     @Volatile
@@ -175,6 +179,11 @@ internal class ScriptedCastServer : AutoCloseable {
             return !closeAfterRaw
         }
         if (recorded.target == "/setmedia" && setMediaMode == SetMediaMode.CLOSE_NO_RESPONSE) return false
+        if (closeWithoutResponseTarget != null &&
+            recorded.target.substringBefore('?') == closeWithoutResponseTarget
+        ) {
+            return false
+        }
         val (code, responseBody) = respond(recorded)
         val bodyBytes = responseBody.toByteArray(Charsets.UTF_8)
         output.write(
@@ -304,6 +313,45 @@ class CastControllerTest {
         }
     }
 
+    @Test
+    fun ordinaryControlDistinguishesNotSentRejectedAndUncertain() {
+        // NOT_SENT: the owner revoked write permission before any byte went out.
+        ScriptedCastServer().use { server ->
+            val controller = connectedController(server)
+            try {
+                controller.permitsWrite = { false }
+                assertEquals(CastController.ControlReply.NOT_SENT, controller.pause())
+                assertTrue(server.requests.none { it.target == "/pause" })
+            } finally {
+                controller.disconnect()
+            }
+        }
+        // REJECTED: the TV answered with a well-formed non-200 status.
+        ScriptedCastServer().use { server ->
+            server.rawResponse =
+                "HTTP/1.1 500 Nope\r\nContent-Length: 2\r\n\r\n{}".toByteArray(Charsets.ISO_8859_1)
+            val controller = connectedController(server)
+            try {
+                assertEquals(CastController.ControlReply.REJECTED, controller.pause())
+                assertTrue(controller.isConnected)
+            } finally {
+                controller.disconnect()
+            }
+        }
+        // UNCERTAIN: the request was recorded but the answer never came.
+        ScriptedCastServer().use { server ->
+            server.closeWithoutResponseTarget = "/play"
+            val controller = connectedController(server)
+            try {
+                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
+                assertEquals(1, server.requests.count { it.target == "/play" })
+                assertFalse(controller.isConnected)
+            } finally {
+                controller.disconnect()
+            }
+        }
+    }
+
     private fun CastController.use(block: (CastController) -> Unit) {
         try {
             block(this)
@@ -334,9 +382,9 @@ class CastControllerTest {
         ScriptedCastServer().use { server ->
             val controller = connectedController(server)
             try {
-                assertTrue(controller.setRate(2))
-                assertTrue(controller.setVolume(30))
-                assertTrue(controller.seek(60_000))
+                assertEquals(CastController.ControlReply.ACCEPTED, controller.setRate(2))
+                assertEquals(CastController.ControlReply.ACCEPTED, controller.setVolume(30))
+                assertEquals(CastController.ControlReply.ACCEPTED, controller.seek(60_000))
                 val targets = server.requests.map { it.target }
                 assertTrue("/rate?value=2" in targets, targets.toString())
                 assertTrue("/volume?value=30" in targets, targets.toString())
@@ -378,7 +426,7 @@ class CastControllerTest {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}".toByteArray(Charsets.ISO_8859_1)
             val controller = connectedController(server)
             try {
-                assertFalse(controller.play())
+                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
                 controller.awaitStopped(3_000)
                 assertFalse(controller.isConnected)
             } finally {
@@ -396,7 +444,7 @@ class CastControllerTest {
             server.closeAfterRaw = true
             val controller = connectedController(server)
             try {
-                assertFalse(controller.play())
+                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
                 controller.awaitStopped(3_000)
                 assertFalse(controller.isConnected)
             } finally {
@@ -412,7 +460,7 @@ class CastControllerTest {
             server.closeAfterRaw = true
             val controller = connectedController(server)
             try {
-                assertFalse(controller.play())
+                assertEquals(CastController.ControlReply.UNCERTAIN, controller.play())
                 controller.awaitStopped(3_000)
                 assertFalse(controller.isConnected)
             } finally {
@@ -429,7 +477,7 @@ class CastControllerTest {
                 "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n$body".toByteArray(Charsets.ISO_8859_1)
             val controller = connectedController(server)
             try {
-                assertTrue(controller.play())
+                assertEquals(CastController.ControlReply.ACCEPTED, controller.play())
                 controller.awaitStopped(3_000)
                 assertFalse(controller.isConnected)
             } finally {

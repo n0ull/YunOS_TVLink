@@ -1,7 +1,5 @@
 package app.tvlink.host
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,7 +12,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +30,8 @@ import java.util.Locale
  * Cast tab: SAF picking (image/video/audio), copy preparation progress with cancel,
  * playback controls (play/pause/stop, seek slider, integer rates 1/2/3, volume 0..30),
  * the serving media URL, and the TV cast server description. All mutations go through
- * [TvLinkApp]; this panel only launches the system picker on the app picker's behalf.
+ * [TvLinkApp]; the SAF launcher itself lives at the [TvLinkHost] root so leaving this
+ * tab while the system picker is open cannot lose the result callback.
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
@@ -42,26 +40,12 @@ fun CastHostPanel(
     cast: CastView,
     picker: AndroidMediaPicker,
 ) {
-    val pendingKind by picker.pendingKind.collectAsState()
-    var launchedKind by remember { mutableStateOf(MediaKind.VIDEO) }
-    val launcher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            picker.deliver(uri?.let { picker.sourceFor(it, launchedKind) })
-        }
-    LaunchedEffect(pendingKind) {
-        val kind = pendingKind ?: return@LaunchedEffect
-        launchedKind = kind
-        try {
-            launcher.launch(pickerMime(kind))
-        } catch (_: Exception) {
-            picker.deliver(null)
-        }
-    }
+    val pendingPick by picker.pendingPick.collectAsState()
 
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Text("投屏")
         CastPickRow(
-            pickEnabled = pendingKind == null && !cast.canCancelPreparation,
+            pickEnabled = pendingPick == null && !cast.canCancelPreparation,
             onPick = app::pickMedia,
         )
         CastPreparationRow(cast = cast, onCancel = app::cancelMediaPreparation)
@@ -230,7 +214,8 @@ internal fun CastServerInfoLines(serverInfo: CastServerInfo?) {
     }
 }
 
-private fun pickerMime(kind: MediaKind): String =
+/** SAF MIME filter per kind; used by the root-host launcher in [TvLinkHost]. */
+internal fun pickerMime(kind: MediaKind): String =
     when (kind) {
         MediaKind.IMAGE -> "image/*"
         MediaKind.VIDEO -> "video/*"

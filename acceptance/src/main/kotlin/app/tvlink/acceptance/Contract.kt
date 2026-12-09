@@ -85,6 +85,11 @@ interface Host {
     var playbackVolume: Int
     var playbackRate: Int
 
+    /** Cast path recorded, then closed with no response (uncertain-write scripting). */
+    var closeCastWithoutResponseTarget: String?
+        get() = null
+        set(value) = Unit
+
     /** Loopback port of the scripted cast control server, when it has one. */
     val castPort: Int?
         get() = null

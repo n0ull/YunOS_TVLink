@@ -833,8 +833,6 @@ internal class AppControl(
             )
             castFeature.onSelectionState(
                 selectionId = settled.selectionId,
-                idcSessionId = settled.idcSessionId,
-                connected = settled.phase == LanePhase.CONNECTED,
                 route = selection.effectiveRoute(),
             )
             apps.onSelectionState(

@@ -76,6 +76,10 @@ class FileCastCacheTest {
                 assertNull(writer.commit())
                 assertFalse(temp.exists())
                 assertTrue(dir.listFiles().orEmpty().none { it.isFile })
+                // A failed commit settles the writer: nothing is servable afterwards and
+                // no .tmp copy is left behind for the next startup to trip over.
+                assertNull(writer.commit())
+                assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
             } finally {
                 dir.deleteRecursively()
             }

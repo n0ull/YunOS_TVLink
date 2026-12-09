@@ -65,8 +65,19 @@ internal class CastFeature(
         @Volatile
         var isSealed: Boolean = false
 
+        /** Set only after the copies' `cache.delete` actually succeeded. */
         @Volatile
         var isFinalized: Boolean = false
+
+        /** True while one delete job for this entry is in flight (guarded by mediaLock). */
+        var isDeleteScheduled: Boolean = false
+
+        /** The in-flight delete job, so a cancel-before-start can reset exactly itself. */
+        var deleteJob: Job? = null
+
+        /** Set when deletion failed: the entry stays tracked for close, stops counting capacity. */
+        @Volatile
+        var hasDeleteFailed: Boolean = false
     }
 
     private class Preparation(
@@ -127,8 +138,6 @@ internal class CastFeature(
     private var frozenCloseReport: CloseReport? = null
 
     private var trackedSelectionId = 0L
-    private var trackedIdcSessionId = 0L
-    private var trackedConnected = false
 
     /** Currently delivered IDC route; null while IDC is down. Gates *new* preparations. */
     @Volatile
@@ -149,7 +158,17 @@ internal class CastFeature(
     @Volatile
     private var controller: CastController? = null
 
+    @Volatile
     private var boundRoute: EffectiveRoute? = null
+
+    /**
+     * Controllers detached in a turn, disconnected on a worker before the next dial.
+     * A set (not a single slot) so overlapping retirements never overwrite each other;
+     * guarded by [pendingRetiredLock].
+     */
+    private val pendingRetiredLock = Any()
+    private val pendingRetiredControllers = mutableSetOf<CastController>()
+
     private var buildJob: Job? = null
     private var pollJob: Job? = null
 
@@ -162,6 +181,12 @@ internal class CastFeature(
 
     /** Test fixture: runs after a trial dial succeeds and before it is installed or reused. */
     internal var beforeChannelInstall: () -> Unit = {}
+
+    /** Test fixture: runs in [ensureMediaServer] after a successful bind, before the generation re-check. */
+    internal var afterMediaServerStart: () -> Unit = {}
+
+    /** Test fixture: runs in [acquireActivationChannel] before the replacement disconnect turn. */
+    internal var beforeReplacementDisconnect: () -> Unit = {}
 
     // Media slots and the retired pending-release list; guarded by mediaLock.
     private var configured: PreparedEntry? = null
@@ -203,8 +228,6 @@ internal class CastFeature(
 
     fun onSelectionState(
         selectionId: Long,
-        idcSessionId: Long,
-        connected: Boolean,
         route: EffectiveRoute?,
     ) {
         requireTurn()
@@ -213,8 +236,6 @@ internal class CastFeature(
         val isEndpointChanged =
             route != null && lastRoute != null && !sameEndpoint(route, checkNotNull(lastRoute))
         trackedSelectionId = selectionId
-        trackedIdcSessionId = idcSessionId
-        trackedConnected = connected
         if (!isSelectionChanged && !isEndpointChanged) {
             // Same selection, same endpoints: IDC flapping (null -> route -> null) only
             // gates new preparations; the cast session itself survives untouched.
@@ -237,12 +258,15 @@ internal class CastFeature(
         lastRoute = route
         liveGeneration++
         cancelLockedJobs()
-        preparation?.isCancelled = true
+        cancelInFlightPreparationLocked()
         preparation = null
         preparingBytes = null
         preparingTotalBytes = null
-        controller?.disconnect()
+        // Detach in the turn and hand the socket close to a worker: the turn only
+        // advances generations and ownership, it never blocks on socket work.
+        val retiredController = controller
         controller = null
+        if (retiredController != null) retireControllerAsync(retiredController)
         mediaServer.stop()
         boundRoute = null
         retireAllLocked()
@@ -280,8 +304,11 @@ internal class CastFeature(
         val hasCapacity =
             synchronized(mediaLock) {
                 retired.removeAll { it.isFinalized }
+                // A delete in flight still holds its capacity; only an entry whose
+                // delete already failed (left for the next startup clear) stops counting,
+                // so one undeletable copy can never disable picking for the whole session.
                 val retained =
-                    retired.size +
+                    retired.count { !it.hasDeleteFailed } +
                         (if (configured != null) 1 else 0) +
                         (if (uncertain != null) 1 else 0) +
                         (if (activating != null) 1 else 0)
@@ -305,9 +332,20 @@ internal class CastFeature(
     fun cancelPreparation() {
         requireTurn()
         if (isClosed) return
+        cancelInFlightPreparationLocked()
+    }
+
+    /**
+     * Cancels the in-flight preparation for real: the flag for the copy loops, the job
+     * cancel for a suspended pick/copy (including one still waiting on `cacheReady`),
+     * and an explicit SAF cancel so a late system-picker result can never complete the
+     * next pick. Runs in the turn; coroutine cleanup settles asynchronously.
+     */
+    private fun cancelInFlightPreparationLocked() {
         val current = preparation ?: return
         current.isCancelled = true
         current.job?.cancel()
+        picker.cancelPick()
     }
 
     fun cast(
@@ -437,17 +475,26 @@ internal class CastFeature(
         liveGeneration++
         preparation?.isCancelled = true
         preparation?.job?.cancel()
+        picker.cancelPick()
         preparation = null
         cancelLockedJobs()
-        controller?.disconnect()
+        val retiredController = controller
         controller = null
         boundRoute = null
         mediaServer.shutdown()
         synchronized(jobsLock) {
             jobs.toList().forEach { it.cancel() }
         }
-        // Retire after cancelling the running jobs, so the deletion jobs launched here are
-        // not cancelled before they can run; closeResult waits for them by tracked count.
+        // Launch the disconnect/deletion jobs only after cancelling the running ones, so
+        // they are not cancelled before they can run; closeResult waits for them by
+        // tracked count (control reader included via the disconnect job). Controllers
+        // an earlier retire job never reached (cancelled before start) are consumed
+        // from the pending set and scheduled again here.
+        val pendingControllers = drainPendingRetiredControllers()
+        if (retiredController != null) retireControllerAsync(retiredController)
+        for (pendingController in pendingControllers) {
+            if (pendingController !== retiredController) retireControllerAsync(pendingController)
+        }
         retireAllLocked()
         if (allEntriesFinalizedLocked() && mediaServer.unsettledHandlers == 0) {
             synchronized(jobsLock) {
@@ -498,10 +545,12 @@ internal class CastFeature(
     // ------------------------------------------------------------------ preparation
 
     private suspend fun runPreparation(preparation: Preparation) {
-        cacheReady.await()
         var committed: StoredMedia? = null
         var coverCommitted: StoredMedia? = null
         try {
+            // The await sits inside the try: a cancel landing while the startup clear is
+            // still running (or before this job ever starts) must still release the slot.
+            cacheReady.await()
             val source = picker.pick(preparation.kind)
             if (source == null || preparation.isCancelled || !isPreparationLive(preparation)) {
                 finishPreparation(preparation)
@@ -525,7 +574,7 @@ internal class CastFeature(
                 coverCommitted =
                     copySourceOrNull(preparation, coverSource, MAX_COVER_BYTES, publishProgress = false)
                 if (coverCommitted == null) {
-                    cache.delete(stored.id)
+                    deleteCopy(stored.id)
                     finishPreparation(preparation)
                     return
                 }
@@ -533,11 +582,11 @@ internal class CastFeature(
             activate(preparation, source, stored, coverCommitted, coverSource)
         } catch (error: CancellationException) {
             deleteCommitted(committed, coverCommitted)
-            finishPreparation(preparation)
             throw error
         } catch (_: Exception) {
             deleteCommitted(committed, coverCommitted)
             notifyAfterTurn(PREPARE_FAILED_TEXT)
+        } finally {
             finishPreparation(preparation)
         }
     }
@@ -546,8 +595,16 @@ internal class CastFeature(
         committed: StoredMedia?,
         coverCommitted: StoredMedia?,
     ) {
-        committed?.let { runCatching { cache.delete(it.id) } }
-        coverCommitted?.let { runCatching { cache.delete(it.id) } }
+        committed?.let { deleteCopy(it.id) }
+        coverCommitted?.let { deleteCopy(it.id) }
+    }
+
+    /** Deletes one prepared copy off-turn; a failure is reported once, never swallowed. */
+    private fun deleteCopy(entryId: String) {
+        val deleted = runCatching { cache.delete(entryId) }.getOrDefault(false)
+        if (!deleted && deleteFailureNotified.compareAndSet(false, true)) {
+            notifyAfterTurn(CACHE_DELETE_FAILED_TEXT)
+        }
     }
 
     /**
@@ -631,8 +688,8 @@ internal class CastFeature(
         stored: StoredMedia,
         coverStored: StoredMedia?,
     ) {
-        cache.delete(stored.id)
-        coverStored?.let { cache.delete(it.id) }
+        deleteCopy(stored.id)
+        coverStored?.let { deleteCopy(it.id) }
     }
 
     /** Registers the prepared copies with the media server and claims the activating slot. */
@@ -737,17 +794,21 @@ internal class CastFeature(
         generation: Int,
     ) {
         if (!isGenerationLive(generation)) return
-        val played = runCatching { channel.play { isGenerationLive(generation) } }.getOrDefault(false)
+        val reply =
+            runCatching { channel.play { isGenerationLive(generation) } }
+                .getOrDefault(CastController.ControlReply.UNCERTAIN)
+        // A write that may have landed is never replayed: tear the channel down here on
+        // the worker; the notice below survives the disconnect callback clearing it.
+        if (reply == CastController.ControlReply.UNCERTAIN) channel.disconnect()
         control.turn {
-            if (controller === channel && isGenerationLive(generation)) {
-                if (played) {
-                    playState = PLAYING_STATE
-                    startPollingLocked(channel)
-                } else {
-                    notify(PLAY_UNCONFIRMED_TEXT)
-                }
-                publishLocked()
+            if (!isGenerationLive(generation)) return@turn
+            if (reply == CastController.ControlReply.ACCEPTED && controller === channel) {
+                playState = PLAYING_STATE
+                startPollingLocked(channel)
+            } else {
+                notify(PLAY_UNCONFIRMED_TEXT)
             }
+            publishLocked()
         }
     }
 
@@ -765,10 +826,7 @@ internal class CastFeature(
             finishPreparation(preparation)
             return
         }
-        var channel = controller?.takeIf { it.isConnected }
-        if (channel == null) {
-            channel = buildChannel(route, generation)
-        }
+        val channel = acquireActivationChannel(route, generation)
         if (channel == null || !isPreparationLive(preparation)) {
             discardCopies(stored, coverStored)
             if (isGenerationLive(generation)) notifyAfterTurn(CHANNEL_NOT_READY_TEXT)
@@ -803,6 +861,23 @@ internal class CastFeature(
         finishPreparation(preparation)
     }
 
+    /**
+     * The channel a new medium activates on. Replacing an active medium disconnects the
+     * old control channel first: two live control sessions would scramble the TV's
+     * session ownership, so the replacement always dials a clean session.
+     */
+    private suspend fun acquireActivationChannel(
+        route: EffectiveRoute,
+        generation: Int,
+    ): CastController? {
+        if (!isGenerationLive(generation)) return null
+        beforeReplacementDisconnect()
+        disconnectCurrentChannelForReplacement(generation)
+        if (!isGenerationLive(generation)) return null
+        val current = controller?.takeIf { it.isConnected }
+        return current ?: buildChannel(route, generation)
+    }
+
     private fun finishPreparation(preparation: Preparation) {
         control.turn {
             if (this.preparation === preparation) {
@@ -818,7 +893,11 @@ internal class CastFeature(
 
     private fun isGenerationLive(generation: Int): Boolean = !isClosed && liveGeneration == generation
 
-    /** Endpoint identity ignores the IDC session incarnation: same TV, same addresses. */
+    /**
+     * Endpoint identity ignores the IDC session incarnation: same TV, same addresses.
+     * Any change in the canonical hosts, the scoped bind/dial hosts, or the cast port
+     * makes the route a different endpoint for retirement purposes.
+     */
     private fun sameEndpoint(
         first: EffectiveRoute,
         second: EffectiveRoute,
@@ -826,7 +905,10 @@ internal class CastFeature(
         first.targetIp == second.targetIp &&
             first.localHost == second.localHost &&
             first.remoteHost == second.remoteHost &&
-            first.isIpv6 == second.isIpv6
+            first.localBindHost == second.localBindHost &&
+            first.remoteDialHost == second.remoteDialHost &&
+            first.isIpv6 == second.isIpv6 &&
+            first.projectionPort == second.projectionPort
 
     /** Route for control operations: the live one, or the last one while IDC recovers. */
     private fun controlRoute(): EffectiveRoute? = liveRoute ?: lastRoute
@@ -861,6 +943,12 @@ internal class CastFeature(
         generation: Int,
     ): CastController? {
         if (!isGenerationLive(generation)) return null
+        // A controller detached by a turn (selection change/stop) is disconnected here,
+        // on this worker, before any new dial — never two live sessions at once.
+        for (pendingRetired in drainPendingRetiredControllers()) {
+            pendingRetired.disconnect()
+            pendingRetired.awaitStopped(CANDIDATE_STOP_WAIT_MS)
+        }
         val existing = controller
         if (existing != null && existing.isConnected) return existing
         disconnectReplacedController()
@@ -879,15 +967,79 @@ internal class CastFeature(
                 controller = null
                 old
             }
+        val pending = drainPendingRetiredControllers()
         replaced?.disconnect()
         replaced?.awaitStopped()
+        for (pendingController in pending) {
+            if (pendingController !== replaced) {
+                pendingController.disconnect()
+                pendingController.awaitStopped()
+            }
+        }
+    }
+
+    private fun drainPendingRetiredControllers(): List<CastController> =
+        synchronized(pendingRetiredLock) {
+            pendingRetiredControllers.toList().also { pendingRetiredControllers.clear() }
+        }
+
+    private fun untrackPendingRetiredController(channel: CastController) {
+        synchronized(pendingRetiredLock) { pendingRetiredControllers.remove(channel) }
+    }
+
+    /**
+     * Hands a turn-detached controller to a worker: the pending slot lets the next
+     * build disconnect it before dialing, and this tracked job guarantees the reader
+     * thread is awaited even when no build follows (reported in the close account).
+     */
+    private fun retireControllerAsync(channel: CastController) {
+        synchronized(pendingRetiredLock) { pendingRetiredControllers += channel }
+        launchTracked {
+            channel.disconnect()
+            channel.awaitStopped(CANDIDATE_STOP_WAIT_MS)
+            untrackPendingRetiredController(channel)
+        }
+    }
+
+    /**
+     * Replacement disconnect for [activate]: runs on the preparation worker. The
+     * active-media check and the controller detach happen in one turn only when
+     * [generation] is still live — a stale activation thread resumed after a reselection
+     * must never detach (and disconnect) the new generation's control channel.
+     */
+    private fun disconnectCurrentChannelForReplacement(generation: Int) {
+        val detached =
+            control.turn {
+                if (!isGenerationLive(generation)) {
+                    null
+                } else {
+                    val hasActiveMedia =
+                        synchronized(mediaLock) { configured != null || activating != null || uncertain != null }
+                    if (!hasActiveMedia) {
+                        null
+                    } else {
+                        val old = controller
+                        controller = null
+                        old
+                    }
+                }
+            }
+        val pending = drainPendingRetiredControllers()
+        detached?.disconnect()
+        detached?.awaitStopped(CANDIDATE_STOP_WAIT_MS)
+        for (pendingController in pending) {
+            if (pendingController !== detached) {
+                pendingController.disconnect()
+                pendingController.awaitStopped(CANDIDATE_STOP_WAIT_MS)
+            }
+        }
     }
 
     private fun dialCandidateChannel(
         route: EffectiveRoute,
         candidatePort: Int,
     ): CastController? {
-        val trial = CastController(route.remoteHost, candidatePort)
+        val trial = CastController(route.remoteDialHost, candidatePort)
         // Write permission follows channel identity, not the build generation: a
         // stop() that bumps the generation must still be able to send /stop on the
         // current channel, and the same channel stays reusable for the next pick.
@@ -950,23 +1102,41 @@ internal class CastFeature(
         return trial
     }
 
+    /**
+     * Binds the media server for [route] off any lock: only the bound-route check/update
+     * touch [mediaLock], the blocking bind runs on this worker thread, and a generation
+     * rejected while binding stops only the listener this call installed (by bind token)
+     * instead of leaking it — a newer generation's listener is never touched.
+     * Binding uses the scoped [EffectiveRoute.localBindHost]; the advertised URL and the
+     * source check use the canonical hosts (the TV cannot resolve a local `%zone`).
+     */
     private fun ensureMediaServer(
         route: EffectiveRoute,
         generation: Int,
-    ): Boolean =
-        synchronized(mediaLock) {
-            if (!isGenerationLive(generation)) {
-                false
-            } else if (mediaServer.isRunning && boundRoute != null && sameEndpoint(checkNotNull(boundRoute), route)) {
-                boundRoute = route
-                true
-            } else {
-                mediaServer.writeTimeoutMillis = writeTimeoutMillis()
-                val started = mediaServer.start(route.localHost, route.remoteHost)
-                if (started) boundRoute = route
-                started
+    ): Boolean {
+        if (!isGenerationLive(generation)) return false
+        val isAlreadyBound =
+            synchronized(mediaLock) {
+                val currentBound = boundRoute
+                if (mediaServer.isRunning && currentBound != null && sameEndpoint(currentBound, route)) {
+                    boundRoute = route
+                    true
+                } else {
+                    false
+                }
             }
+        if (isAlreadyBound) return true
+        if (!isGenerationLive(generation)) return false
+        mediaServer.writeTimeoutMillis = writeTimeoutMillis()
+        val token = mediaServer.startWithToken(route.localBindHost, route.remoteHost, route.localHost) ?: return false
+        afterMediaServerStart()
+        if (!isGenerationLive(generation)) {
+            mediaServer.stopIfCurrent(token)
+            return false
         }
+        synchronized(mediaLock) { boundRoute = route }
+        return true
+    }
 
     private fun fetchServerInfo(
         channel: CastController,
@@ -996,10 +1166,17 @@ internal class CastFeature(
         }
     }
 
+    /**
+     * Runs one ordinary control POST with typed settlement: only a pre-write refusal
+     * ([CastController.ControlReply.NOT_SENT]) may heal-rebuild and resend, once, within
+     * the [canHeal] budget. An UNCERTAIN write (bytes may have landed, no confirmation)
+     * is never replayed — the wedged channel is disconnected here on the worker and the
+     * failure is surfaced even if the disconnect callback already cleared [controller].
+     */
     private fun launchControl(
         generation: Int,
         route: EffectiveRoute?,
-        send: (CastController) -> Boolean,
+        send: (CastController) -> CastController.ControlReply,
         onSuccess: (CastController) -> Unit,
         onFailure: (() -> Unit)? = null,
     ) {
@@ -1007,25 +1184,33 @@ internal class CastFeature(
             controlMutex.withLock {
                 if (!isGenerationLive(generation) || route == null) return@withLock
                 var channel = acquireControlChannel(route, generation, onFailure) ?: return@withLock
-                var accepted = runCatching { send(channel) }.getOrDefault(false)
-                if (!accepted && controller === channel && !channel.isConnected && canHeal) {
+                var reply = runCatching { send(channel) }.getOrDefault(CastController.ControlReply.UNCERTAIN)
+                if (reply == CastController.ControlReply.NOT_SENT && canHeal && isGenerationLive(generation)) {
                     canHeal = false
                     val rebuilt = buildChannel(route, generation)
                     if (rebuilt != null) {
                         channel = rebuilt
-                        accepted = runCatching { send(channel) }.getOrDefault(false)
+                        reply =
+                            runCatching { send(channel) }.getOrDefault(CastController.ControlReply.UNCERTAIN)
                     }
                 }
+                if (reply == CastController.ControlReply.UNCERTAIN) {
+                    channel.disconnect()
+                }
                 val settledChannel = channel
-                val settledAccepted = accepted
+                val settledReply = reply
                 control.turn {
-                    if (isGenerationLive(generation) && controller === settledChannel) {
-                        if (settledAccepted) {
+                    if (!isGenerationLive(generation)) return@turn
+                    if (settledReply == CastController.ControlReply.ACCEPTED) {
+                        if (controller === settledChannel) {
                             onSuccess(settledChannel)
-                        } else {
-                            onFailure?.invoke()
-                            notify(CONTROL_UNCONFIRMED_TEXT)
+                            publishLocked()
                         }
+                    } else {
+                        // Failure settlement does not depend on the channel still being
+                        // installed: a disconnect callback may have cleared it already.
+                        onFailure?.invoke()
+                        notify(CONTROL_UNCONFIRMED_TEXT)
                         publishLocked()
                     }
                 }
@@ -1089,8 +1274,19 @@ internal class CastFeature(
         if (info.volume != 0) volume = info.volume
         if (info.rate > 0) rate = info.rate
         applyActualPositionLocked(info.position)
+        if (info.state == COMPLETED_STATE) retireCompletedMediaLocked()
         publishLocked()
         return info.state in STOP_POLLING_STATES
+    }
+
+    /** Natural completion ends the cast: retire the finished copy (readers drain first). */
+    private fun retireCompletedMediaLocked() {
+        requireTurn()
+        synchronized(mediaLock) {
+            val completed = configured
+            configured = null
+            completed?.let { retireLocked(it) }
+        }
     }
 
     private fun applyPlaybackEventLocked(
@@ -1108,6 +1304,7 @@ internal class CastFeature(
         if (eventVolume >= 0) volume = eventVolume
         if (eventRate > 0) rate = eventRate
         applyActualPositionLocked(position)
+        if (state == COMPLETED_STATE) retireCompletedMediaLocked()
         publishLocked()
         if (state in STOP_POLLING_STATES) {
             pollJob?.cancel()
@@ -1164,19 +1361,27 @@ internal class CastFeature(
         durationMs = 0L
         rate = 1
         canHeal = true
-        val channel = controller
         publishLocked()
         if (wasActivating) {
-            channel?.disconnect()
-        } else if (channel != null) {
-            launchTracked {
-                val stoppedChannel = runCatching { channel.stop() }.getOrDefault(false)
-                if (!stoppedChannel && isGenerationLive(generation)) {
-                    notifyAfterTurn(STOP_UNCONFIRMED_TEXT)
+            // A setmedia is in flight on this channel: disconnect instead of writing
+            // /stop into an unknown session state. Detach here, close on a worker.
+            val activatingChannel = controller
+            controller = null
+            if (activatingChannel != null) retireControllerAsync(activatingChannel)
+        } else {
+            val channel = controller
+            if (channel != null) {
+                launchTracked {
+                    val reply =
+                        runCatching { channel.stop() }.getOrDefault(CastController.ControlReply.UNCERTAIN)
+                    if (reply == CastController.ControlReply.UNCERTAIN) channel.disconnect()
+                    if (reply != CastController.ControlReply.ACCEPTED && isGenerationLive(generation)) {
+                        notifyAfterTurn(STOP_UNCONFIRMED_TEXT)
+                    }
                 }
+            } else if (hadEntries) {
+                notify(STOP_UNCONFIRMED_TEXT)
             }
-        } else if (hadEntries) {
-            notify(STOP_UNCONFIRMED_TEXT)
         }
     }
 
@@ -1232,21 +1437,90 @@ internal class CastFeature(
             configured = null
             activating = null
             uncertain = null
+            // Entries retired earlier whose delete never settled (e.g. cancelled by a
+            // close sweep before it started) get their delete rescheduled here.
+            for (entry in retired.toList()) {
+                if (entry.readers.get() == 0) scheduleFinalizeLocked(entry)
+            }
         }
     }
 
-    /** Seals [entry] against new readers; deletion follows the last reader. Caller holds mediaLock. */
+    /**
+     * Seals [entry] against new readers; deletion follows the last reader. Caller holds
+     * mediaLock. Sealing/unregistering never blocks (socket closes are handed to the
+     * media server's lifecycle thread); the entry stays in [retired] — holding its
+     * capacity — until a worker delete actually succeeds.
+     */
     private fun retireLocked(entry: PreparedEntry) {
         synchronized(mediaLock) {
-            if (entry.isSealed) return
+            if (entry.isSealed) {
+                // Already retired (e.g. a delete cancelled before it started): give a
+                // drained entry its delete another chance instead of stranding it.
+                if (entry.readers.get() == 0) scheduleFinalizeLocked(entry)
+                return
+            }
             entry.isSealed = true
             mediaServer.unregister(entry.id)
             entry.coverId?.let { mediaServer.unregister(it) }
             if (entry.readers.get() == 0) {
-                finalizeEntryLocked(entry)
+                scheduleFinalizeLocked(entry)
             } else if (entry !in retired) {
                 retired += entry
             }
+        }
+    }
+
+    /** Starts the off-turn delete for a drained entry exactly once. Caller holds mediaLock. */
+    private fun scheduleFinalizeLocked(entry: PreparedEntry) {
+        if (entry.isFinalized || entry.hasDeleteFailed || entry.isDeleteScheduled) return
+        entry.isDeleteScheduled = true
+        if (entry !in retired) retired += entry
+        lateinit var job: Job
+        job =
+            launchTracked {
+                deleteEntry(entry)
+            }
+        entry.deleteJob = job
+        job.invokeOnCompletion { cause ->
+            // A job cancelled (or failed) before deleteEntry settles must not leave the
+            // entry permanently marked scheduled; reset only this exact job's claim.
+            if (cause != null) {
+                synchronized(mediaLock) {
+                    if (entry.deleteJob === job && entry.isDeleteScheduled && !entry.isFinalized) {
+                        entry.isDeleteScheduled = false
+                        entry.deleteJob = null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Deletes the entry's copies on this worker, then settles in a turn: only a
+     * successful delete marks the entry finalized and releases its capacity. A failed
+     * delete keeps the entry tracked (close reports it) but stops counting capacity and
+     * is reported once; the next startup clear retries the file removal.
+     */
+    private suspend fun deleteEntry(entry: PreparedEntry) {
+        val mainDeleted = runCatching { cache.delete(entry.stored.id) }.getOrDefault(false)
+        val coverDeleted =
+            entry.coverStored?.let { runCatching { cache.delete(it.id) }.getOrDefault(false) } ?: true
+        val isDeleted = mainDeleted && coverDeleted
+        control.turn {
+            synchronized(mediaLock) {
+                entry.isDeleteScheduled = false
+                entry.deleteJob = null
+                if (isDeleted) {
+                    entry.isFinalized = true
+                    retired.remove(entry)
+                } else {
+                    entry.hasDeleteFailed = true
+                }
+            }
+            if (!isDeleted && !isClosed && deleteFailureNotified.compareAndSet(false, true)) {
+                notify(CACHE_DELETE_FAILED_TEXT)
+            }
+            publishLocked()
         }
     }
 
@@ -1275,26 +1549,10 @@ internal class CastFeature(
     private fun onEntryReaderReleased(entry: PreparedEntry) {
         val drained = entry.readers.decrementAndGet() == 0
         if (drained && entry.isSealed) {
-            scope.launch {
-                control.turn { finalizeEntryLocked(entry) }
-            }
-        }
-    }
-
-    private fun finalizeEntryLocked(entry: PreparedEntry) {
-        synchronized(mediaLock) {
-            if (entry.isFinalized) return
-            entry.isFinalized = true
-            retired.remove(entry)
-        }
-        launchTracked {
-            val mainDeleted = runCatching { cache.delete(entry.stored.id) }.getOrDefault(false)
-            val coverDeleted =
-                entry.coverStored?.let { runCatching { cache.delete(it.id) }.getOrDefault(false) } ?: true
-            if ((!mainDeleted || !coverDeleted) && deleteFailureNotified.compareAndSet(false, true)) {
-                control.turn {
-                    if (!isClosed) notify(CACHE_DELETE_FAILED_TEXT)
-                }
+            // Runs on the handler thread that just released the last reader: scheduling
+            // is a brief mediaLock section, the delete itself runs on a tracked worker.
+            synchronized(mediaLock) {
+                if (entry.readers.get() == 0) scheduleFinalizeLocked(entry)
             }
         }
     }
@@ -1372,6 +1630,7 @@ internal class CastFeature(
         val STOP_POLLING_STATES = setOf("completed", "stopped", "error")
         const val PLAYING_STATE = "playing"
         const val PAUSED_STATE = "paused"
+        const val COMPLETED_STATE = "completed"
 
         const val UNAVAILABLE_TEXT = "电视控制通道不可用"
         const val BUSY_TEXT = "投屏繁忙，请结算上一项媒体后重试"

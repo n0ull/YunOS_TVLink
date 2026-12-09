@@ -20,9 +20,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Ten seconds without a response, or any I/O failure, kills the channel and wakes the
  * waiter — a half-open channel that stays "connected" would fail every later operation.
  *
- * [setMediaResult] classifies the outcome so the caller never replays an uncertain send:
- * NOT_SENT (never written), ACCEPTED (200), REJECTED (other 100..599), UNCERTAIN (written
- * but unconfirmed or unreadable). `/rate` is an integer by type; the TV firmware hangs on
+ * [setMediaResult] and the ordinary control commands classify outcomes the same way
+ * ([MediaReply]/[ControlReply]) so the caller never replays an uncertain send: NOT_SENT
+ * (never written), ACCEPTED (200), REJECTED (other 100..599), UNCERTAIN (written but
+ * unconfirmed or unreadable). `/rate` is an integer by type; the TV firmware hangs on
  * fractional rates. TV-pushed `POST /event` messages are dispatched and acked with 200 OK.
  */
 internal class CastController(
@@ -30,6 +31,9 @@ internal class CastController(
     private val port: Int,
 ) {
     enum class MediaReply { ACCEPTED, REJECTED, UNCERTAIN, NOT_SENT }
+
+    /** Outcome of one ordinary control POST; see [MediaReply] for the four states. */
+    enum class ControlReply { ACCEPTED, REJECTED, UNCERTAIN, NOT_SENT }
 
     data class PlaybackInfo(
         val name: String = "",
@@ -172,20 +176,20 @@ internal class CastController(
         }
     }
 
-    fun play(canStart: () -> Boolean = { true }): Boolean = requestOk("POST", "/play", canStart)
+    fun play(canStart: () -> Boolean = { true }): ControlReply = controlRequest("POST", "/play", canStart)
 
-    fun pause(canStart: () -> Boolean = { true }): Boolean = requestOk("POST", "/pause", canStart)
+    fun pause(canStart: () -> Boolean = { true }): ControlReply = controlRequest("POST", "/pause", canStart)
 
-    fun stop(): Boolean = requestOk("POST", "/stop") { true }
+    fun stop(): ControlReply = controlRequest("POST", "/stop") { true }
 
     fun seek(
         millis: Long,
         canStart: () -> Boolean = { true },
-    ): Boolean = requestOk("POST", "/seek?value=$millis", canStart)
+    ): ControlReply = controlRequest("POST", "/seek?value=$millis", canStart)
 
-    fun setVolume(value: Int): Boolean = requestOk("POST", "/volume?value=$value") { true }
+    fun setVolume(value: Int): ControlReply = controlRequest("POST", "/volume?value=$value") { true }
 
-    fun setRate(value: Int): Boolean = requestOk("POST", "/rate?value=$value") { true }
+    fun setRate(value: Int): ControlReply = controlRequest("POST", "/rate?value=$value") { true }
 
     fun playbackInfo(): PlaybackInfo? {
         val response = requestRaw("GET", "/playback-info", null) ?: return null
@@ -193,8 +197,8 @@ internal class CastController(
         val body = response.second
         return PlaybackInfo(
             name = jsonStringField(body, "name"),
-            duration = jsonLongField(body, "duration"),
-            position = jsonLongField(body, "position"),
+            duration = playbackMillis(jsonLongField(body, "duration")),
+            position = playbackMillis(jsonLongField(body, "position")),
             volume = jsonLongField(body, "volume").toInt(),
             rate =
                 Regex(""""rate"\s*:\s*"?([0-9]+)"?""")
@@ -219,13 +223,41 @@ internal class CastController(
         )
     }
 
-    private fun requestOk(
+    /**
+     * TV-reported duration/position are already milliseconds on both the poll and the
+     * `/event` paths (ori.apk only divides by 1000 to render second strings), so they
+     * pass through unchanged — never scale them here.
+     */
+    private fun playbackMillis(reported: Long): Long = reported
+
+    private fun controlRequest(
         method: String,
         uri: String,
         canStart: () -> Boolean,
-    ): Boolean {
-        val response = requestRaw(method, uri, null, canStart = canStart)
-        return response != null && response.first.startsWith("200")
+    ): ControlReply {
+        var writeStarted = false
+        val response =
+            requestRaw(method, uri, null, canStart = canStart) { writeStarted = true }
+        if (!writeStarted) return ControlReply.NOT_SENT
+        return when (val code = response?.first) {
+            null,
+            "",
+            -> {
+                ControlReply.UNCERTAIN
+            }
+
+            "200" -> {
+                ControlReply.ACCEPTED
+            }
+
+            else -> {
+                if (code.toIntOrNull()?.let { it in 100..599 } == true) {
+                    ControlReply.REJECTED
+                } else {
+                    ControlReply.UNCERTAIN
+                }
+            }
+        }
     }
 
     /**
@@ -355,8 +387,8 @@ internal class CastController(
         val state = params["state"].orEmpty()
         onEvent?.invoke(
             state,
-            params["duration"]?.toLongOrNull() ?: 0,
-            params["position"]?.toLongOrNull() ?: 0,
+            playbackMillis(params["duration"]?.toLongOrNull() ?: 0L),
+            playbackMillis(params["position"]?.toLongOrNull() ?: 0L),
             params["volume"]?.toIntOrNull() ?: -1,
             0, // /event pushes carry no rate; the owner keeps its current value.
         )

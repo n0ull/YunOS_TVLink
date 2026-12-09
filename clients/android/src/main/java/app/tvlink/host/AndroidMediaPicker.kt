@@ -16,61 +16,117 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * SAF-backed [MediaPicker]. The app calls [pick] on its IO dispatcher and suspends; the
- * cast panel observes [pendingKind] and launches the system picker on the main thread,
- * then hands the result back through [deliver]. Only one pick may be in flight: a second
- * caller is refused at once instead of hijacking the first picker's result.
+ * The single in-flight SAF pick and its identity. Every [awaitPick] takes the next
+ * monotonic request id; [deliver] only completes the pick carrying that exact id, so a
+ * result from a picker the user already cancelled (or that belonged to a previous
+ * selection) can never be delivered to the next pick — it is dropped as stale.
+ * Pure Kotlin (no Android types) so the identity rules are unit-testable on the JVM.
  */
-class AndroidMediaPicker(
-    context: Context,
-) : MediaPicker {
-    private val appContext = context.applicationContext
+class PendingMediaPicks {
+    data class PendingPick(
+        val requestId: Long,
+        val kind: MediaKind,
+    )
+
+    private class Pending(
+        val pick: PendingPick,
+        val deferred: CompletableDeferred<MediaSource?>,
+    )
+
     private val lock = Any()
-    private var pending: CompletableDeferred<MediaSource?>? = null
+    private var nextRequestId = 0L
+    private var pending: Pending? = null
 
-    private val pendingKindValue = MutableStateFlow<MediaKind?>(null)
+    private val pendingPickValue = MutableStateFlow<PendingPick?>(null)
 
-    /** The kind the app is currently waiting on, or null when no pick is in flight. */
-    val pendingKind: StateFlow<MediaKind?> = pendingKindValue
+    /** The pick currently waiting on the system picker, or null when none is in flight. */
+    val pendingPick: StateFlow<PendingPick?> = pendingPickValue
 
-    override suspend fun pick(kind: MediaKind): MediaSource? {
-        val deferred = CompletableDeferred<MediaSource?>()
-        val admitted =
+    suspend fun awaitPick(kind: MediaKind): MediaSource? {
+        val entry =
             synchronized(lock) {
                 if (pending != null) {
-                    false
+                    null
                 } else {
-                    pending = deferred
-                    pendingKindValue.value = kind
-                    true
+                    val created = Pending(PendingPick(++nextRequestId, kind), CompletableDeferred())
+                    pending = created
+                    pendingPickValue.value = created.pick
+                    created
                 }
-            }
-        if (!admitted) return null
+            } ?: return null
         return try {
-            deferred.await()
+            entry.deferred.await()
         } finally {
             synchronized(lock) {
-                if (pending === deferred) {
+                if (pending === entry) {
                     pending = null
-                    pendingKindValue.value = null
+                    pendingPickValue.value = null
                 }
             }
         }
     }
 
-    /** Completes the in-flight pick (null source = user cancelled). Panel-only. */
-    fun deliver(source: MediaSource?) {
-        val deferred =
+    /** Completes the pick carrying [requestId]; stale ids are dropped (returns false). */
+    fun deliver(
+        requestId: Long,
+        source: MediaSource?,
+    ): Boolean {
+        val entry =
+            synchronized(lock) {
+                val current = pending
+                if (current == null || current.pick.requestId != requestId) {
+                    null
+                } else {
+                    pending = null
+                    pendingPickValue.value = null
+                    current
+                }
+            } ?: return false
+        entry.deferred.complete(source)
+        return true
+    }
+
+    /** Drops the in-flight pick (its suspended caller returns null); no-op when idle. */
+    fun cancelPick() {
+        val entry =
             synchronized(lock) {
                 val current = pending
                 pending = null
-                if (current != null) pendingKindValue.value = null
+                pendingPickValue.value = null
                 current
             }
-        deferred?.complete(source)
+        entry?.deferred?.complete(null)
     }
+}
 
-    /** Wraps a picked [uri] as a lazily-described streaming [MediaSource]. Panel-only entry. */
+/**
+ * SAF-backed [MediaPicker]. The app calls [pick] on its IO dispatcher and suspends; the
+ * host root observes [PendingMediaPicks.pendingPick] and launches the system picker on
+ * the main thread, then hands the result back through [deliver] tagged with the pick's
+ * request id. Only one pick may be in flight: a second caller is refused at once instead
+ * of hijacking the first picker's result.
+ */
+class AndroidMediaPicker(
+    context: Context,
+) : MediaPicker {
+    private val appContext = context.applicationContext
+    private val picks = PendingMediaPicks()
+
+    /** The request currently waiting on the system picker, or null when none is in flight. */
+    val pendingPick: StateFlow<PendingMediaPicks.PendingPick?> = picks.pendingPick
+
+    override suspend fun pick(kind: MediaKind): MediaSource? = picks.awaitPick(kind)
+
+    /** Cancels the in-flight system pick; a late result for its request id is dropped. */
+    override fun cancelPick() = picks.cancelPick()
+
+    /** Completes the pick carrying [requestId] (null source = user cancelled). Host-only. */
+    fun deliver(
+        requestId: Long,
+        source: MediaSource?,
+    ): Boolean = picks.deliver(requestId, source)
+
+    /** Wraps a picked [uri] as a lazily-described streaming [MediaSource]. Host-only entry. */
     fun sourceFor(
         uri: Uri,
         kind: MediaKind,
@@ -128,7 +184,10 @@ private class UriMediaSource(
         return try {
             retriever.setDataSource(context, uri)
             val art = retriever.embeddedPicture ?: return null
-            if (art.isEmpty() || art.size > MAX_COVER_BYTES) return null
+            // Only emptiness is filtered here: the 16 MiB cover limit is Cast's decision
+            // (it copies under a budget and reports the rejection), so an oversized cover
+            // must reach it instead of being silently dropped here.
+            if (art.isEmpty()) return null
             if (isPng(art)) {
                 BytesMediaSource("cover.png", "image/png", art)
             } else {
@@ -151,10 +210,6 @@ private class UriMediaSource(
             bytes[5] == 0x0A.toByte() &&
             bytes[6] == 0x1A.toByte() &&
             bytes[7] == 0x0A.toByte()
-
-    private companion object {
-        const val MAX_COVER_BYTES = 16 * 1024 * 1024
-    }
 }
 
 /** [MediaInput] over a blocking stream; [read] runs on the app's IO dispatcher. */

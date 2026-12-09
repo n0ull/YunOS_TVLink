@@ -11,13 +11,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * The actual endpoints of an accepted session socket, in canonical IP text form. [isIpv6]
- * describes the remote (TV) address family, which the local address shares on a LAN link.
+ * The actual endpoints of an accepted session socket. [localHost]/[remoteHost] are the
+ * canonical, zone-stripped text form for source comparison and for URLs handed to the TV;
+ * [localBindHost]/[remoteDialHost] keep an IPv6 `%zone` so a later dial/bind on that
+ * interface works for link-local peers. [isIpv6] describes the remote (TV) address
+ * family, which the local address shares on a LAN link.
  */
 data class SessionEndpoints(
     val localHost: String,
     val remoteHost: String,
     val isIpv6: Boolean,
+    val localBindHost: String = localHost,
+    val remoteDialHost: String = remoteHost,
 )
 
 data class IdcDeviceInfo(
@@ -208,6 +213,8 @@ class IdcTransport internal constructor(
                                 localHost = IpAddresses.canonical(established.localAddress),
                                 remoteHost = IpAddresses.canonical(established.inetAddress),
                                 isIpv6 = established.inetAddress is java.net.Inet6Address,
+                                localBindHost = IpAddresses.endpointHost(established.localAddress),
+                                remoteDialHost = IpAddresses.endpointHost(established.inetAddress),
                             )
                         isOpen = true
                         if (startSession) startSessionThreads(established)

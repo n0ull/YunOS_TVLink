@@ -358,6 +358,8 @@ class DeviceSelection internal constructor(
                 remoteHost = endpoints.remoteHost,
                 isIpv6 = endpoints.isIpv6,
                 projectionPort = session.routeProjectionPort,
+                localBindHost = endpoints.localBindHost,
+                remoteDialHost = endpoints.remoteDialHost,
             )
         }
 

@@ -2,6 +2,8 @@ package app.tvlink.host
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -32,6 +34,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +54,7 @@ import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
 import app.tvlink.app.GamepadAxes
+import app.tvlink.app.MediaKind
 import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
 import app.tvlink.app.PropertyView
@@ -95,6 +99,9 @@ fun TvLinkHost() {
             }
         }
     }
+    // The SAF launcher lives at the host root (not inside the cast tab): switching
+    // pages while the system picker is open must not lose the result callback.
+    MediaPickerLauncher(picker = services.androidMediaPicker)
     val snapshot by app.state.collectAsStateWithLifecycle()
     val mainScreen = snapshot.screen as? Screen.Main
     // 返回键：子页回上一级、非遥控根页回遥控页；遥控根页与设备页交给系统退出。
@@ -110,6 +117,33 @@ fun TvLinkHost() {
         )
     } else {
         DevicePickerScreen(app)
+    }
+}
+
+/**
+ * Launches the system picker for the app's in-flight request at the host root and
+ * delivers the result tagged with that request's id, so a stale result (picker opened
+ * for a cancelled/superseded pick) is dropped instead of completing a later pick.
+ */
+@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
+@Composable
+private fun MediaPickerLauncher(picker: AndroidMediaPicker) {
+    val pendingPick by picker.pendingPick.collectAsState()
+    var launchedRequestId by remember { mutableStateOf(0L) }
+    var launchedKind by remember { mutableStateOf(MediaKind.VIDEO) }
+    val launcher =
+        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            picker.deliver(launchedRequestId, uri?.let { picker.sourceFor(it, launchedKind) })
+        }
+    LaunchedEffect(pendingPick) {
+        val pick = pendingPick ?: return@LaunchedEffect
+        launchedRequestId = pick.requestId
+        launchedKind = pick.kind
+        try {
+            launcher.launch(pickerMime(pick.kind))
+        } catch (_: Exception) {
+            picker.deliver(pick.requestId, null)
+        }
     }
 }
 
