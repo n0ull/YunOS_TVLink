@@ -254,10 +254,6 @@ class IdcTransport internal constructor(
         permission: () -> Boolean = { true },
     ): CompletableDeferred<WriteResult> = enqueueFrames(listOf(PendingFrame(packetId, body)), management, permission)
 
-    /** VConn packet ids that only the module-write path may emit; the generic command path refuses them. */
-    fun isVConnPacket(packetId: Int): Boolean =
-        packetId == IdcConst.ID_VCONN_SYN || packetId == IdcConst.ID_VCONN_DATA || packetId == IdcConst.ID_VCONN_FIN
-
     /**
      * Queues several frames as one FIFO task. [permission] is re-checked before every frame.
      * One ordinary quota slot covers the whole task, released when the task settles or is
@@ -269,7 +265,7 @@ class IdcTransport internal constructor(
         management: Boolean = false,
         permission: () -> Boolean = { true },
     ): CompletableDeferred<WriteResult> {
-        if (frames.any { isVConnPacket(it.packetId) }) {
+        if (frames.any { IdcCodec.isVConnPacket(it.packetId) }) {
             return CompletableDeferred(WriteResult.NotWritten("VConnModuleOnly"))
         }
         if (frames.isEmpty()) {

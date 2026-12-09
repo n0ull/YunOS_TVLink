@@ -1,11 +1,24 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.AppSnapshot
 import app.tvlink.app.AppsAction.AskUninstall
 import app.tvlink.app.AppsAction.ConfirmUninstall
 import app.tvlink.app.AppsAction.Open
+import app.tvlink.app.AppsOperationKind
+import app.tvlink.app.AppsReadiness
+import app.tvlink.app.AppsStage
+import app.tvlink.app.Channel
+import app.tvlink.app.ChannelPhase
+import app.tvlink.app.DeviceCard
+import app.tvlink.app.DeviceSource
+import app.tvlink.app.MediaKind
+import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult.Unconfirmed
 import app.tvlink.app.PropertyResult.Value
 import app.tvlink.app.Screen.Main
+import app.tvlink.app.Severity
+import app.tvlink.app.Tab
+import app.tvlink.app.TvApp
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -74,13 +87,21 @@ class AppsSettingsLifecycleAcceptanceTest {
     fun `S12 actions are not sent before the module is ready`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = connect(app, env, ib = false) { modules += appStoreModule }
+                // Hold the system-info reply from the start so readiness cannot
+                // race the Open action below.
+                val systemGate = java.util.concurrent.CountDownLatch(1)
+                val host =
+                    connect(app, env, ib = false) {
+                        modules += appStoreModule
+                        (this as FakeHost).appsSystemGate = systemGate
+                    }
                 app.openMore(MorePage.APPS)
 
                 app.apps(Open("a.pkg", app.state.value.idc.selectionId))
                 advance(100)
 
                 assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 14 })
+                systemGate.countDown()
             }
         }
 
@@ -139,7 +160,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
                 app.openInstallDialog()
 
-                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk", app.state.value.idc.selectionId)
+                app.submitInstall("a.pkg", "http://127.0.0.10/a.apk", app.state.value.idc.selectionId)
                 advance(1_000)
 
                 val install =
@@ -166,7 +187,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 advance(10)
                 val confirmation = assertNotNull(app.state.value.apps.confirmation)
 
-                val second = connect(app, env, ip = "192.168.1.21", ib = false) { modules += appStoreModule }
+                val second = connect(app, env, ip = "127.0.0.2", ib = false) { modules += appStoreModule }
                 advance(100)
 
                 assertNull(app.state.value.apps.confirmation)
@@ -189,7 +210,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
 
                 app.openInstallDialog()
-                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk", app.state.value.idc.selectionId)
+                app.submitInstall("a.pkg", "http://127.0.0.10/a.apk", app.state.value.idc.selectionId)
                 advance(1_000)
                 val installed =
                     app.state.value.apps.operations.filter {
@@ -238,18 +259,44 @@ class AppsSettingsLifecycleAcceptanceTest {
                 val job = backgroundScope.launch { app.state.collect { recorded += it } }
                 val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
+                // Hold the list reply until LOADING is observed: StateFlow collection
+                // would otherwise legally conflate the LOADING publication away.
+                val listGate = java.util.concurrent.CountDownLatch(1)
+                (host as FakeHost).appsListGate = listGate
                 app.openMore(MorePage.APPS)
+                awaitCondition {
+                    recorded.any { it.apps.readiness == AppsReadiness.LOADING }
+                }
+                listGate.countDown()
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
                 advance(200)
                 job.cancel()
                 runCurrent()
 
+                // C6 torn = a new channel view beside a stale apps view (NO_CONNECTION),
+                // or the module waiting regressing after system-info progress. Whether the
+                // first CONNECTED snapshot already knows the module depends on the race
+                // between the broadcast frame's turn and the acceptance turn, so
+                // WAITING_FOR_MODULE is only legitimate before that progress.
                 assertTrue(
                     recorded.none { snapshot ->
                         snapshot.idc.phase == ChannelPhase.CONNECTED &&
-                            snapshot.apps.readiness == AppsReadiness.WAITING_FOR_MODULE
+                            snapshot.apps.readiness == AppsReadiness.NO_CONNECTION
                     },
                     "torn acceptance snapshot must never be published",
+                )
+                val firstWaitingSystem =
+                    recorded.indexOfFirst {
+                        it.apps.readiness == AppsReadiness.WAITING_FOR_SYSTEM_INFO
+                    }
+                assertTrue(
+                    recorded.withIndex().none { (index, snapshot) ->
+                        snapshot.apps.readiness == AppsReadiness.WAITING_FOR_MODULE &&
+                            firstWaitingSystem >= 0 &&
+                            index > firstWaitingSystem
+                    },
+                    "apps readiness must not regress to waiting-for-module: " +
+                        recorded.map { it.apps.readiness },
                 )
                 val readinessSequence = recorded.map { snapshot -> snapshot.apps.readiness }
                 val firstLoading = readinessSequence.indexOf(AppsReadiness.LOADING)
@@ -327,53 +374,169 @@ class AppsSettingsLifecycleAcceptanceTest {
             }
         }
 
+    /** S14 设置与关于：发现卡片携带 MAC，连接后设置页快照齐全，投屏服务信息同步进设置。 */
+    @Test
+    fun `S14 settings show the discovered device snapshot and cast server info`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = env.lan.addHost("127.0.0.1", "客厅电视")
+                host.model = "M638_ALI"
+                host.mac = "AA:BB:CC:DD:EE:FF"
+                host.ibVersion = 329
+                app.start()
+                app.searchDevices()
+                awaitCondition { app.state.value.devices.size == 1 }
+
+                val card =
+                    app.state.value.devices
+                        .single()
+                assertEquals("AA:BB:CC:DD:EE:FF", card.mac)
+                app.connect(card)
+                awaitCondition {
+                    app.state.value.idc.phase == ChannelPhase.CONNECTED &&
+                        app.state.value.ib.phase == ChannelPhase.CONNECTED
+                }
+
+                val settings = app.state.value.settings
+                assertEquals("127.0.0.1", settings.ip)
+                assertEquals("客厅电视", settings.deviceName)
+                assertEquals("M638_ALI", settings.deviceModel)
+                assertEquals("AA:BB:CC:DD:EE:FF", settings.mac)
+                assertEquals("3.29", settings.ibVersion)
+                assertEquals(env.appVersion, settings.appVersion)
+
+                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                app.pickMedia(MediaKind.VIDEO)
+                awaitCondition { app.state.value.settings.serverInfo != null }
+                val serverInfo = assertNotNull(app.state.value.settings.serverInfo)
+                assertEquals("127", serverInfo.features)
+                assertEquals("1.0", serverInfo.protocolVers)
+                assertEquals("3.2.0", serverInfo.serverVers)
+                assertEquals("2100302020", serverInfo.serverCode)
+                assertEquals("客厅电视", serverInfo.displayName)
+                assertNotNull(app.state.value.settings.mediaServerUrl)
+            }
+        }
+
     /** S14 设置与关于：设备名缺失时回退到 IP。 */
     @Test
     fun `S14 settings fall back to the IP as device name`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "")
+                env.lan.addHost("127.0.0.1", "")
                 app.start()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
 
-                assertEquals("192.168.1.20", app.state.value.settings.deviceName)
+                assertEquals("127.0.0.1", app.state.value.settings.deviceName)
             }
         }
 
     // ------------------------------------------------------------------ S15
 
-    /** S15 提示：容量 3，普通提示满时丢弃最旧的。 */
+    /** S15 提示（经产品入口）：容量 3 丢弃最旧、连续相同合并、按 ID 确认且迟到 ID 被忽略。 */
     @Test
-    fun `S15 notices keep at most three and drop the oldest`() {
-        val policy = createNoticePolicy()
-        listOf("a", "b", "c", "d").forEach { policy.push(Notice(it)) }
+    fun `S15 notices keep at most three drop the oldest merge duplicates and ignore late ids`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                env.lan.mdnsResponds = false
+                env.lan.addHost("127.0.0.1", "TV")
+                app.start()
+                app.searchDevices()
+                awaitCondition {
+                    app.state.value.notices
+                        .isNotEmpty()
+                }
+                val mdnsNotice =
+                    app.state.value.notices
+                        .single()
 
-        assertEquals(listOf("b", "c", "d"), policy.drain().map { it.text })
-    }
+                // Same text twice in a row merges into the first entry (one id).
+                val staleCard =
+                    DeviceCard(ip = "127.0.0.1", name = "TV", source = DeviceSource.SCAN, scanId = 999_999)
+                app.connect(staleCard)
+                app.connect(staleCard)
+                advance(10)
+                assertEquals(
+                    listOf(mdnsNotice.text, "搜索结果已失效，请重新选择设备"),
+                    app.state.value.notices
+                        .map { it.text },
+                )
 
-    /** S15 提示：新错误清空排队中的普通提示。 */
+                // A third distinct normal notice fills the queue; a fourth drops the oldest.
+                app.retry(Channel.IDC, 999_999)
+                advance(10)
+                app.stopSearch()
+                app.searchDevices()
+                awaitCondition {
+                    app.state.value.notices.size == 3 &&
+                        app.state.value.notices
+                            .last()
+                            .text == mdnsNotice.text &&
+                        !app.state.value.notices
+                            .any { it.id == mdnsNotice.id }
+                }
+                assertEquals(
+                    listOf("搜索结果已失效，请重新选择设备", "设备已切换，请重试", mdnsNotice.text),
+                    app.state.value.notices
+                        .map { it.text },
+                )
+                val ids =
+                    app.state.value.notices
+                        .map { it.id }
+                assertTrue(ids.zipWithNext().all { (a, b) -> b > a }, "notice ids must increase: $ids")
+
+                // The evicted head's late acknowledgement is ignored, newer notices stay.
+                app.acknowledgeNotice(mdnsNotice.id)
+                advance(10)
+                assertEquals(3, app.state.value.notices.size)
+
+                // Acknowledging the current head by id removes exactly that notice.
+                val head =
+                    app.state.value.notices
+                        .first()
+                app.acknowledgeNotice(head.id)
+                assertEquals(
+                    listOf("设备已切换，请重试", mdnsNotice.text),
+                    app.state.value.notices
+                        .map { it.text },
+                )
+            }
+        }
+
+    /** S15 提示（经产品入口）：错误提示清空排队中的普通提示。 */
     @Test
-    fun `S15 an error clears queued normal notices`() {
-        val policy = createNoticePolicy()
-        policy.push(Notice("a"))
-        policy.push(Notice("b"))
+    fun `S15 an error notice clears queued normal notices`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                env.lan.mdnsResponds = false
+                env.lan.addHost("127.0.0.1", "TV")
+                app.start()
+                app.searchDevices()
+                awaitCondition {
+                    app.state.value.notices
+                        .isNotEmpty()
+                }
+                app.connect(
+                    DeviceCard(ip = "127.0.0.1", name = "TV", source = DeviceSource.SCAN, scanId = 999_999),
+                )
+                advance(10)
+                assertEquals(2, app.state.value.notices.size)
 
-        policy.push(Notice("boom", Severity.ERROR))
-        policy.push(Notice("c"))
-
-        assertEquals(listOf("boom", "c"), policy.drain().map { it.text })
-    }
-
-    /** S15 提示：连续相同文本合并为一条。 */
-    @Test
-    fun `S15 identical consecutive notices are merged`() {
-        val policy = createNoticePolicy()
-        policy.push(Notice("same"))
-        policy.push(Notice("same"))
-
-        assertEquals(listOf("same"), policy.drain().map { it.text })
-    }
+                // A failing history save after connect raises the error notice,
+                // which must clear both queued normal notices.
+                env.failHistorySaves = true
+                app.connect("127.0.0.1")
+                awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
+                awaitCondition {
+                    app.state.value.notices
+                        .any { it.severity == Severity.ERROR }
+                }
+                val notices = app.state.value.notices
+                assertEquals(1, notices.size)
+                assertEquals("设备历史尚未保存，下次启动可能需要重新选择", notices.single().text)
+            }
+        }
 
     // ------------------------------------------------------------------ S16
 

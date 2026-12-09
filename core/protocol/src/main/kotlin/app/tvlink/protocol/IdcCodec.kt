@@ -105,6 +105,10 @@ data class LoginResponse(
  * then the body.
  */
 object IdcCodec {
+    /** VConn packet ids that only the module-write path may emit; the generic command path refuses them. */
+    fun isVConnPacket(packetId: Int): Boolean =
+        packetId == IdcConst.ID_VCONN_SYN || packetId == IdcConst.ID_VCONN_DATA || packetId == IdcConst.ID_VCONN_FIN
+
     data class Frame(
         val packetId: Int,
         val key: Int,

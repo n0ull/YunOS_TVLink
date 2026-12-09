@@ -15,12 +15,12 @@ import app.tvlink.app.CastCache
 import app.tvlink.app.FileCastCache
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.MediaPicker
+import app.tvlink.app.MonotonicClock
 import app.tvlink.app.PlatformServices
 import app.tvlink.app.ScreenshotImages
-import app.tvlink.link.MonotonicClock
-import app.tvlink.link.SystemMonotonicClock
-import app.tvlink.link.WifiIdentity
-import app.tvlink.link.WifiObservation
+import app.tvlink.app.SystemMonotonicClock
+import app.tvlink.app.WifiIdentity
+import app.tvlink.app.WifiObservation
 import java.io.File
 import java.net.Inet4Address
 import kotlinx.coroutines.CoroutineDispatcher

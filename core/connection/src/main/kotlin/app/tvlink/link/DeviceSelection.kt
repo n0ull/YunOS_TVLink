@@ -450,7 +450,7 @@ class DeviceSelection internal constructor(
         body: ByteArray,
     ): IdcFrameAdmission =
         synchronized(lock) {
-            if (transportIsVConnPacket(packetId)) {
+            if (IdcCodec.isVConnPacket(packetId)) {
                 return@synchronized IdcFrameAdmission.Unavailable
             }
             val (session, transport) =
@@ -465,9 +465,6 @@ class DeviceSelection internal constructor(
                 DeviceIdcFrameWriterHandle(deferred, revoked, selectionId, session.sessionId),
             )
         }
-
-    private fun transportIsVConnPacket(packetId: Int): Boolean =
-        packetId == IdcConst.ID_VCONN_SYN || packetId == IdcConst.ID_VCONN_DATA || packetId == IdcConst.ID_VCONN_FIN
 
     /**
      * Admits one module payload on the exact module instance the caller observed; the
@@ -762,7 +759,8 @@ class DeviceSelection internal constructor(
     ): Session =
         when (lane.channel) {
             Channel.IDC -> {
-                val (host, port) = ports.sessionEndpoint(target.ip, ports.idc)
+                val host = target.ip
+                val port = ports.idcPortFor(host) ?: ports.idc
                 Session.Idc(attempt, sessionId).also { session ->
                     session.transport =
                         IdcTransport(
@@ -776,7 +774,8 @@ class DeviceSelection internal constructor(
             }
 
             Channel.IB -> {
-                val (host, port) = ports.sessionEndpoint(target.ip, ports.ib)
+                val host = target.ip
+                val port = ports.ibPortFor(host) ?: ports.ib
                 Session.Ib(attempt, sessionId).also { session ->
                     session.transport =
                         IbTransport(

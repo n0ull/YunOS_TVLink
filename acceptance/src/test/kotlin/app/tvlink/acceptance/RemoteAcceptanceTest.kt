@@ -1,5 +1,9 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.Channel
+import app.tvlink.app.GamepadAxes
+import app.tvlink.app.RemoteKey
+import app.tvlink.app.RemoteMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse

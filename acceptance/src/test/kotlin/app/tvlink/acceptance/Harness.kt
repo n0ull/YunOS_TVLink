@@ -2,11 +2,23 @@
 
 package app.tvlink.acceptance
 
-import app.tvlink.link.MonotonicClock
-import app.tvlink.protocol.IbCodec
-import app.tvlink.protocol.IbConst
-import app.tvlink.protocol.IdcCodec
-import app.tvlink.protocol.IdcConst
+import app.tvlink.app.Channel
+import app.tvlink.app.ChannelPhase
+import app.tvlink.app.ConnectionPorts
+import app.tvlink.app.DeviceTarget
+import app.tvlink.app.FileCastCache
+import app.tvlink.app.HistoryStorage
+import app.tvlink.app.MediaInput as ProductMediaInput
+import app.tvlink.app.MediaKind
+import app.tvlink.app.MediaPicker as ProductMediaPicker
+import app.tvlink.app.MediaSource as ProductMediaSource
+import app.tvlink.app.MonotonicClock
+import app.tvlink.app.PlatformServices
+import app.tvlink.app.ScreenshotImages
+import app.tvlink.app.ScreenshotSaveResult
+import app.tvlink.app.TvLinkApp
+import app.tvlink.app.WifiObservation
+import app.tvlink.app.createApp
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
@@ -58,6 +70,8 @@ class FakeHost(
 ) : Host {
     override var model: String = ""
 
+    override var mac: String = ""
+
     @Volatile
     override var idcAvailable: Boolean = true
 
@@ -85,6 +99,14 @@ class FakeHost(
 
     @Volatile
     var idcLoginGate: CountDownLatch? = null
+
+    /** When set, the appstore list reply waits for this latch (snapshot-sequence tests). */
+    @Volatile
+    var appsListGate: CountDownLatch? = null
+
+    /** When set, the appstore system-info reply waits for this latch (not-ready tests). */
+    @Volatile
+    var appsSystemGate: CountDownLatch? = null
 
     private val messages = mutableListOf<TvMessage>()
     private val screenshots = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
@@ -117,8 +139,8 @@ class FakeHost(
     }
 
     // --- Scripted IDC server on loopback -------------------------------------
-    // The product dials real sockets; the fake LAN address is routed to this port by the
-    // acceptance adapter, so each host answers IDC logins like a TV would.
+    // Each host listens on its own real loopback address; the product dials that exact
+    // address and reaches this listener through ConnectionPorts port overrides.
 
     private val idcServerSocket = scriptedServerSocket(ip)
 
@@ -185,7 +207,7 @@ class FakeHost(
 
     private fun handleIdcSession(socket: Socket) {
         if (!idcAvailable) return
-        val reader = IdcCodec.FrameReader(socket.getInputStream())
+        val reader = WireFrameReader(socket.getInputStream())
         reader.readFrame() ?: return
         idcLoginGate?.await()
         val output = socket.getOutputStream()
@@ -201,13 +223,13 @@ class FakeHost(
                 """{"m_name":${jsonString(moduleName)},"m_ver":1,"m_extprop":"","m_id":$moduleId,"isOnline":true}"""
             writeIdcFrame(
                 output,
-                IdcCodec.encodeFrame(IdcConst.ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
+                wireFrame(ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
             )
         }
         while (true) {
             val frame = reader.readFrame() ?: break
-            if (frame.packetId == IdcConst.ID_HEARTBEAT) {
-                writeIdcFrame(output, IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, frame.key, frame.body))
+            if (frame.packetId == ID_HEARTBEAT) {
+                writeIdcFrame(output, wireFrame(ID_HEARTBEAT, frame.key, frame.body))
             } else {
                 recordIdcFrame(frame, moduleIds, output)
             }
@@ -215,47 +237,62 @@ class FakeHost(
     }
 
     private fun recordIdcFrame(
-        frame: IdcCodec.Frame,
+        frame: WireFrame,
         moduleIds: Map<String, Int>,
         output: java.io.OutputStream,
     ) {
         when (frame.packetId) {
-            IdcConst.ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
-            IdcConst.ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds, output)
-            IdcConst.ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
-            IdcConst.ID_CMD_SCREENSHOT_REQ -> recordScreenshotRequestFrame(frame, output)
-            IdcConst.ID_CMD_LAUNCH_STH -> recordLaunchSthFrame(frame)
+            ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
+            ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds, output)
+            ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
+            ID_CMD_SCREENSHOT_REQ -> recordScreenshotRequestFrame(frame, output)
+            ID_CMD_LAUNCH_STH -> recordLaunchSthFrame(frame)
             else -> Unit
         }
     }
 
-    private fun recordIdcKeyFrame(frame: IdcCodec.Frame) {
+    private fun recordIdcKeyFrame(frame: WireFrame) {
         if (frame.body.size < 8) return
         val body = ByteBuffer.wrap(frame.body)
         val keyCode = body.int
         val keyOp = body.int
+        // OpCmd_Key operations: 0 click, 1 down, 2 up.
         val pressed =
             when (keyOp) {
-                IdcConst.KEY_OP_CLICK -> null
-                IdcConst.KEY_OP_DOWN -> true
-                IdcConst.KEY_OP_UP -> false
+                0 -> null
+                1 -> true
+                2 -> false
                 else -> return
             }
         record(TvMessage.Key(Channel.IDC, keyCode, pressed))
     }
 
-    private fun recordLaunchSthFrame(frame: IdcCodec.Frame) {
-        val request =
-            try {
-                IdcCodec.decodeLaunchSthBody(frame.body)
-            } catch (_: Exception) {
-                return
-            }
-        record(TvMessage.LaunchSth(request.launchType, request.action, request.extraStr))
+    private fun recordLaunchSthFrame(frame: WireFrame) {
+        val head = readLpStrings(frame.body).firstOrNull() ?: return
+        val launchType =
+            Regex(""""launch_type":(-?\d+)""")
+                .find(head)
+                ?.groupValues
+                ?.get(1)
+                ?.toIntOrNull() ?: return
+        val action =
+            Regex(""""action":"((?:\\.|[^"\\])*)"""")
+                .find(head)
+                ?.groupValues
+                ?.get(1)
+                ?.let { unescapeJson(it) } ?: return
+        val extraStr =
+            Regex(""""extra_str":"((?:\\.|[^"\\])*)"""")
+                .find(head)
+                ?.groupValues
+                ?.get(1)
+                ?.let { unescapeJson(it) }
+                .orEmpty()
+        record(TvMessage.LaunchSth(launchType, action, extraStr))
     }
 
     private fun recordVConnDataFrame(
-        frame: IdcCodec.Frame,
+        frame: WireFrame,
         moduleIds: Map<String, Int>,
         output: java.io.OutputStream,
     ) {
@@ -310,10 +347,12 @@ class FakeHost(
                 .orEmpty()
         when (type) {
             40 -> {
+                appsSystemGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 sendAppsPayload(output, moduleId, 41, requestId, "{}")
             }
 
             4 -> {
+                appsListGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 val pages = drainAppsPages()
                 if (pages.isEmpty()) {
                     sendAppsPayload(output, moduleId, 5, requestId, """{"apps":[],"isFinished":true}""")
@@ -395,11 +434,7 @@ class FakeHost(
                 .array()
         writeIdcFrame(
             output,
-            IdcCodec.encodeFrame(
-                IdcConst.ID_VCONN_DATA,
-                ACCEPTANCE_CONN_KEY,
-                IdcCodec.encodeVConnDataBody(moduleId, payload),
-            ),
+            wireFrame(ID_VCONN_DATA, ACCEPTANCE_CONN_KEY, lpStringBody("""{"mid":$moduleId}""") + payload),
         )
     }
 
@@ -424,7 +459,7 @@ class FakeHost(
     }
 
     private fun recordSysPropRequestFrame(
-        frame: IdcCodec.Frame,
+        frame: WireFrame,
         output: java.io.OutputStream,
     ) {
         val requestIds = readLpStrings(frame.body)
@@ -451,11 +486,11 @@ class FakeHost(
             ByteBuffer.allocate(lpStringBody("""{"cmdReqID":$cmdReqId}""").size + lpStringBody(params).size)
         body.put(lpStringBody("""{"cmdReqID":$cmdReqId}"""))
         body.put(lpStringBody(params))
-        writeIdcFrame(output, IdcCodec.encodeFrame(IdcConst.ID_CMD_SYSPROP_RESP, ACCEPTANCE_CONN_KEY, body.array()))
+        writeIdcFrame(output, wireFrame(ID_CMD_SYSPROP_RESP, ACCEPTANCE_CONN_KEY, body.array()))
     }
 
     private fun recordScreenshotRequestFrame(
-        frame: IdcCodec.Frame,
+        frame: WireFrame,
         output: java.io.OutputStream,
     ) {
         val requests = readLpStrings(frame.body)
@@ -468,14 +503,15 @@ class FakeHost(
                 ?.toIntOrNull() ?: return
         record(TvMessage.ScreenshotRequest(cmdReqId))
         val jpeg = screenshots.poll() ?: return
-        writeIdcFrame(
-            output,
-            IdcCodec.encodeFrame(
-                IdcConst.ID_CMD_SCREENSHOT_RESP,
-                ACCEPTANCE_CONN_KEY,
-                IdcCodec.encodeScreenshotResponseBody(cmdReqId, jpeg),
-            ),
-        )
+        // Cmd_ScreenShot response body: LPString cmdReqID, LPString dummy, LPBytes JPEG.
+        val head = lpStringBody("""{"cmdReqID":$cmdReqId}""")
+        val dummy = lpStringBody("""{"dummy":0}""")
+        val responseBody = ByteBuffer.allocate(head.size + dummy.size + 4 + jpeg.size)
+        responseBody.put(head)
+        responseBody.put(dummy)
+        responseBody.putInt(jpeg.size)
+        responseBody.put(jpeg)
+        writeIdcFrame(output, wireFrame(ID_CMD_SCREENSHOT_RESP, ACCEPTANCE_CONN_KEY, responseBody.array()))
     }
 
     private fun lpStringBody(value: String): ByteArray {
@@ -571,12 +607,7 @@ class FakeHost(
         }
     }
 
-    private fun scriptedServerSocket(ip: String): ServerSocket =
-        if (':' in ip) {
-            ServerSocket(0, 50, InetAddress.getByName(ip))
-        } else {
-            ServerSocket(0)
-        }
+    private fun scriptedServerSocket(ip: String): ServerSocket = ServerSocket(0, 50, InetAddress.getByName(ip))
 
     private fun serveCast() {
         while (castServerRunning.get()) {
@@ -739,9 +770,9 @@ class FakeHost(
 
     private fun handleIbSession(socket: Socket) {
         if (!ibAvailable) return
-        val reader = IbCodec.FrameReader(socket.getInputStream())
+        val reader = IbWireReader(socket.getInputStream())
         val firstFrame = reader.readFrame() ?: return
-        val isHelloRequest = firstFrame.type == IbConst.REQ_HELLO
+        val isHelloRequest = firstFrame.type == IB_REQ_HELLO
         if (isHelloRequest) {
             socket.getOutputStream().write(helloResponseFrame())
             socket.getOutputStream().flush()
@@ -754,11 +785,11 @@ class FakeHost(
         }
     }
 
-    private fun recordIbFrame(frame: IbCodec.Frame) {
+    private fun recordIbFrame(frame: IbWireFrame) {
         when (frame.type) {
-            IbConst.PROTO_MOUSE -> recordIbMouseFrame(frame.body)
-            IbConst.PROTO_JOYSTICK -> parseIbJoystickFrame(frame.body)?.let { record(it) }
-            IbConst.REQ_CHANGETYPE -> bracketInts(frame.body).firstOrNull()?.let { record(TvMessage.ChangeType(it)) }
+            IB_PROTO_MOUSE -> recordIbMouseFrame(frame.body)
+            IB_PROTO_JOYSTICK -> parseIbJoystickFrame(frame.body)?.let { record(it) }
+            IB_REQ_CHANGETYPE -> bracketInts(frame.body).firstOrNull()?.let { record(TvMessage.ChangeType(it)) }
         }
         // Keepalive, module-info and other link frames are consumed silently.
     }
@@ -797,14 +828,8 @@ class FakeHost(
             ibVersion?.let { versionCode -> "${versionCode / 100}.${(versionCode % 100).toString().padStart(2, '0')}" }
                 ?: ""
         val body = """{"ver":"$version", "sid":-310}""".toByteArray(Charsets.UTF_8)
-        val frame = ByteBuffer.allocate(IbCodec.HEADER_SIZE + body.size)
-        frame.putInt(IbConst.MAGIC)
-        frame.putInt(body.size)
-        frame.putInt(IbConst.RSP_MASK or IbConst.REQ_HELLO)
-        frame.putInt(0) // reserve: real TVs send 0 downstream
-        frame.putInt(0) // checksum: likewise unchecked on receive
-        frame.put(body)
-        return frame.array()
+        // Downstream reserve/checksum are 0 on real TVs; the product does not validate them.
+        return ibWireFrame(IB_RSP_MASK or IB_REQ_HELLO, body)
     }
 
     private fun loginResponseFrame(): ByteArray {
@@ -824,11 +849,32 @@ class FakeHost(
         body.putInt(jsonBytes.size)
         body.put(jsonBytes)
         if (projection != null) body.putInt(projection.size).put(projection)
-        return IdcCodec.encodeFrame(IdcConst.ID_LOGIN_RESP, ACCEPTANCE_CONN_KEY, body.array())
+        return wireFrame(ID_LOGIN_RESP, ACCEPTANCE_CONN_KEY, body.array())
     }
 
     private fun jsonString(value: String): String {
-        val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        // Escape non-ASCII as \uXXXX: cast HTTP bodies are read as ISO-8859-1 by the
+        // product, so raw UTF-8 names would mojibake in /server-info display_name.
+        val escaped = StringBuilder()
+        for (char in value) {
+            when (char) {
+                '\\' -> {
+                    escaped.append("\\\\")
+                }
+
+                '"' -> {
+                    escaped.append("\\\"")
+                }
+
+                else -> {
+                    if (char.code < 0x20 || char.code > 0x7E) {
+                        escaped.append("\\u%04x".format(char.code))
+                    } else {
+                        escaped.append(char)
+                    }
+                }
+            }
+        }
         return "\"$escaped\""
     }
 
@@ -929,16 +975,122 @@ class TestEnvironment(
 
     override var castWriteTimeoutMillis: Long = 3_000L
 
+    /** When true, history saves fail: drives the S15 error-priority path through the app. */
+    var failHistorySaves: Boolean = false
+
     override fun close() {
         lan.closeServers()
         root.toFile().deleteRecursively()
     }
 }
 
+/**
+ * The product assembly for acceptance: a harness-implemented [PlatformServices] fed
+ * straight into the product `createApp`. TVs are selected by their real loopback
+ * address; only their ports are overridden through [ConnectionPorts].
+ */
+fun TestEnvironment.platformServices(historyStorageOverride: HistoryStorage? = null): PlatformServices {
+    val environment = this
+    val historyDelegate = FileHistoryStorage(historyFile())
+    return object : PlatformServices {
+        override val clock: MonotonicClock = environment.clock
+        override val discoveryInput = LanDiscoveryInput(environment.lan, environment.dispatcher)
+        override val wifiObservations = environment.network.events
+        override val dispatcher = environment.dispatcher
+        override val historyStorage: HistoryStorage =
+            historyStorageOverride
+                ?: object : HistoryStorage {
+                    override suspend fun load() = historyDelegate.load()
+
+                    override suspend fun replace(target: app.tvlink.app.DeviceTarget?): Boolean =
+                        if (environment.failHistorySaves) false else historyDelegate.replace(target)
+                }
+        override val ports: ConnectionPorts =
+            ConnectionPorts(
+                idcPortFor = { ip -> environment.lan.idcPortFor(ip) },
+                ibPortFor = { ip -> environment.lan.ibPortFor(ip) },
+                castPortFor = { ip -> environment.lan.castPortFor(ip) },
+            )
+        override val appVersion: String = environment.appVersion
+        override val screenshotImages: ScreenshotImages =
+            object : ScreenshotImages {
+                // Static JPEG marker check (SOI..EOI); corrupt samples are rejected
+                // without any image decoder, and saved bytes are compared verbatim.
+                override fun isDecodable(jpeg: ByteArray): Boolean =
+                    jpeg.size >= 4 &&
+                        jpeg[0] == 0xFF.toByte() &&
+                        jpeg[1] == 0xD8.toByte() &&
+                        jpeg[jpeg.size - 2] == 0xFF.toByte() &&
+                        jpeg[jpeg.size - 1] == 0xD9.toByte()
+
+                override suspend fun save(jpeg: ByteArray): ScreenshotSaveResult =
+                    runCatching {
+                        var millis = environment.clock.nowMillis()
+                        var target = environment.picturesDir.resolve("tv-shot-$millis.jpg")
+                        while (Files.exists(target)) {
+                            millis++
+                            target = environment.picturesDir.resolve("tv-shot-$millis.jpg")
+                        }
+                        Files.createDirectories(environment.picturesDir)
+                        Files.write(target, jpeg)
+                        ScreenshotSaveResult.Saved
+                    }.getOrElse { error -> ScreenshotSaveResult.Failed(error.javaClass.simpleName) }
+            }
+        override val mediaPicker: ProductMediaPicker =
+            object : ProductMediaPicker {
+                override suspend fun pick(kind: MediaKind): ProductMediaSource? {
+                    val next = environment.picker.next ?: return null
+                    environment.picker.next = null
+                    return next.toProductMediaSource()
+                }
+            }
+        override val castCache = FileCastCache(environment.cacheDir.resolve("cast").toFile())
+        override val castWriteTimeoutMillis: Long
+            get() = environment.castWriteTimeoutMillis
+    }
+}
+
+/** Wraps one scripted pick as a segmented product [ProductMediaSource]. */
+private fun MediaSource.toProductMediaSource(): ProductMediaSource {
+    val picked = this
+    return object : ProductMediaSource {
+        override val displayName: String = picked.displayName
+        override val mimeType: String? = picked.mimeType
+        override val totalBytes: Long = picked.bytes.size.toLong()
+
+        override fun open(): ProductMediaInput =
+            object : ProductMediaInput {
+                private var position = 0
+
+                @Synchronized
+                override fun read(
+                    buffer: ByteArray,
+                    offset: Int,
+                    length: Int,
+                ): Int {
+                    require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
+                    if (length == 0) return 0
+                    if (position >= picked.bytes.size) return -1
+                    val count = minOf(length, picked.bytes.size - position)
+                    picked.bytes.copyInto(
+                        buffer,
+                        destinationOffset = offset,
+                        startIndex = position,
+                        endIndex = position + count,
+                    )
+                    position += count
+                    return count
+                }
+
+                override fun close() = Unit
+            }
+    }
+}
+
 /** Runs [block] against a fresh app, then closes it. */
 suspend fun TestScope.withAcceptanceApp(block: suspend TestScope.(TestEnvironment, TvLinkApp) -> Unit) {
     TestEnvironment(this).use { environment ->
-        val app = createApp(environment)
+        val app = createApp(environment.platformServices())
         try {
             block(environment, app)
         } finally {
@@ -1022,7 +1174,7 @@ fun TestScope.awaitConditionWithoutAdvancingTime(condition: () -> Boolean) {
     runCurrent()
 }
 
-fun AcceptanceEnvironment.sendWifi(observation: WifiObservation) {
+fun TestEnvironment.sendWifi(observation: WifiObservation) {
     (network as FakeNetworkMonitor).emit(observation)
 }
 
@@ -1032,7 +1184,7 @@ fun Host.attempts(channel: Channel): Int = received.count { it == TvMessage.Conn
 suspend fun TestScope.connect(
     app: TvLinkApp,
     env: AcceptanceEnvironment,
-    ip: String = "192.168.1.20",
+    ip: String = "127.0.0.1",
     idc: Boolean = true,
     ib: Boolean = true,
     configure: Host.() -> Unit = {},
@@ -1051,9 +1203,9 @@ suspend fun TestScope.connect(
 fun Host.modulePayloads(module: String? = null): List<TvMessage.ModulePayload> =
     received.filterIsInstance<TvMessage.ModulePayload>().filter { module == null || it.module == module }
 
-fun AcceptanceEnvironment.historyFile(): Path = filesDir.resolve("history.properties")
+fun TestEnvironment.historyFile(): Path = filesDir.resolve("history.properties")
 
-fun AcceptanceEnvironment.readHistory(): Properties =
+fun TestEnvironment.readHistory(): Properties =
     Properties().apply {
         historyFile()
             .toFile()
@@ -1062,7 +1214,7 @@ fun AcceptanceEnvironment.readHistory(): Properties =
             ?.use { load(it) }
     }
 
-fun AcceptanceEnvironment.writeHistory(
+fun TestEnvironment.writeHistory(
     ip: String,
     name: String = "",
     model: String = "",
@@ -1081,4 +1233,115 @@ fun AcceptanceEnvironment.writeHistory(
             setProperty("projectionPort", projectionPort.toString())
         }
     historyFile().toFile().outputStream().use { record.store(it, null) }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal private wire helpers for the scripted TVs. Deliberately independent of the
+// product Protocol module: acceptance observes the app at the socket boundary only.
+// ---------------------------------------------------------------------------
+
+private const val IDC_MAGIC = 130311
+private const val IDC_HEADER_BYTES = 16
+private const val IDC_MAX_FRAME_BYTES = 1024 * 1024
+private const val ID_LOGIN_RESP = 10100
+private const val ID_HEARTBEAT = 10200
+private const val ID_OPCMD_KEY = 10500
+private const val ID_MODULE_AVAILABILITY = 20000
+private const val ID_VCONN_DATA = 20100
+private const val ID_CMD_SYSPROP_REQ = 21100
+private const val ID_CMD_SYSPROP_RESP = 21200
+private const val ID_CMD_SCREENSHOT_REQ = 20900
+private const val ID_CMD_SCREENSHOT_RESP = 21000
+private const val ID_CMD_LAUNCH_STH = 20400
+
+private data class WireFrame(
+    val packetId: Int,
+    val key: Int,
+    val body: ByteArray,
+)
+
+private fun wireFrame(
+    packetId: Int,
+    key: Int,
+    body: ByteArray,
+): ByteArray {
+    val frame = ByteBuffer.allocate(IDC_HEADER_BYTES + body.size)
+    frame.putInt(IDC_MAGIC)
+    frame.putInt(key)
+    frame.putInt(packetId)
+    frame.putInt(IDC_HEADER_BYTES + body.size)
+    frame.put(body)
+    return frame.array()
+}
+
+private class WireFrameReader(
+    input: java.io.InputStream,
+) {
+    private val source = java.io.DataInputStream(input)
+
+    fun readFrame(): WireFrame? =
+        try {
+            val header = ByteArray(IDC_HEADER_BYTES)
+            source.readFully(header)
+            val head = ByteBuffer.wrap(header)
+            if (head.int != IDC_MAGIC) return null
+            val key = head.int
+            val packetId = head.int
+            val total = head.int
+            if (total !in IDC_HEADER_BYTES..IDC_MAX_FRAME_BYTES) return null
+            val body = ByteArray(total - IDC_HEADER_BYTES)
+            if (body.isNotEmpty()) source.readFully(body)
+            WireFrame(packetId = packetId, key = key, body = body)
+        } catch (_: Exception) {
+            null
+        }
+}
+
+private const val IB_MAGIC = 0x11228899
+private const val IB_HEADER_BYTES = 20
+private const val IB_RSP_MASK = 0x10000000
+private const val IB_REQ_HELLO = 1
+private const val IB_REQ_CHANGETYPE = 280
+private const val IB_PROTO_MOUSE = 263
+private const val IB_PROTO_JOYSTICK = 296
+
+private data class IbWireFrame(
+    val type: Int,
+    val body: ByteArray,
+)
+
+private fun ibWireFrame(
+    type: Int,
+    body: ByteArray,
+): ByteArray {
+    val frame = ByteBuffer.allocate(IB_HEADER_BYTES + body.size)
+    frame.putInt(IB_MAGIC)
+    frame.putInt(body.size)
+    frame.putInt(type)
+    frame.putInt(0)
+    frame.putInt(0)
+    frame.put(body)
+    return frame.array()
+}
+
+private class IbWireReader(
+    input: java.io.InputStream,
+) {
+    private val source = java.io.DataInputStream(input)
+
+    fun readFrame(): IbWireFrame? =
+        try {
+            val header = ByteArray(IB_HEADER_BYTES)
+            source.readFully(header)
+            val head = ByteBuffer.wrap(header)
+            if (head.int != IB_MAGIC) return null
+            val size = head.int
+            val type = head.int
+            if (size !in 0..1024 * 1024) return null
+            val body = ByteArray(size)
+            if (body.isNotEmpty()) source.readFully(body)
+            IbWireFrame(type = type, body = body)
+        } catch (_: Exception) {
+            null
+        }
 }

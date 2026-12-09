@@ -1,10 +1,18 @@
 package app.tvlink.acceptance
 
-import app.tvlink.app.PlatformServices
+import app.tvlink.app.AppsReadiness
+import app.tvlink.app.Channel
+import app.tvlink.app.ChannelFailure
+import app.tvlink.app.ChannelPhase
+import app.tvlink.app.ChannelView
+import app.tvlink.app.DeviceSource
+import app.tvlink.app.RemoteKey
 import app.tvlink.app.Screen.DevicePicker
 import app.tvlink.app.Screen.Main
-import app.tvlink.app.createApp as createProductApp
-import app.tvlink.link.ConnectionPorts
+import app.tvlink.app.Severity
+import app.tvlink.app.Tab
+import app.tvlink.app.TvLinkApp
+import app.tvlink.app.createApp
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -34,7 +42,7 @@ class ConnectionAcceptanceTest {
     fun `S1 searching lists the devices found on the LAN`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "客厅电视")
+                env.lan.addHost("127.0.0.1", "客厅电视")
                 app.start()
 
                 app.searchDevices()
@@ -43,7 +51,7 @@ class ConnectionAcceptanceTest {
                 advance(35_000)
                 val snapshot = app.state.value
                 assertFalse(snapshot.searching)
-                assertEquals(listOf("192.168.1.20"), snapshot.devices.map { it.ip })
+                assertEquals(listOf("127.0.0.1"), snapshot.devices.map { it.ip })
                 assertEquals("客厅电视", snapshot.devices.single().name)
             }
         }
@@ -53,7 +61,7 @@ class ConnectionAcceptanceTest {
     fun `S1 stopping a search keeps already found cards`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 app.searchDevices()
                 awaitCondition {
@@ -74,7 +82,7 @@ class ConnectionAcceptanceTest {
         runTest {
             withAcceptanceApp { env, app ->
                 env.lan.mdnsResponds = false
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
 
                 app.searchDevices()
@@ -93,7 +101,7 @@ class ConnectionAcceptanceTest {
     fun `S1 a new search clears the previous results`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 app.searchDevices()
                 advance(35_000)
@@ -119,7 +127,7 @@ class ConnectionAcceptanceTest {
     fun `S1 an IB only TV is discovered and marked as remote scan`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "")
+                val host = env.lan.addHost("127.0.0.1", "")
                 host.idcAvailable = false
                 host.ibAvailable = true
                 env.lan.mdnsResponds = false
@@ -144,7 +152,7 @@ class ConnectionAcceptanceTest {
     fun `S2 an invalid manual address is rejected inline without connecting`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
 
                 app.connect("living-room-tv.local")
@@ -159,13 +167,13 @@ class ConnectionAcceptanceTest {
     fun `S2 a valid manual address connects and falls back to the IP as name`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "")
+                env.lan.addHost("127.0.0.1", "")
                 app.start()
 
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
 
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                assertEquals("192.168.1.20", app.state.value.settings.deviceName)
+                assertEquals("127.0.0.1", app.state.value.settings.deviceName)
             }
         }
 
@@ -176,15 +184,15 @@ class ConnectionAcceptanceTest {
     fun `S3 a successful connection stores exactly one schema 2 record`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
 
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
 
                 awaitCondition { env.readHistory().getProperty("ip") != null }
                 val record = env.readHistory()
                 assertEquals("2", record.getProperty("schema"))
-                assertEquals("192.168.1.20", record.getProperty("ip"))
+                assertEquals("127.0.0.1", record.getProperty("ip"))
             }
         }
 
@@ -193,22 +201,22 @@ class ConnectionAcceptanceTest {
     fun `S3 connecting a new TV replaces the old record`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV A")
-                env.lan.addHost("192.168.1.21", "TV B")
+                env.lan.addHost("127.0.0.1", "TV A")
+                env.lan.addHost("127.0.0.2", "TV B")
                 app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                app.connect("127.0.0.1")
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.1" }
 
                 app.disconnect()
-                app.connect("192.168.1.21")
+                app.connect("127.0.0.2")
 
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.21" }
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.2" }
                 assertFalse(
                     env
                         .historyFile()
                         .toFile()
                         .readText()
-                        .contains("192.168.1.20"),
+                        .contains("127.0.0.1"),
                 )
             }
         }
@@ -218,14 +226,14 @@ class ConnectionAcceptanceTest {
     fun `S3 cold start restores the stored target`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.writeHistory("192.168.1.20", name = "客厅电视")
-                env.lan.addHost("192.168.1.20", "客厅电视")
+                env.writeHistory("127.0.0.1", name = "客厅电视")
+                env.lan.addHost("127.0.0.1", "客厅电视")
 
                 app.start()
 
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
                 assertEquals(
-                    "192.168.1.20",
+                    "127.0.0.1",
                     app.state.value.history
                         ?.ip,
                 )
@@ -237,16 +245,16 @@ class ConnectionAcceptanceTest {
     fun `S3 a failed history save is reported without blocking the connection`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                app.connect("127.0.0.1")
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.1" }
                 app.disconnect()
 
                 // Make the history location unwritable: a regular file where the app expects a directory.
                 env.filesDir.toFile().deleteRecursively()
                 Files.writeString(env.filesDir, "not a directory")
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
 
                 awaitCondition {
                     app.state.value.notices
@@ -261,8 +269,8 @@ class ConnectionAcceptanceTest {
     fun `S3 forgetting history clears the record`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.writeHistory("192.168.1.20")
-                env.lan.addHost("192.168.1.20", "TV")
+                env.writeHistory("127.0.0.1")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
 
@@ -282,15 +290,15 @@ class ConnectionAcceptanceTest {
     fun `S3 disconnecting keeps the history`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
-                app.connect("192.168.1.20")
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                app.connect("127.0.0.1")
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.1" }
 
                 app.disconnect()
                 advance(100)
 
-                assertEquals("192.168.1.20", env.readHistory().getProperty("ip"))
+                assertEquals("127.0.0.1", env.readHistory().getProperty("ip"))
                 assertEquals(DevicePicker, app.state.value.screen)
             }
         }
@@ -302,10 +310,10 @@ class ConnectionAcceptanceTest {
     fun `S4 IDC and IB connect independently`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
 
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
 
                 awaitCondition {
                     app.state.value.idc.phase == ChannelPhase.CONNECTED &&
@@ -320,11 +328,11 @@ class ConnectionAcceptanceTest {
     fun `S4 a first connection failure is not retried automatically`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 host.idcAvailable = false
                 host.ibAvailable = false
                 app.start()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition {
                     app.state.value.idc.phase == ChannelPhase.UNAVAILABLE &&
                         app.state.value.ib.phase == ChannelPhase.UNAVAILABLE
@@ -346,11 +354,11 @@ class ConnectionAcceptanceTest {
     fun `S4 IB only keeps the remote usable`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 host.idcAvailable = false
                 app.start()
 
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
 
                 awaitCondition {
                     app.state.value.ib.phase == ChannelPhase.CONNECTED &&
@@ -367,9 +375,9 @@ class ConnectionAcceptanceTest {
     fun `S4 retrying after a disconnect reports a stale selection`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
                 val selectionId = app.state.value.idc.selectionId
                 app.disconnect()
@@ -388,11 +396,11 @@ class ConnectionAcceptanceTest {
     fun `S4 dual first-connect failure stays on the device page and retries one channel`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 host.idcAvailable = false
                 host.ibAvailable = false
                 app.start()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition {
                     app.state.value.idc.phase == ChannelPhase.UNAVAILABLE &&
                         app.state.value.ib.phase == ChannelPhase.UNAVAILABLE
@@ -422,12 +430,12 @@ class ConnectionAcceptanceTest {
     fun `S2 a manual IP connection stops an ongoing search`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 app.searchDevices()
                 assertTrue(app.state.value.searching)
 
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 assertFalse(app.state.value.searching)
             }
         }
@@ -468,7 +476,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 a dropped IDC retries after five then fifteen seconds and gives up`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.idcAvailable = false
                 tv.dropConnection(Channel.IDC)
 
@@ -481,7 +489,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 a dropped IB uses the same bounded retry schedule`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.ibAvailable = false
                 tv.dropConnection(Channel.IB)
 
@@ -494,7 +502,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 a manual retry during the wait does not add budget`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.idcAvailable = false
                 tv.dropConnection(Channel.IDC)
                 awaitRetryAt(app, Channel.IDC, 5_000)
@@ -516,7 +524,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 a manual retry when unavailable starts a fresh budget`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.idcAvailable = false
                 tv.dropConnection(Channel.IDC)
                 verifyRetrySchedule(app, tv, Channel.IDC, attemptsAtStart = 1)
@@ -538,7 +546,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 an acknowledged exhaustion error stays dismissed when the other lane changes`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.idcAvailable = false
                 tv.dropConnection(Channel.IDC)
                 verifyRetrySchedule(app, tv, Channel.IDC, attemptsAtStart = 1)
@@ -563,7 +571,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 a manual retry while the handshake is in flight reports busy`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.dropConnection(Channel.IDC)
                 awaitRetryAt(app, Channel.IDC, 5_000)
                 val login = CountDownLatch(1)
@@ -589,7 +597,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 a successful retry restores the lane and resets its budget`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.ibAvailable = false
                 tv.dropConnection(Channel.IB)
                 awaitRetryAt(app, Channel.IB, 5_000)
@@ -612,7 +620,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 disconnecting cancels the scheduled retry`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.dropConnections()
                 awaitRetryAt(app, Channel.IDC, 5_000)
                 awaitRetryAt(app, Channel.IB, 5_000)
@@ -629,12 +637,13 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 switching targets revokes both retries and rejects a stale manual retry`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 val previous = app.state.value.idc.selectionId
                 tv.dropConnections()
                 awaitRetryAt(app, Channel.IDC, 5_000)
                 awaitRetryAt(app, Channel.IB, 5_000)
 
+                val replacement = env.lan.addHost("127.0.0.2", "TV B")
                 app.connect("127.0.0.2")
                 awaitSocketEvent {
                     app.state.value.idc.phase == ChannelPhase.CONNECTED &&
@@ -644,8 +653,10 @@ class ConnectionAcceptanceTest {
                 advance(30_000)
 
                 assertEquals("127.0.0.2", app.state.value.settings.ip)
-                assertEquals(2, tv.attempts(Channel.IDC))
-                assertEquals(2, tv.attempts(Channel.IB))
+                assertEquals(1, tv.attempts(Channel.IDC))
+                assertEquals(1, tv.attempts(Channel.IB))
+                assertEquals(1, replacement.attempts(Channel.IDC))
+                assertEquals(1, replacement.attempts(Channel.IB))
                 val notices = app.state.value.notices
                 assertEquals("设备已切换，请重试", notices.first().text)
             }
@@ -654,7 +665,7 @@ class ConnectionAcceptanceTest {
     @Test
     fun `S5 closing revokes both retries before waiting for settlement`() =
         runTest {
-            withConnectedTv { app, tv ->
+            withConnectedTv { env, app, tv ->
                 tv.dropConnections()
                 awaitRetryAt(app, Channel.IDC, 5_000)
                 awaitRetryAt(app, Channel.IB, 5_000)
@@ -667,20 +678,12 @@ class ConnectionAcceptanceTest {
             }
         }
 
-    private suspend fun TestScope.withConnectedTv(block: suspend TestScope.(TvLinkApp, FakeHost) -> Unit) {
+    private suspend fun TestScope.withConnectedTv(
+        block: suspend TestScope.(TestEnvironment, TvLinkApp, FakeHost) -> Unit,
+    ) {
         TestEnvironment(this).use { env ->
             val tv = env.lan.addHost("127.0.0.1", "TV")
-            val app =
-                createProductApp(
-                    object : PlatformServices {
-                        override val clock = env.clock
-                        override val discoveryInput = LanDiscoveryInput(env.lan, env.dispatcher)
-                        override val wifiObservations = env.network.events
-                        override val dispatcher = env.dispatcher
-                        override val historyStorage = FileHistoryStorage(env.historyFile())
-                        override val ports = ConnectionPorts(idc = tv.idcPort, ib = tv.ibPort)
-                    },
-                )
+            val app = createApp(env.platformServices())
             try {
                 app.start()
                 app.connect(tv.ip)
@@ -688,7 +691,7 @@ class ConnectionAcceptanceTest {
                     app.state.value.idc.phase == ChannelPhase.CONNECTED &&
                         app.state.value.ib.phase == ChannelPhase.CONNECTED
                 }
-                block(app, tv)
+                block(env, app, tv)
             } finally {
                 app.close()
             }

@@ -41,7 +41,6 @@ kotlin {
 
 dependencies {
     implementation(project(":application"))
-    implementation(project(":shared"))
     implementation("androidx.core:core:1.18.0")
     implementation("androidx.compose.runtime:runtime:1.8.0")
     implementation("androidx.compose.foundation:foundation:1.8.0")

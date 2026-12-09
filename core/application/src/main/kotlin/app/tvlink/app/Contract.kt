@@ -1,17 +1,130 @@
 package app.tvlink.app
 
-import app.tvlink.link.Channel
-import app.tvlink.link.CloseReport
-import app.tvlink.link.ConnectionPorts
-import app.tvlink.link.DiscoveryInput
-import app.tvlink.link.MonotonicClock
-import app.tvlink.link.WifiObservation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 // Product contract of the new TVLink app: what a user (or the TV on the network) can observe.
 // Platform boundaries enter only through PlatformServices, in common Kotlin types.
+//
+// The boundary types below are owned by this contract in pure Kotlin. DeviceLink keeps its
+// internal mirror types; AppControl's assembly maps between the two, so no public signature
+// here references a DeviceLink or Protocol type (R6-B can move this file to commonMain as-is).
+
+/** A TV control lane the caller names to retry it; DeviceLink owns lane identity internally. */
+enum class Channel { IDC, IB }
+
+/** The one clock the app uses for deadlines; the host or a test double supplies it. */
+interface MonotonicClock {
+    fun nowMillis(): Long
+
+    suspend fun sleep(millis: Long)
+}
+
+/** Observed Wi-Fi route identity: local address, prefix and SSID, each possibly unknown yet. */
+data class WifiIdentity(
+    val address: String? = null,
+    val prefixLength: Int? = null,
+    val ssid: String? = null,
+)
+
+/**
+ * Raw Wi-Fi observations supplied by the platform (Host).
+ *
+ * [networkId] is the platform's stable identity for one network. A different id is a
+ * different network even when address and prefix repeat and the SSID is missing.
+ */
+sealed interface WifiObservation {
+    val networkId: String
+
+    /** The network is available with the reported identity snapshot; fields may still be unknown. */
+    data class Available(
+        override val networkId: String,
+        val identity: WifiIdentity = WifiIdentity(),
+    ) : WifiObservation {
+        init {
+            require(networkId.isNotBlank()) { "networkId must not be blank" }
+        }
+    }
+
+    /** The network was lost. */
+    data class Lost(
+        override val networkId: String,
+    ) : WifiObservation {
+        init {
+            require(networkId.isNotBlank()) { "networkId must not be blank" }
+        }
+    }
+}
+
+enum class DiscoveredSource { MDNS, SCAN, IB_SCAN }
+
+/** A probe result with no scan identity yet; DeviceLink stamps the current scan onto it. */
+data class RawCandidate(
+    val ip: String,
+    val name: String = "",
+    val model: String = "",
+    val mac: String = "",
+    val uuid: String = "",
+    val projectionPort: Int = 0,
+    val source: DiscoveredSource,
+    val ibVersion: String = "",
+    /** Identity of the sender for mDNS reports (packet source IP); blank for direct probes. */
+    val originKey: String = "",
+)
+
+fun interface DiscoveryHandle {
+    fun stop()
+
+    /** Waits up to [timeoutMs] for started workers to actually exit; false means still running. */
+    fun awaitStopped(timeoutMs: Long): Boolean = true
+}
+
+/**
+ * One controllable discovery run. Production discovery is assembled by DeviceLink;
+ * tests substitute a scripted source implementing this same interface.
+ */
+interface DiscoveryInput {
+    fun start(
+        onCandidate: (RawCandidate) -> Unit,
+        onMdnsFailed: () -> Unit,
+        onFinished: () -> Unit,
+    ): DiscoveryHandle
+}
+
+/**
+ * Wire ports, overridable so loopback test TVs can listen on temporary ports.
+ *
+ * A port of 0 means "protocol default": the public defaults deliberately do not
+ * reference Protocol constants, and AppControl's internal assembly fills the real
+ * defaults. The dialed host is always the selected target; only the port may be
+ * overridden, per target via [idcPortFor]/[ibPortFor] (several scripted TVs on the
+ * same loopback address are distinguished by their ports).
+ */
+data class ConnectionPorts(
+    val idc: Int = 0,
+    val idcDetect: Int = 0,
+    val ib: Int = 0,
+    val idcPortFor: (targetIp: String) -> Int? = { null },
+    val ibPortFor: (targetIp: String) -> Int? = { null },
+    val castPort: Int? = null,
+    val castPortFor: (targetIp: String) -> Int? = { castPort },
+)
+
+/** One owner's settlement inside a [CloseReport]. */
+data class CloseItem(
+    val owner: String,
+    val closed: Boolean,
+    val unsettled: Int = 0,
+)
+
+/** Settlement of a close, reported only once resources actually stopped. */
+data class CloseReport(
+    val closed: Boolean,
+    val failedOwner: String? = null,
+    val unsettled: Int = 0,
+    val items: List<CloseItem> = emptyList(),
+)
 
 /** Environment the app needs, supplied by the Android host or by a test double. */
 interface PlatformServices {
@@ -197,38 +310,6 @@ interface MediaSource {
     fun open(): MediaInput
 }
 
-/** In-memory [MediaSource] for test doubles and extracted covers; each [open] starts over. */
-class BytesMediaSource(
-    override val displayName: String,
-    override val mimeType: String?,
-    private val bytes: ByteArray,
-    override val cover: MediaSource? = null,
-) : MediaSource {
-    override val totalBytes: Long = bytes.size.toLong()
-
-    override fun open(): MediaInput =
-        object : MediaInput {
-            private var position = 0
-
-            @Synchronized
-            override fun read(
-                buffer: ByteArray,
-                offset: Int,
-                length: Int,
-            ): Int {
-                require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
-                if (length == 0) return 0
-                if (position >= bytes.size) return -1
-                val count = minOf(length, bytes.size - position)
-                bytes.copyInto(buffer, destinationOffset = offset, startIndex = position, endIndex = position + count)
-                position += count
-                return count
-            }
-
-            override fun close() = Unit
-        }
-}
-
 /** System media selection; see [PlatformServices.mediaPicker]. */
 interface MediaPicker {
     suspend fun pick(kind: MediaKind): MediaSource?
@@ -327,7 +408,10 @@ sealed interface HistoryRead {
 
 /** The host can show this after close while its process is still running. */
 val CloseReport.historyFailureMessage: String?
-    get() = HISTORY_SAVE_FAILED.takeIf { failedOwner == HISTORY_PERSISTENCE }
+    get() =
+        HISTORY_SAVE_FAILED.takeIf {
+            failedOwner == HISTORY_PERSISTENCE || items.any { item -> item.owner == HISTORY_PERSISTENCE }
+        }
 
 enum class Tab { REMOTE, CAST, MORE }
 
@@ -661,6 +745,14 @@ interface TvLinkApp {
     fun back()
 
     // Remote
+
+    /**
+     * Releases held/repeating remote inputs (pressed keys, touchpad and joystick residue)
+     * without interrupting cast, a SAF pick or a permission dialog. The host calls this
+     * when it pauses; it is a no-op when nothing is held.
+     */
+    fun pauseRemoteInputs()
+
     fun setRemoteMode(mode: RemoteMode)
 
     fun keyDown(key: RemoteKey)

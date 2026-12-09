@@ -261,11 +261,8 @@ class IbLaneSlice3Test {
                 val handshakes = AtomicInteger()
                 val ports =
                     tv.ports.copy(
-                        sessionEndpoint = { address, port ->
-                            val replacementPort =
-                                if (port == tv.ports.ib) replacement.ports.ib else replacement.ports.idc
-                            address to if (address == "127.0.0.2") replacementPort else port
-                        },
+                        idcPortFor = { ip -> if (ip == "127.0.0.2") replacement.ports.idc else null },
+                        ibPortFor = { ip -> if (ip == "127.0.0.2") replacement.ports.ib else null },
                     )
                 val selection =
                     DeviceSelection(ports, clock, CoroutineScope(SupervisorJob())) { name, task ->
@@ -370,9 +367,9 @@ class IbLaneSlice3Test {
             val ibDialed = ConcurrentLinkedQueue<String>()
             val ports =
                 tv.ports.copy(
-                    sessionEndpoint = { address, port ->
-                        if (port == tv.ports.ib) ibDialed.add(address)
-                        address to port
+                    ibPortFor = { ip ->
+                        ibDialed.add(ip)
+                        null
                     },
                 )
             val selection = DeviceSelection(ports, clock)

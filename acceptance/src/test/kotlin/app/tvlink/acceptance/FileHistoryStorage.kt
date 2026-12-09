@@ -11,7 +11,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
-/** The acceptance host replaces the real test file atomically, using the product record format. */
+/** Test-side history storage: replaces the real test file atomically, in the product format. */
 internal class FileHistoryStorage(
     private val path: Path,
 ) : HistoryStorage {

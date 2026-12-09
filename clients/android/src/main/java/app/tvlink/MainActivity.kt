@@ -1,36 +1,29 @@
 package app.tvlink
 
-import android.net.wifi.WifiManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.lifecycle.viewmodel.compose.viewModel
-import app.tvlink.platform.AndroidPlatform
-import app.tvlink.ui.App
-import app.tvlink.ui.AppViewModel
+import androidx.lifecycle.ViewModelProvider
+import app.tvlink.host.TvLinkHost
+import app.tvlink.host.TvLinkHostViewModel
 
+/**
+ * Launcher entry: mounts the new [TvLinkHost] under its stable ViewModel owner.
+ * The multicast lock, app start and close all belong to that owner; this Activity
+ * only forwards pause (release held remote inputs) and nothing else.
+ */
 class MainActivity : ComponentActivity() {
-    private var multicastLock: WifiManager.MulticastLock? = null
+    private lateinit var hostViewModel: TvLinkHostViewModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AndroidPlatform.init(this)
-        // mDNS discovery requires the multicast lock
-        val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
-        multicastLock =
-            wifi.createMulticastLock("tvlink-mdns").apply {
-                setReferenceCounted(true)
-                acquire()
-            }
-        setContent {
-            val vm: AppViewModel = viewModel { AppViewModel() }
-            App(vm)
-        }
+        hostViewModel =
+            ViewModelProvider(this, TvLinkHostViewModel.factory(application))[TvLinkHostViewModel::class.java]
+        setContent { TvLinkHost(hostViewModel) }
     }
 
-    override fun onDestroy() {
-        multicastLock?.let { if (it.isHeld) it.release() }
-        multicastLock = null
-        super.onDestroy()
+    override fun onPause() {
+        hostViewModel.onHostPause()
+        super.onPause()
     }
 }

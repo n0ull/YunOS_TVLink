@@ -6,10 +6,11 @@ package app.tvlink.app
  * a monotonic id from this owner; the UI confirms by id so a dismissal issued for an older
  * notice can never dismiss the one that replaced it.
  *
- * Not thread-safe by design: it is only touched inside AppControl's serial turn (or by a
- * single test thread through the acceptance policy adapter).
+ * Not thread-safe by design: it is only touched inside AppControl's serial turn.
+ * Internal to this module: external callers observe and confirm notices through
+ * `TvLinkApp.state` and `acknowledgeNotice(id)`.
  */
-class NoticeQueue {
+internal class NoticeQueue {
     private val entries = ArrayDeque<Notice>()
     private var nextId = 0L
 

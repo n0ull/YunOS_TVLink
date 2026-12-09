@@ -1,9 +1,9 @@
 package app.tvlink.acceptance
 
-import app.tvlink.link.DiscoveredSource
-import app.tvlink.link.DiscoveryHandle
-import app.tvlink.link.DiscoveryInput
-import app.tvlink.link.RawCandidate
+import app.tvlink.app.DiscoveredSource
+import app.tvlink.app.DiscoveryHandle
+import app.tvlink.app.DiscoveryInput
+import app.tvlink.app.RawCandidate
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
  * Scripted discovery input over the fake LAN, implementing the same interface as the
  * real socket discovery. Reachability flags on each host play the role of probe
  * outcomes: IDC answering means an IDC sighting, IB-only means an IB-scan sighting.
+ * Candidates carry the host's real loopback address plus its name/model/MAC.
  */
 class LanDiscoveryInput(
     private val lan: Lan,
@@ -38,6 +39,7 @@ class LanDiscoveryInput(
                                     ip = host.ip,
                                     name = host.name,
                                     model = host.model,
+                                    mac = host.mac,
                                     source = source,
                                     ibVersion = host.ibVersion?.toString().orEmpty(),
                                 ),

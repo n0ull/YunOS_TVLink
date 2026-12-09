@@ -1,7 +1,5 @@
 package app.tvlink.app
 
-import app.tvlink.link.Channel
-import app.tvlink.link.CloseReport
 import app.tvlink.link.DeviceSelection
 import app.tvlink.link.DiscoveredDevice
 import app.tvlink.link.DiscoveredSource
@@ -9,7 +7,6 @@ import app.tvlink.link.Discovery
 import app.tvlink.link.LaneFailure
 import app.tvlink.link.LanePhase
 import app.tvlink.link.RetryOutcome
-import app.tvlink.link.WifiObservation
 import app.tvlink.link.isIpLiteral
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,9 +33,12 @@ internal class AppControl(
 
     // DeviceLink owns the Wi-Fi identity and assembles production discovery when the
     // platform supplies no scripted input; this turn only forwards raw observations.
-    private val discovery = Discovery(services.discoveryInput, services.ports)
+    // The public contract types are mapped to DeviceLink's internal mirrors here, at
+    // the assembly seam; everything below works in the contract's own types.
+    private val linkPorts = services.linkPorts()
+    private val discovery = Discovery(services.linkDiscoveryInput(), linkPorts)
     private val scope = CoroutineScope(SupervisorJob() + services.dispatcher)
-    private val selection = DeviceSelection(services.ports, services.clock, retryScope = scope)
+    private val selection = DeviceSelection(linkPorts, services.linkClock(), retryScope = scope)
     private val noticeQueue = NoticeQueue()
     private val asrText =
         AsrTextService(
@@ -356,6 +356,14 @@ internal class AppControl(
                 apps = apps.view,
                 notices = noticeQueue.snapshot(),
             )
+    }
+
+    override fun pauseRemoteInputs() {
+        controlLoop.turn {
+            if (isClosed) return@turn
+            remote.pauseInputs()
+            syncRemoteView()
+        }
     }
 
     override fun setRemoteMode(mode: RemoteMode) {
@@ -738,7 +746,7 @@ internal class AppControl(
             listOf(
                 HISTORY_PERSISTENCE to historyDone.takeIf { it.isCompleted }?.await(),
                 "DeviceLink" to discoveryDone.takeIf { it.isCompleted }?.await(),
-                "DeviceLink" to selection.closeResult(),
+                "DeviceLink" to selection.closeResult()?.toAppCloseReport(),
                 "Screenshot" to screenshot.closeResult(),
                 "Cast" to castFeature.closeResult(),
                 "Apps" to apps.closeResult(),
@@ -753,6 +761,14 @@ internal class AppControl(
             closed = false,
             failedOwner = failures.first().failedOwner,
             unsettled = failures.sumOf { it.unsettled },
+            items =
+                failures.map { failure ->
+                    CloseItem(
+                        owner = failure.failedOwner ?: "Unknown",
+                        closed = failure.closed,
+                        unsettled = failure.unsettled,
+                    )
+                },
         )
     }
 
@@ -760,7 +776,7 @@ internal class AppControl(
         val remainingMs = (deadlineMillis - services.clock.nowMillis()).coerceAtLeast(0L)
         val report =
             try {
-                discovery.close(remainingMs)
+                discovery.close(remainingMs).toAppCloseReport()
             } catch (_: Exception) {
                 return CloseReport(false, "DeviceLink", 1)
             }
@@ -821,7 +837,7 @@ internal class AppControl(
     private fun applyWifiObservation(observation: WifiObservation) {
         controlLoop.requireTurn()
         if (isClosed) return
-        if (!discovery.onWifiObservation(observation)) return
+        if (!discovery.onWifiObservation(observation.toLinkObservation())) return
         canRestoreOnStartup = false
         val current = mutableState.value
         if (!selection.hasSelection()) {

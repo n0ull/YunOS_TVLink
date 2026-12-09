@@ -28,13 +28,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.tvlink.app.Channel
 import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
 import app.tvlink.app.DeviceCard
 import app.tvlink.app.ScreenshotPinLease
 import app.tvlink.app.TvLinkApp
-import app.tvlink.link.Channel
 
 /** Device page: search/stop, the cards found so far, manual IP entry, and the current notice. */
 @Suppress(
@@ -102,16 +102,7 @@ fun DevicePickerScreen(
         } else {
             Button(onClick = { app.searchDevices() }) { Text("搜索设备") }
         }
-        snapshot.notices.firstOrNull()?.let { notice ->
-            Text(
-                text = notice.text,
-                modifier =
-                    Modifier
-                        .padding(top = 8.dp)
-                        // 界面按提示标识确认：点掉的是看到的那一条，不会误关后来者。
-                        .clickable { app.acknowledgeNotice(notice.id) },
-            )
-        }
+        // Notices are presented by the host root's SnackbarHost (S15), not inline here.
         // A selection whose first connections have not succeeded yet stays here:
         // both channels and their single-channel retries (carrying this snapshot's
         // selectionId) remain reachable without leaving the device page.
@@ -155,7 +146,9 @@ fun DevicePickerScreen(
                 if (snapshot.devices.isEmpty()) "未发现设备" else "发现 ${snapshot.devices.size} 个设备"
             Text(text = resultText, modifier = Modifier.padding(top = 8.dp))
         }
-        LazyColumn {
+        // The candidate list takes the leftover height only: with many candidates the
+        // manual-IP field and the offline-screenshot card above stay on screen.
+        LazyColumn(modifier = Modifier.weight(1f)) {
             items(snapshot.devices, key = { it.ip }) { card ->
                 DeviceCardRow(card = card, onClick = { app.connect(card) })
             }

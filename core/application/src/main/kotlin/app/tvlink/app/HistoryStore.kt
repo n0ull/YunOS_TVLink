@@ -1,7 +1,5 @@
 package app.tvlink.app
 
-import app.tvlink.link.CloseReport
-import app.tvlink.link.MonotonicClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope

@@ -2,7 +2,6 @@ package app.tvlink.app
 
 import app.tvlink.link.ControlAccess
 import app.tvlink.link.DeviceSelection
-import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IbCommand
 import app.tvlink.protocol.IbTransport
 import kotlin.test.Test
@@ -25,6 +24,7 @@ import kotlinx.coroutines.test.runTest
  * the same selection are discarded.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
+@Suppress("LargeClass") // 按键、模式切换与暂停释放共用同一夹具，按结算规则分节而非拆类。
 class RcControllerTest {
     private class FakeHandle(
         override val sessionId: Long,
@@ -174,6 +174,48 @@ class RcControllerTest {
             runCurrent()
             rc.keyUp(RemoteKey.UP)
             assertEquals(listOf("[1,103,0,0,1]", "[1,103,0,0,0]"), fixture.writer.bodies())
+        }
+
+    @Test
+    fun pauseInputsStopsRepeatAndDefersUpUntilWrittenDown() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val rc = fixture.controller
+
+            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            assertEquals(listOf("[1,103,0,0,1]"), fixture.writer.bodies())
+
+            // Pause while the down batch is still in flight: the up follows its settlement.
+            rc.pauseInputs()
+            runCurrent()
+            assertEquals(1, fixture.writer.batches.size)
+
+            fixture.writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
+            runCurrent()
+            assertEquals(listOf("[1,103,0,0,1]", "[1,103,0,0,0]"), fixture.writer.bodies())
+
+            // The repeat timer must not survive the pause.
+            advanceTimeBy(2_000)
+            runCurrent()
+            assertEquals(2, fixture.writer.batches.size)
+        }
+
+    @Test
+    fun pauseInputsWithWrittenDownReleasesImmediatelyAndInvalidatesEpoch() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val rc = fixture.controller
+
+            rc.keyDown(RemoteKey.UP, SELECTION_ID)
+            fixture.writer.handles[0].completeWritten(atMillis = 0)
+            runCurrent()
+            val epochBeforePause = rc.modeEpoch
+
+            rc.pauseInputs()
+            assertEquals(listOf("[1,103,0,0,1]", "[1,103,0,0,0]"), fixture.writer.bodies())
+            assertTrue(rc.modeEpoch > epochBeforePause)
         }
 
     @Test

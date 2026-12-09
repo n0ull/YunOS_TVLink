@@ -2,15 +2,6 @@
 
 package app.tvlink.app
 
-import app.tvlink.link.CloseReport
-import app.tvlink.link.ConnectionPorts
-import app.tvlink.link.DiscoveredSource
-import app.tvlink.link.DiscoveryHandle
-import app.tvlink.link.DiscoveryInput
-import app.tvlink.link.MonotonicClock
-import app.tvlink.link.RawCandidate
-import app.tvlink.link.SystemMonotonicClock
-import app.tvlink.link.WifiObservation
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
 import java.net.ServerSocket
@@ -219,7 +210,16 @@ class Slice1HandshakeTest {
     @Test
     fun `close reports a worker settling after the shared deadline as unfinished`() =
         runTest {
-            verifyCloseSettlement(settledAtMillis = 5_001, expected = CloseReport(false, "DeviceLink", 1))
+            verifyCloseSettlement(
+                settledAtMillis = 5_001,
+                expected =
+                    CloseReport(
+                        false,
+                        "DeviceLink",
+                        1,
+                        listOf(CloseItem("DeviceLink", closed = false, unsettled = 1)),
+                    ),
+            )
         }
 
     @Test

@@ -1,8 +1,6 @@
 package app.tvlink.app
 
-import app.tvlink.link.ConnectionPorts
 import app.tvlink.link.EffectiveRoute
-import app.tvlink.link.SystemMonotonicClock
 import app.tvlink.protocol.IpAddresses
 import java.io.ByteArrayInputStream
 import java.io.File

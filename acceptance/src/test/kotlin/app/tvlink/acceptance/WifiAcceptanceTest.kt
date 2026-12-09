@@ -1,9 +1,13 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.Channel
+import app.tvlink.app.ChannelPhase
 import app.tvlink.app.Screen.DevicePicker
 import app.tvlink.app.Screen.Main
-import app.tvlink.link.WifiObservation.Available
-import app.tvlink.link.WifiObservation.Lost
+import app.tvlink.app.Tab
+import app.tvlink.app.WifiIdentity
+import app.tvlink.app.WifiObservation.Available
+import app.tvlink.app.WifiObservation.Lost
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -22,7 +26,7 @@ class WifiAcceptanceTest {
 
     private fun wifiAvailable(
         networkId: String,
-        address: String = "192.168.1.50",
+        address: String = "127.0.0.50",
         prefixLength: Int = 24,
     ): Available =
         Available(
@@ -35,13 +39,13 @@ class WifiAcceptanceTest {
     fun `S6 a Wi-Fi loss disconnects rescans and keeps history`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.1" }
                 val attemptsBefore = host.attempts(Channel.IDC) + host.attempts(Channel.IB)
 
                 env.sendWifi(Lost("wifi-a"))
@@ -54,7 +58,7 @@ class WifiAcceptanceTest {
                         .count { it.text == "Wi-Fi 已变化，已断开当前设备，请重新搜索" },
                 )
                 assertEquals(
-                    "192.168.1.20",
+                    "127.0.0.1",
                     app.state.value.history
                         ?.ip,
                 )
@@ -74,13 +78,13 @@ class WifiAcceptanceTest {
     fun `S6 a loss followed by a new network available rescans on the new network`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.1" }
                 val attemptsBefore = host.attempts(Channel.IDC) + host.attempts(Channel.IB)
 
                 env.sendWifi(Lost("wifi-a"))
@@ -90,7 +94,7 @@ class WifiAcceptanceTest {
 
                 // The rescan above started with no current identity; the new network's
                 // Available establishes one and refreshes that still-running scan.
-                env.sendWifi(wifiAvailable("wifi-b", address = "192.168.2.50"))
+                env.sendWifi(wifiAvailable("wifi-b", address = "127.0.0.51"))
                 runCurrent()
 
                 awaitCondition {
@@ -104,7 +108,7 @@ class WifiAcceptanceTest {
                         .count { it.text == "Wi-Fi 已变化，已断开当前设备，请重新搜索" },
                 )
                 assertEquals(
-                    "192.168.1.20",
+                    "127.0.0.1",
                     app.state.value.history
                         ?.ip,
                 )
@@ -118,13 +122,13 @@ class WifiAcceptanceTest {
     fun `S6 a network switch with the same address and missing SSID disconnects and rescans`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
-                awaitCondition { env.readHistory().getProperty("ip") == "192.168.1.20" }
+                awaitCondition { env.readHistory().getProperty("ip") == "127.0.0.1" }
                 val attemptsBefore = host.attempts(Channel.IDC) + host.attempts(Channel.IB)
 
                 env.sendWifi(wifiAvailable("wifi-b"))
@@ -137,7 +141,7 @@ class WifiAcceptanceTest {
                         .count { it.text == "Wi-Fi 已变化，已断开当前设备，请重新搜索" },
                 )
                 assertEquals(
-                    "192.168.1.20",
+                    "127.0.0.1",
                     app.state.value.history
                         ?.ip,
                 )
@@ -155,7 +159,7 @@ class WifiAcceptanceTest {
     fun `S6 repeated observations from the same network keep the current scan`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
@@ -186,11 +190,11 @@ class WifiAcceptanceTest {
     fun `S6 repeated observations from the same network keep the connection`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition {
                     app.state.value.idc.phase == ChannelPhase.CONNECTED &&
                         app.state.value.ib.phase == ChannelPhase.CONNECTED
@@ -218,7 +222,7 @@ class WifiAcceptanceTest {
     fun `S6 a network switch while searching clears the candidates`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.lan.addHost("192.168.1.20", "TV")
+                env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
@@ -249,11 +253,11 @@ class WifiAcceptanceTest {
     fun `S6 a late observation from the old network is discarded`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 app.start()
                 env.sendWifi(wifiAvailable("wifi-a"))
                 runCurrent()
-                app.connect("192.168.1.20")
+                app.connect("127.0.0.1")
                 awaitCondition { app.state.value.idc.phase == ChannelPhase.CONNECTED }
 
                 env.sendWifi(wifiAvailable("wifi-b"))
@@ -263,7 +267,7 @@ class WifiAcceptanceTest {
                         .any { it.ip == host.ip }
                 }
 
-                env.sendWifi(wifiAvailable("wifi-a", address = "192.168.9.50"))
+                env.sendWifi(wifiAvailable("wifi-a", address = "127.0.0.59"))
                 env.sendWifi(Lost("wifi-a"))
                 runCurrent()
 
@@ -286,8 +290,8 @@ class WifiAcceptanceTest {
     fun `S6 a Wi-Fi change before start cancels the history restore`() =
         runTest {
             withAcceptanceApp { env, app ->
-                env.writeHistory("192.168.1.20")
-                val host = env.lan.addHost("192.168.1.20", "TV")
+                env.writeHistory("127.0.0.1")
+                val host = env.lan.addHost("127.0.0.1", "TV")
                 env.sendWifi(wifiAvailable("wifi-a"))
                 env.sendWifi(wifiAvailable("wifi-b"))
 
@@ -298,11 +302,11 @@ class WifiAcceptanceTest {
                 assertEquals(DevicePicker, app.state.value.screen)
                 assertFalse(app.state.value.searching)
                 assertEquals(
-                    "192.168.1.20",
+                    "127.0.0.1",
                     app.state.value.history
                         ?.ip,
                 )
-                assertEquals("192.168.1.20", env.readHistory().getProperty("ip"))
+                assertEquals("127.0.0.1", env.readHistory().getProperty("ip"))
             }
         }
 }

@@ -1,15 +1,18 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.CaptureAvailability
+import app.tvlink.app.CastAction
+import app.tvlink.app.MediaKind
+import app.tvlink.app.MorePage
 import app.tvlink.app.Screen.DevicePicker
-import java.awt.image.BufferedImage
-import java.io.ByteArrayOutputStream
+import app.tvlink.app.Tab
+import app.tvlink.app.TvLinkApp
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.nio.file.Files
-import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -533,7 +536,7 @@ class CastAndScreenshotAcceptanceTest {
                 host.queueScreenshot(frame)
                 app.openMore(MorePage.SCREENSHOT)
                 app.capture()
-                advance(1_000)
+                awaitCondition { app.state.value.screenshot.latestId != null }
                 val displayedId =
                     assertNotNull(app.state.value.screenshot.displayedId ?: app.state.value.screenshot.latestId)
 
@@ -568,9 +571,10 @@ class CastAndScreenshotAcceptanceTest {
                         .any { it.text.contains("截取正忙") },
                 )
 
-                advance(1_000)
-                assertEquals(2, host.received.count { it is TvMessage.ScreenshotRequest })
-                assertNotNull(app.state.value.screenshot.latestId)
+                awaitCondition {
+                    host.received.count { it is TvMessage.ScreenshotRequest } == 2 &&
+                        app.state.value.screenshot.latestId != null
+                }
             }
         }
 
@@ -592,15 +596,34 @@ class CastAndScreenshotAcceptanceTest {
             .url
     }
 
+    /**
+     * Static JPEG sample: a minimal JFIF header whose payload byte identifies the
+     * "color", bracketed by SOI/EOI markers so the harness marker check accepts it.
+     * Tests compare saved bytes verbatim, so distinct samples stay distinct.
+     */
     private fun jpeg(color: Int): ByteArray {
-        val image = BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB)
-        for (x in 0 until 2) {
-            for (y in 0 until 2) image.setRGB(x, y, color)
-        }
-        return ByteArrayOutputStream().use { out ->
-            ImageIO.write(image, "jpg", out)
-            out.toByteArray()
-        }
+        val marker =
+            when (color) {
+                0xFF0000 -> 0x11
+                0x00FF00 -> 0x22
+                else -> 0x33
+            }
+        return byteArrayOf(
+            0xFF.toByte(),
+            0xD8.toByte(),
+            0xFF.toByte(),
+            0xE0.toByte(),
+            0x00,
+            0x10,
+            'J'.code.toByte(),
+            'F'.code.toByte(),
+            'I'.code.toByte(),
+            'F'.code.toByte(),
+            0x00,
+            marker.toByte(),
+            0xFF.toByte(),
+            0xD9.toByte(),
+        )
     }
 
     private data class HttpReply(

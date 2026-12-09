@@ -2,10 +2,16 @@
 
 package app.tvlink.acceptance
 
+import app.tvlink.app.ChannelPhase
+import app.tvlink.app.DeviceTarget
 import app.tvlink.app.HistoryRead
 import app.tvlink.app.HistoryStorage
+import app.tvlink.app.MorePage
 import app.tvlink.app.Screen.DevicePicker
 import app.tvlink.app.Screen.Main
+import app.tvlink.app.Severity
+import app.tvlink.app.Tab
+import app.tvlink.app.createApp
 import app.tvlink.app.historyFailureMessage
 import java.nio.file.Files
 import java.nio.file.Path
@@ -34,7 +40,7 @@ class HistoryAcceptanceTest {
                 assertEquals(LegacyRead.Found("127.0.0.1"), readAsLegacy(env, preferences))
                 val originalPreferences = Files.readString(preferences)
 
-                val upgraded = createApp(env)
+                val upgraded = createApp(env.platformServices())
                 try {
                     upgraded.start()
                     runCurrent()
@@ -82,7 +88,7 @@ class HistoryAcceptanceTest {
                 Files.writeString(env.historyFile(), "schema=1\nip=127.0.0.2\n")
                 val host = env.lan.addHost("127.0.0.1", "New TV")
                 val oldTv = env.lan.addHost("127.0.0.2", "Old TV")
-                val app = createApp(env)
+                val app = createApp(env.platformServices())
                 try {
                     app.start()
                     runCurrent()
@@ -109,7 +115,7 @@ class HistoryAcceptanceTest {
                 assertEquals(originalPreferences, Files.readString(preferences))
 
                 val attempts = host.received.size
-                val restarted = createApp(env)
+                val restarted = createApp(env.platformServices())
                 try {
                     restarted.start()
                     runCurrent()
@@ -220,7 +226,7 @@ class HistoryAcceptanceTest {
                 val login = CountDownLatch(1)
                 newTv.ibAvailable = false
                 newTv.idcLoginGate = login
-                val app = createApp(env, storage)
+                val app = createApp(env.platformServices(storage))
                 try {
                     app.start()
                     runCurrent()
@@ -295,7 +301,7 @@ class HistoryAcceptanceTest {
                             return if (attempts == 1) firstWrite.await() else file.replace(target)
                         }
                     }
-                val app = createApp(env, storage)
+                val app = createApp(env.platformServices(storage))
                 try {
                     val host = env.lan.addHost("127.0.0.1", "TV")
                     app.start()
@@ -336,7 +342,7 @@ class HistoryAcceptanceTest {
                             return finishWrite.await()
                         }
                     }
-                val app = createApp(env, storage)
+                val app = createApp(env.platformServices(storage))
                 try {
                     val host = env.lan.addHost("127.0.0.1", "TV")
                     app.start()

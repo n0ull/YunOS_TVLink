@@ -6,7 +6,6 @@ import app.tvlink.link.IbWriteAdmission
 import app.tvlink.link.IbWriterHandle
 import app.tvlink.link.IdcWriteAdmission
 import app.tvlink.link.IdcWriterHandle
-import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbCommand
 import app.tvlink.protocol.IbConst
@@ -275,6 +274,32 @@ internal class RcController(
     fun dismissPower() {
         requireTurn()
         powerConfirmationPending = false
+    }
+
+    /**
+     * Releases inputs held at pause time without resetting the mode or session: a held key
+     * settles exactly like a release (repeat timer stopped first), a joystick stream is
+     * sent its neutral release frame, and a pointer stream is aborted. Queued and
+     * in-flight cast/SAF work is untouched. The gesture generation advances so samples
+     * captured before the pause can never land after the resume.
+     */
+    fun pauseInputs() {
+        requireTurn()
+        settleHeldKey()
+        val activeStream = stream
+        if (activeStream != null) {
+            if (desiredMode == RemoteMode.JOYSTICK) {
+                // Queue the neutral frame behind any samples already sent: the TV stick
+                // must return to centre even though the gesture itself is abandoned.
+                if (activeStream.release(GamepadAxes(0f, 0f, 0f, 0f)) == InputAdmission.BUSY) {
+                    activeStream.abort()
+                }
+            } else {
+                activeStream.abort()
+            }
+        }
+        bumpModeEpoch()
+        onStateChanged()
     }
 
     /** Drops held keys, continuous streams and pending transitions; used on selection change and close. */

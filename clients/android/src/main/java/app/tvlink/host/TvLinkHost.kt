@@ -1,11 +1,9 @@
 package app.tvlink.host
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -29,10 +27,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,79 +45,88 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
+import app.tvlink.app.Channel
 import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
 import app.tvlink.app.GamepadAxes
 import app.tvlink.app.MediaKind
+import app.tvlink.app.MonotonicClock
 import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
 import app.tvlink.app.PropertyView
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
+import app.tvlink.app.Severity
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
-import app.tvlink.app.createApp
-import app.tvlink.app.historyFailureMessage
-import app.tvlink.link.Channel
-import app.tvlink.link.MonotonicClock
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
- * New-path host entry: builds the app on Android platform services, owns the
- * multicast lock for the picker lifetime, and closes the app on dispose.
- * Wiring MainActivity to this entry is deferred with the old-code removal (R6).
+ * Host entry mounted by MainActivity. The ViewModel is the stable owner of the app,
+ * platform services, media picker and multicast lock; this composition only renders
+ * the current snapshot, launches SAF picks and presents notices. One root
+ * [SnackbarHost] serves both the device page and the main screen (S15).
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
-fun TvLinkHost() {
-    val context = LocalContext.current
-    val services = remember { AndroidPlatformServices(context) }
-    val app = remember { createApp(services) }
-    val multicastLock = remember { MulticastLock(context) }
-    LaunchedEffect(app) {
-        multicastLock.acquire()
-        app.start()
-    }
-    DisposableEffect(app) {
-        onDispose {
-            multicastLock.release()
-            CoroutineScope(services.dispatcher).launch {
-                val message = app.close().historyFailureMessage ?: return@launch
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
+fun TvLinkHost(viewModel: TvLinkHostViewModel) {
+    val app = viewModel.app
+    val services = viewModel.services
     // The SAF launcher lives at the host root (not inside the cast tab): switching
     // pages while the system picker is open must not lose the result callback.
     MediaPickerLauncher(picker = services.androidMediaPicker)
     val snapshot by app.state.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val presenter =
+        remember(app, snackbarHostState) {
+            NoticePresenter(
+                showNotice = { notice ->
+                    snackbarHostState.showSnackbar(
+                        message = notice.text,
+                        duration =
+                            if (notice.severity == Severity.ERROR) {
+                                SnackbarDuration.Long
+                            } else {
+                                SnackbarDuration.Short
+                            },
+                    )
+                },
+                acknowledgeNotice = app::acknowledgeNotice,
+            )
+        }
+    val headNotice = snapshot.notices.firstOrNull()
+    val currentHeadNotice by rememberUpdatedState(headNotice)
+    // Keyed by the head notice's id: showing a notice confirms exactly that id when its
+    // presentation ends; a preempting error cancels this effect without confirming the
+    // preempted notice, and a late acknowledgement is ignored by the queue owner.
+    LaunchedEffect(headNotice?.id) {
+        val notice = currentHeadNotice ?: return@LaunchedEffect
+        presenter.present(notice)
+    }
     val mainScreen = snapshot.screen as? Screen.Main
     // 返回键：子页回上一级、非遥控根页回遥控页；遥控根页与设备页交给系统退出。
     val canGoBack =
         mainScreen != null && (mainScreen.more != null || mainScreen.tab != Tab.REMOTE)
     BackHandler(enabled = canGoBack) { app.back() }
-    if (mainScreen != null) {
-        ConnectedScreen(
-            snapshot = snapshot,
-            app = app,
-            clock = services.clock,
-            castPicker = services.androidMediaPicker,
-        )
-    } else {
-        DevicePickerScreen(app)
+    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (mainScreen != null) {
+                ConnectedScreen(
+                    snapshot = snapshot,
+                    app = app,
+                    clock = services.clock,
+                    castPicker = services.androidMediaPicker,
+                )
+            } else {
+                DevicePickerScreen(app)
+            }
+        }
     }
 }
 
@@ -158,18 +168,12 @@ private fun ConnectedScreen(
     val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
     val isSettings = mainScreen.more == MorePage.SETTINGS
+    // Settings and the screenshot page scroll as a whole so their controls stay
+    // reachable in compact windows; drag surfaces (remote panels) never scroll.
+    val isScrollablePage = isSettings || mainScreen.more == MorePage.SCREENSHOT
     val modifier = Modifier.fillMaxSize().padding(16.dp)
-    Column(modifier = if (isSettings) modifier.verticalScroll(rememberScrollState()) else modifier) {
+    Column(modifier = if (isScrollablePage) modifier.verticalScroll(rememberScrollState()) else modifier) {
         Text(text = settings.deviceName.ifBlank { "已连接" })
-        snapshot.notices.firstOrNull()?.let { notice ->
-            Text(
-                text = notice.text,
-                modifier =
-                    Modifier
-                        .padding(top = 8.dp)
-                        .clickable { app.acknowledgeNotice(notice.id) },
-            )
-        }
         ChannelStatus("电视控制通道", snapshot.idc, clock, Modifier.padding(top = 12.dp))
         ChannelStatus("遥控通道", snapshot.ib, clock)
         MainTabRow(app = app, currentTab = mainScreen.tab)

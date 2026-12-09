@@ -2,8 +2,6 @@
 
 package app.tvlink.app
 
-import app.tvlink.link.CloseReport
-import app.tvlink.link.MonotonicClock
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse

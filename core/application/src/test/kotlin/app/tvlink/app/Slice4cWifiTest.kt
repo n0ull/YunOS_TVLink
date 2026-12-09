@@ -2,14 +2,6 @@
 
 package app.tvlink.app
 
-import app.tvlink.link.ConnectionPorts
-import app.tvlink.link.DiscoveredSource
-import app.tvlink.link.DiscoveryHandle
-import app.tvlink.link.DiscoveryInput
-import app.tvlink.link.RawCandidate
-import app.tvlink.link.SystemMonotonicClock
-import app.tvlink.link.WifiIdentity
-import app.tvlink.link.WifiObservation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
