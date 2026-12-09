@@ -1,5 +1,8 @@
 # Screenshot 接口
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 状态：唯一业务状态、请求关联、截止和图片资源由 `screenshot` 拥有；UI 动作、视图与图片读取能力位于 `screenshot-api`。应用协作与编译隔离分别见[application](application.md)及[修改反馈](change-feedback.md)，报文与版本依据见[截图协议](../re/04-local-projection-screenshot.md)。
 
 ## 使用入口
@@ -80,4 +83,4 @@ close先撤销资格/订阅，强制结束共享图片读取并取消任务；�
 
 普通截止和完成政策由本模块实现、[截止契约](#截止资源与保存)和模块测试约束。App 只发布视图，Connection 只提供传输契约。
 
-运行入口为`:screenshot:test`，不编译AppStore/Apps/UI；真实传输适配另跑`:protocol:test :connection:test`，应用发布跑`:application:test`，共享回归与双端构建另行运行。测试涵盖乱序/重复/缺帧、旧结果/计时、同目标重连、应答先于Written、四类摘要、低/门限/未知版本、读/图像预算、不可解码、原生不返回、保存A与新图B、关闭与错误控制上下文。可控对端通过不升级为固件回显可靠或原生平台实测通过。
+运行入口为`:application:testAndroidHostTest`，不编译AppStore/Apps/UI；真实传输适配另跑`:protocol:testAndroidHostTest :connection:testAndroidHostTest`，应用发布跑`:application:testAndroidHostTest`，共享回归与双端构建另行运行。测试涵盖乱序/重复/缺帧、旧结果/计时、同目标重连、应答先于Written、四类摘要、低/门限/未知版本、读/图像预算、不可解码、原生不返回、保存A与新图B、关闭与错误控制上下文。可控对端通过不升级为固件回显可靠或原生平台实测通过。

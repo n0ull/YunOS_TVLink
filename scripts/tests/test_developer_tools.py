@@ -64,9 +64,9 @@ class LocalFeedbackTest(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.assertTrue(self.root.is_absolute())
         self.addCleanup(self.temporary.cleanup)
-        (self.root / "features" / "apps").mkdir(parents=True)
-        (self.root / "features" / "apps" / "build.gradle.kts").touch()
-        (self.root / "settings.gradle.kts").write_text('val moduleDirs = mapOf(\n    ":apps" to "features/apps",\n)\n', encoding="utf-8")
+        (self.root / "core" / "application").mkdir(parents=True)
+        (self.root / "core" / "application" / "build.gradle.kts").touch()
+        (self.root / "settings.gradle.kts").write_text('val moduleDirs = mapOf(\n    ":application" to "core/application",\n)\n', encoding="utf-8")
         self.root_patch = patch.object(verify, "ROOT", self.root)
         self.root_patch.start()
         self.addCleanup(self.root_patch.stop)
@@ -82,21 +82,21 @@ class LocalFeedbackTest(unittest.TestCase):
                 return subprocess.CompletedProcess(command, code)
 
             with patch.object(verify.subprocess, "run", run), redirect_stdout(io.StringIO()):
-                result = verify.verify("apps", [":shared:desktopTest"], offline=True)
+                result = verify.verify("application", [":acceptance:testAndroidHostTest"], offline=True)
             self.assertEqual(7, result)
             self.assertEqual(failed_stage + 1, len(calls))
             self.assertTrue(all("--offline" in command for command in calls))
-            logs = self.root / "build/verification/apps"
+            logs = self.root / "build/verification/application"
             for name in ["format", "module", "consumers"][failed_stage + 1:]:
                 self.assertIn("Not run", (logs / (name + ".log")).read_text())
 
     def test_module_gate_precedes_requested_consumers(self):
         with patch.object(verify.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             with redirect_stdout(io.StringIO()):
-                self.assertEqual(0, verify.verify("apps", [":application:test", ":shared:desktopTest"]))
+                self.assertEqual(0, verify.verify("application", [":application:testAndroidHostTest", ":acceptance:testAndroidHostTest"]))
         commands = [item.args[0] for item in run.call_args_list]
-        self.assertEqual([":apps:ktlintFormat", ":apps:check"], [item[-1] for item in commands[:2]])
-        self.assertEqual([":application:test", ":shared:desktopTest"], commands[2][-2:])
+        self.assertEqual([":application:ktlintFormat", ":application:check"], [item[-1] for item in commands[:2]])
+        self.assertEqual([":application:testAndroidHostTest", ":acceptance:testAndroidHostTest"], commands[2][-2:])
 
     def test_invalid_modules_and_task_arguments_do_not_execute(self):
         with patch.object(verify.subprocess, "run") as run:

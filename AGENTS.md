@@ -4,11 +4,15 @@ Kotlin Multiplatform LAN client for YunOS TVs/boxes, based on reverse-engineerin
 
 ## Repository map
 
-- `clients/` — `android/` (`:androidApp`), `desktop/` (`:desktopApp`), `shared/` (`:shared`)
-- `core/` — `protocol/`, `coordination/`, `connection/`, `application/`
-- `features/` — `discovery/`, `cast/`, `remote/`, `idc-business/`, `provisioning/`, `apps-api/`, `apps/`, `history-api/`, `history/`, `screenshot-api/`, `screenshot/`
+Five Gradle modules only (see [settings.gradle.kts](settings.gradle.kts)):
 
-Logical Gradle project paths (`:androidApp`, `:protocol`, etc.) are mapped in [settings.gradle.kts](settings.gradle.kts).
+- `clients/android/` — `:androidApp` (Android host: `MainActivity`, `TvLinkHost`, platform services)
+- `core/protocol/` — `:protocol` (IDC/IB wire codecs and blocking transports)
+- `core/connection/` — `:connection` (DeviceLink: discovery, selection, channel lifetime)
+- `core/application/` — `:application` (AppControl serial turn, snapshot, and the remote/cast/screenshot/apps/history/ASR/sysprop owners)
+- `acceptance/` — `:acceptance` (scripted platform doubles + loopback TV, product-level acceptance via `createApp`/`TvLinkApp` only)
+
+The KMP modules are single-Android-target: pure contracts in `commonMain`, platform implementations in `androidMain`, local tests in `androidHostTest` (task `:module:testAndroidHostTest`; the host uses `:androidApp:testDebugUnitTest`).
 
 ## Key references
 

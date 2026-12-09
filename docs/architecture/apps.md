@@ -1,5 +1,8 @@
 # Apps 接口
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 `apps-api`、`apps` 与 AppStore 构成现行产品路径。桌面隔离窗口已有 Apps 和本地对端的运行证据，真实电视 RPM 固件兼容性需结合目标设备内置 `appstore` 模块情况确定。
 依赖仅为[IDC使用接口](connection.md)、单调时钟与[RPM协议事实](../re/05-idc-modules.md)。分页、就绪、请求匹配和刷新归Apps；应用不理解SYN或RPM包。
 
@@ -63,6 +66,6 @@ beginClose同步封住接纳、撤销订阅/writer/确认和定时任务；正�
 破坏性范围：新增apps-api/apps编译工程、AppView.apps及AppStore动作/页面/关闭接线；删除shared/RpmService和旧请求ID丢弃解析；替换AppsScreen/ViewModel消费与集成夹具。消费者改用AppsAction/AppsView，删除页面直接刷新和成功回调后二次刷新；电视报文和历史存储格式不变，无用户数据转换。
 相关依赖检查同步限制apps→apps-api、application实现依赖apps而只向UI导出apps-api。UI不能编译Apps引擎或读取私有pending；普通分页/刷新政策不改Store、Connection或UI动作形状。
 
-`:apps:test` 覆盖页面需求、准备与分页、旧请求和模块、操作应答、未处理与已处理的确认过期、失败路径保留后续刷新、在途额度及关闭。相同正文、无事件身份的终态通知在刷新结束后重新到达时，现行回归 `identicalUnidentifiedPackageChangesAfterACompletedRefreshCannotBeDiscarded` 要求重新读取。shared 另用真实 IDC 对端检验与设备设置并行消费；导航接纳由`application`的`appsNavigationPublishesItsLoadDemandInTheSameRevision`与队列压力回归覆盖。
+`:application:testAndroidHostTest` 覆盖页面需求、准备与分页、旧请求和模块、操作应答、未处理与已处理的确认过期、失败路径保留后续刷新、在途额度及关闭。相同正文、无事件身份的终态通知在刷新结束后重新到达时，现行回归 `identicalUnidentifiedPackageChangesAfterACompletedRefreshCannotBeDiscarded` 要求重新读取。shared 另用真实 IDC 对端检验与设备设置并行消费；导航接纳由`application`的`appsNavigationPublishesItsLoadDemandInTheSameRevision`与队列压力回归覆盖。
 
 独立审查涉及三个公开行为。未投递过期事件时仍核对绝对截止，见 `expiredConfirmationCannotBeUsedBeforeTheTimerInputIsProcessed`。页面和加载需求在同一版发布，见 `appsNavigationPublishesItsLoadDemandInTheSameRevision`。失败路径保留一次刷新，离页时撤销访问需求，见 `queuedPackageRefreshSurvivesAnInvalidPageAndWaitsForThePreviousWrite` 与 `leavingThePageClearsAPackageRefreshDemandWhileAListIsInFlight`。

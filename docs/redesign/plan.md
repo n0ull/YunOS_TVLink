@@ -120,6 +120,7 @@
 - **模块**涉及全部目标模块，迁移顺序见 [R6 发布门禁](#r6-发布门禁)。
 - **隐藏知识**：提示队列容量 3 与错误优先；返回键白名单；异步关闭与 5 秒共同截止；历史尾写失败保持立即退出，由宿主在进程仍运行时尽力提示，接受“提示可能不可见”的边界。
 - **完成标准**见 [R6 发布门禁](#r6-发布门禁)。
+- **状态** [ ] 部分完成（门禁 #1–#3 已完成、#4 待真机）。R6-B 已落地：五模块单 Android target KMP（KMP 模块单测 `:module:testAndroidHostTest`、宿主 `:androidApp:testDebugUnitTest`，均接入根 `check`），删除 14 个旧 Gradle 项目/桌面/CMP/旧脚本，迁移三套架构与契约检查；全量离线 `check :androidApp:assembleDebug` 通过（本地单测 Protocol 68、DeviceLink 80、AppControl 201、Android 21、Acceptance 104，共 474 项，0 失败），真机冒烟（门禁 #4）待用户执行，见 [R6 发布门禁](#r6-发布门禁)。
 - **前置**：切片 1–9。
 
 ## 验收契约修订
@@ -151,14 +152,14 @@
 
 ## 未决问题
 
-- R6 确认独立 `:acceptance` 使用的 Android 插件与实际单测任务名。当前 JVM 入口是 `:acceptance:test`。
-- **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型（`ScreenshotImageLease` 中的 `AtomicBoolean` 已在复盘 #2 C2 迁出 `Contract.kt`；切片 8 的 `MediaSource`/`MediaInput` 须直接使用纯 Kotlin common 签名）。签收随 R6 发布门禁复核。
+- **R6-B 已确认**：独立 `:acceptance` 使用 `com.android.kotlin.multiplatform.library` + `withHostTest {}`，实际单测任务为 `:acceptance:testAndroidHostTest`；旧 JVM 入口 `:acceptance:test` 已随模块转换移除。
+- **C4（R6 `commonMain` 迁移前）**：确认 `Contract.kt` 公共签名引用的 `:connection` 边界类型（`DiscoveryInput`、`WifiObservation`、`ConnectionPorts`、`MonotonicClock`、`CloseReport`、`Channel` 等）归属与依赖图对齐，保证迁入 `commonMain` 后公共契约只引用可移植边界类型（`ScreenshotImageLease` 中的 `AtomicBoolean` 已在复盘 #2 C2 迁出 `Contract.kt`；切片 8 的 `MediaSource`/`MediaInput` 须直接使用纯 Kotlin common 签名）。签收随 R6 发布门禁复核。**R6-B 落地**：`Contract.kt` 与 `NoticeQueue.kt` 已迁入 `:application` 的 `commonMain` 并通过编译（契约只引用纯 Kotlin 镜像边界类型，`MediaSource`/`MediaInput` 为 common 签名）；`api(:connection/:protocol)` 已收紧为 `implementation`，宿主与验收经编译 fixture 证明不可见两模块。
 - **C5（切片 8 + 复盘 #3 波次 1 `3fa6420` 已落实）**：DeviceLink 交付已接纳 IDC 会话的有效路由（选台、会话、规范化与带 `%zone` scope 的本地/对端地址、地址族及有效投屏端口），Cast 严格分离拨号/绑定端点与规范化 URL/来源校验，同选台端点/scope/端口变化退休重建。
 - **C6（切片 9 + 复盘 #3 波次 2 `30a7ad6` 已落实）**：DeviceLink 在同一控制回合内原子完成 IDC 过滤订阅注册、快照读取与「接纳会话 → 初始目录 → 上下线」回放，`AppControl` 在回合末（含异常路径 `finally`）一次性公开一致快照，Apps/ASR/SysProp/Screenshot 对齐统一过滤订阅，`AppsService.onSystemResponse` 合并 `READY` 与首轮列表 `LOADING` 一次发布。
 - **复盘 #3 R6 前修补已全部收口**（波次 1 `3fa6420` + 波次 2 `30a7ad6`，本机 `--rerun` 全绿：Protocol 107 / Connection 108 / Application 206 / Android 15 / Acceptance 104，五模块 ktlint/detekt、`checkTargetArchitecture`、`:androidApp:assembleDebug` 通过）：
   - **C7（`3fa6420`）**：`MediaHttpServer` 单锁终态 `seal` 与 bind token 身份止停（`stopIfCurrent`）、全量已接连接跟踪与回合零阻塞 I/O；`FileCastCache.FileWriter.commit()` 失败清理 `.tmp` 与退休条目待真正删除成功才释放容量；`COMPLETED` 清理缓存；`cacheReady.await()` 纳入取消清理、`AndroidMediaPicker` 单调 `requestId` 与根部 SAF launcher、16 MiB 封面决策收归 Cast；普通控制写出区分 `NOT_SENT`/`ACCEPTED`/`REJECTED`/`UNCERTAIN` 绝不重放未确认 POST、活跃媒体替换先断旧控制通道；投屏进度单位已由 `ori.apk` jadx 确认为双端毫秒（见 `docs/spec.md` §7）。
   - **C2/C3/C8/C9（`30a7ad6`）**：`ScreenshotPreviewHandoff` 驱动 `latestId` 解码与跨 dispatcher 原子 Pin 交接防泄漏、2 组并行额度与设备页离线截屏保存入口；移除遥控 5 个连续动作 `modeEpoch = -1L` 旁路、摇杆手势锁定原始代次、切模式停重复、IB 超时与回中 `QUEUE_FULL` 准确结算；Apps 按包名投影安装状态、状态码 `22` 映射已卸载、收紧包名/IPv6 URL 校验、初始目录不撤销唤醒且 `SYSTEM` 失败可刷新恢复、卸载确认先核对 ID、动作携带呈现 `selectionId` 与单一“取消全部等待”按钮；设备页在双首连失败时显示两通道状态与单通道重试、手输 IP 停搜、IB-only 页内不可用说明（Cast 保留存活会话操控并仅禁选媒）。
-- **随切片 10 / R6 合并收口**：**C4**（五模块 KMP 单 Android target 与公共契约收口）、**C1**（合并 Protocol/DeviceLink VConn 分类）、**C10**（根部统一 `SnackbarHost`、Activity 稳定所有者与 `onPause` 释放、Manifest 遗留权限清理）、**C11**（独立验收移除 `COMPAT`/`sessionEndpoint`/`NoticeQueue` 直接访问）、**C12**（三套架构/契约检查迁移与 14 个旧项目/桌面/CMP/脚本退出）。
+- **随切片 10 / R6 合并收口**：**C4**（五模块 KMP 单 Android target 与公共契约收口，已完成）、**C1**（合并 Protocol/DeviceLink VConn 分类）、**C10**（根部统一 `SnackbarHost`、Activity 稳定所有者与 `onPause` 释放、Manifest 遗留权限清理）、**C11**（独立验收移除 `COMPAT`/`sessionEndpoint`/`NoticeQueue` 直接访问）、**C12**（三套架构/契约检查迁移与 14 个旧项目/桌面/CMP/脚本退出，已完成）。
 
 ## 架构检查方案
 
@@ -177,9 +178,9 @@
 
 R6 对应切片 10。切片 1–9 通过各自门禁后，按以下顺序收口。
 
-1. 将 `MainActivity` 改接 `TvLinkHost`。目标逻辑库迁为仅含 Android target 的 KMP 模块，平台源集承载 Socket 等平台实现。产品契约及其公共签名引用的类型须能在 `:application` 的 `commonMain` 编译。确认独立 Android 验收任务。[ADR 0005](../adr/0005-kmp-and-ui-stack.md) · [ADR 0006](../adr/0006-acceptance-test-isolation.md)
-2. 回环夹具直接选回环目标，通过 `ConnectionPorts` 覆盖端口，移除 `sessionEndpoint` 的地址重写，并保留换台与地址族断言。删除旧 Host、旧 `AppStore` 和由其导出的旧领域接口、旧功能模块、桌面模块与桌面源集。移除 Compose Multiplatform 插件和依赖。同步删除失去入口的测试、构建配置和脚本，清理到期的 `COMPAT(R6 旧代码整体删除时)` 别名与适配入口。按[检查变更](#检查变更)迁移仍有效的约束。同步 README、AGENTS 与受影响的架构文档。
-3. 运行全量现有和新增验收、`.\gradlew.bat check :androidApp:assembleDebug` 与架构检查。运行 `.\gradlew.bat :androidApp:dependencies --configuration debugRuntimeClasspath` 核对旧模块已退出 APK 依赖图，同时核对 `settings.gradle.kts` 已移除旧模块、桌面源集已删除。
+1. 将 `MainActivity` 改接 `TvLinkHost`。目标逻辑库迁为仅含 Android target 的 KMP 模块，平台源集承载 Socket 等平台实现。产品契约及其公共签名引用的类型须能在 `:application` 的 `commonMain` 编译。确认独立 Android 验收任务。[ADR 0005](../adr/0005-kmp-and-ui-stack.md) · [ADR 0006](../adr/0006-acceptance-test-isolation.md)（**已完成**：五模块单 Android target KMP，`MainActivity` 已改接 `TvLinkHost`，契约在 `commonMain` 编译通过，验收任务确认为 `:acceptance:testAndroidHostTest`。）
+2. 回环夹具直接选回环目标，通过 `ConnectionPorts` 覆盖端口，移除 `sessionEndpoint` 的地址重写，并保留换台与地址族断言。删除旧 Host、旧 `AppStore` 和由其导出的旧领域接口、旧功能模块、桌面模块与桌面源集。移除 Compose Multiplatform 插件和依赖。同步删除失去入口的测试、构建配置和脚本，清理到期的 `COMPAT(R6 旧代码整体删除时)` 别名与适配入口。按[检查变更](#检查变更)迁移仍有效的约束。同步 README、AGENTS 与受影响的架构文档。（**已完成**：14 个旧项目/桌面/CMP/旧脚本已删除，`settings` 仅剩五模块，根构建不再声明 CMP 插件。）
+3. 运行全量现有和新增验收、`.\gradlew.bat check :androidApp:assembleDebug` 与架构检查。运行 `.\gradlew.bat :androidApp:dependencies --configuration debugRuntimeClasspath` 核对旧模块已退出 APK 依赖图，同时核对 `settings.gradle.kts` 已移除旧模块、桌面源集已删除。（**已完成**：离线 `check :androidApp:assembleDebug` 通过，本地单测共 474 项（Protocol 68、DeviceLink 80、AppControl 201、Android 21、Acceptance 104）；`debugRuntimeClasspath` 仅含 `:application/:connection/:protocol`，零旧模块、零 `org.jetbrains.compose` 工件；Python 工具测试 10 项通过。）
 4. 从 Launcher 启动，在真实 Wi-Fi 上验证组播发现、搜索、停止与点击，并在真实电视上验证连接、按键、截屏和投屏。
 
 ## 复盘时机（R5b）

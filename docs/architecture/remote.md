@@ -1,6 +1,9 @@
 # Remote与持续输入契约
 
-`:remote` 工程拥有完整的遥控领域，包含 `RcController`、`InputSession` 与 `ImeController`（包名 `app.tvlink.device`）。Connection 提供 IDC/IB 建连、会话观察与最终传输许可；`:shared` 仅保留 `RemoteScreen` 呈现、`RemoteFeature` 提示翻译以及平台传感器/震动适配。 [协议依据](../re/02-remote-control.md) · [IB 写入契约](connection.md#供remote使用的ib接口)
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
+现行 Remote 位于 `:application`（包名 `app.tvlink.app`），包含 `RcController` 与 `InputSession`；DeviceLink 提供 IDC/IB 建连、会话观察与最终传输许可；宿主仅保留面板呈现、提示翻译以及震动适配。 [协议依据](../re/02-remote-control.md) · [IB 写入契约](connection.md#供remote使用的ib接口)
 
 ## 模块边界与装配
 
@@ -50,5 +53,5 @@
 
 ## 验证入口
 
-- `:remote:test`：覆盖 `InputSession` 合并/边沿/节流/回中/零帧分类、`ImeController` 长度与会话隔离、`RcControllerTest` 真实 IB 回环（并行首连、阻塞合并与回中、模式顺序、前后台收尾、部分写出、writer 预算压力与回中超时），以及 `RcControllerFailureTest` 可控夹具回归（含 `hasMotionSensor = false/true` 与无 IB 切入 `TOUCHPAD`）。
-- `:shared:desktopTest`：`UiSilentFailureTest` 覆盖无连接点击提示与 `RemoteFeature` 对 `NOT_SENT` / `BUSY` / `UNCONFIRMED` 及撤销选台的提示翻译。
+- `:application:testAndroidHostTest`：覆盖 `InputSession` 合并/边沿/节流/回中/零帧分类、`ImeController` 长度与会话隔离、`RcControllerTest` 真实 IB 回环（并行首连、阻塞合并与回中、模式顺序、前后台收尾、部分写出、writer 预算压力与回中超时），以及 `RcControllerFailureTest` 可控夹具回归（含 `hasMotionSensor = false/true` 与无 IB 切入 `TOUCHPAD`）。
+- `:androidApp:testDebugUnitTest`：`UiSilentFailureTest` 覆盖无连接点击提示与 `RemoteFeature` 对 `NOT_SENT` / `BUSY` / `UNCONFIRMED` 及撤销选台的提示翻译。

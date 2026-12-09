@@ -1,5 +1,8 @@
 # Provisioning 接口
 
+> 状态：BLE 配网功能已随旧实现删除，现行产品不包含该功能；本文保留为历史契约记录，证据指针见[盘点](../redesign/inventory.md)。
+
+
 Android 配网页使用 `DongleBlePairer` 管理扫描和选中的配件。`provisioning` JVM 模块拥有凭据分片、连接尝试、订阅、写入顺序与结果判定。`AndroidProvisioningLink` 把当前 GATT 的回调交到同一 Handler。Desktop 的配网入口保持平台不可用。 [BLE 协议](../re/03-dongle-ble-asr.md)
 
 ## 扫描与页面寿命
@@ -26,4 +29,4 @@ Android 配网页使用 `DongleBlePairer` 管理扫描和选中的配件。`prov
 
 原 Android Pairer 的共享回调、前一分片丢失后从队列余项续写、以及页面分别启动扫描和导航的入口由上述接口替换。Android 配网页迁到按访问身份管理 Pairer。AppStore 装配者在 `start` 接线 `startDiscoveryAfterProvisioning`，仅需导航的消费者使用默认参数。迁移只涉及客户端源码和应用装配。
 
-`:provisioning:test` 可独立验证连接重试、订阅确认、写入顺序与预算、旧尝试晚回、关闭和未确认结果。`:application:test` 验证离页重进、重复结果与发布后扫描。Android 适配器依赖每次接纳的原生写对应一个回调。相同特征的两个写入没有额外的线上标识。实际配件的广播、GATT 响应、通知和原生释放需使用真实 MagicCast 硬件按设备入口验证。
+旧实现的 `:provisioning:test` 曾独立验证连接重试、订阅确认、写入顺序与预算、旧尝试晚回、关闭和未确认结果；现行产品无对应测试（功能已删除）。Android 适配器依赖每次接纳的原生写对应一个回调。相同特征的两个写入没有额外的线上标识。实际配件的广播、GATT 响应、通知和原生释放需使用真实 MagicCast 硬件按设备入口验证。

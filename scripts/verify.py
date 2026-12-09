@@ -18,7 +18,7 @@ def module_name(value):
 
 def consumer_task(value):
     if not re.fullmatch(r"[a-zA-Z0-9_-]+:[a-zA-Z0-9_]+", value):
-        raise argparse.ArgumentTypeError("Expected module:task, for example shared:desktopTest")
+        raise argparse.ArgumentTypeError("Expected module:task, for example acceptance:testAndroidHostTest")
     return ":" + value
 
 

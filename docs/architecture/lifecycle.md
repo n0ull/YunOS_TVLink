@@ -1,5 +1,8 @@
 # 关闭、交付与资源归属
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 应用回合负责 Connection、History、Screenshot 和 Apps 的交付。应用关闭汇总这四个拥有者与已装配的七个共享服务。各拥有者仍负责本地撤销、资源上限与实际释放。
 
 ## 取舍与影响范围

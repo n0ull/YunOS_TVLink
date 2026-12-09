@@ -1,6 +1,9 @@
 # Discovery 接口契约
 
-`:discovery` 是独立纯 JVM 模块（包名 `app.tvlink.discovery`），拥有设备扫描寿命、mDNS 解析、子网主动探测、候选归并与 Wi‑Fi 路由状态机。`:shared` 通过 `platformDiscovery(onWifiRouteInvalidated)` 装配平台发现适配器并直接观察 `Discovery.state`，UI 不持有发现协议或网络监听细节。 [Discovery 实现](../../features/discovery/src/main/kotlin/app/tvlink/discovery/Discovery.kt) · [协议依据](../re/01-device-discovery.md)
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
+现行发现位于 `:connection`（DeviceLink，包名 `app.tvlink.link`），含设备扫描寿命、mDNS 解析、子网主动探测、候选归并与 Wi‑Fi 路由状态机；宿主只经 `PlatformServices.wifiObservations` 注入平台观测并观察 `AppSnapshot.devices`，生产发现由 DeviceLink 装配，UI 不持有发现协议或网络监听细节。 [Discovery 实现](../../core/connection/src/androidMain/kotlin/app/tvlink/link/Discovery.kt) · [协议依据](../re/01-device-discovery.md)
 
 ## 模块边界与公开面
 
@@ -10,7 +13,7 @@
   - `DiscoveryState(isScanning: Boolean = false, devices: List<Discovery.FoundDevice> = emptyList())`。
   - `Discovery.FoundDevice`：公开 `ip`、`name`、`mac`、`model`、`uuid`、`projectionPort`、`source`、`ibVer`、`ibSid`；`scanId` 保持模块内 `internal`。
   - `DiscoveryNetwork`、`DiscoveryNetworkUpdate(hasWifi, subnet, isWifiInvalidated)`、`DiscoverySubnet(address, prefixLength)` 与 `WifiDiscoveryRoutes<NetworkId>`，供 Android 平台适配器注入路由变化并回调应用失效通知。
-  - `localLanAddress()`：返回本机优先 `wlan*` 的 IPv4 局域网地址，供 `:discovery` 与 `:shared` 的投屏地址解析复用。
+  - `localLanAddress()`：返回本机优先 `wlan*` 的 IPv4 局域网地址，供发现与投屏地址解析复用。
 - **模块内封装**：`internal object Mdns`（mDNS 查询组包/解码）与测试注入点（`mdnsProber`、`hostProber`、`joinFinished`、`reportProbe`）均保持 `internal`，不向 UI 暴露。
 
 ## 扫描寿命与探测策略
@@ -33,6 +36,6 @@
 
 ## 验证入口
 
-- `:discovery:test`：覆盖 `MdnsTest`（PTR/SRV/A/TXT 解析与异源过滤）、`DiscoverySubnetScanTest`（全 `/24` 探测、`stop` 快速中断、重启等待旧 worker、跨轮晚回过滤、mDNS 迁址分离）与 `DiscoveryNetworkTest`（断网/复网使旧卡失效、同网络保留、实际前缀上限与订阅注销）。
-- `:shared:desktopTest`：`SelectionFeedbackTest` 校验过期候选调用 `AppViewModel.connectTo` 时给出失效提示且不建立选台目标，以及换网统一断开恢复流程。
+- `:connection:testAndroidHostTest`：覆盖 `MdnsTest`（PTR/SRV/A/TXT 解析与异源过滤）、`DiscoverySubnetScanTest`（全 `/24` 探测、`stop` 快速中断、重启等待旧 worker、跨轮晚回过滤、mDNS 迁址分离）与 `DiscoveryNetworkTest`（断网/复网使旧卡失效、同网络保留、实际前缀上限与订阅注销）。
+- `:androidApp:testDebugUnitTest`：`SelectionFeedbackTest` 校验过期候选调用 `AppViewModel.connectTo` 时给出失效提示且不建立选台目标，以及换网统一断开恢复流程。
 - `:checkArchitecture` 与 `:checkDomainContracts`：校验 `:discovery` 仅依赖 `:protocol`、无 Android 导入，并编译验证 UI 可读取 `Discovery.state`、拒绝外部直接访问 `Mdns` 与 `FoundDevice.scanId`。

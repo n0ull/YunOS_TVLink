@@ -1,6 +1,9 @@
 # Cast 接口契约
 
-`:cast` 是独立纯 JVM 模块（包名 `app.tvlink.cast`），拥有投屏状态机、选媒预留槽 `CastPicker`、控制通道 `CastController`、内嵌 HTTP 供片服务 `MediaHttpServer` 与媒体缓存/引用计数封装 `PreparedCastMedia`。`:shared` 通过 `CastScreen`、`SettingsScreen` 与 `CastMediaPicker` 收集 `StateFlow` 并交付选定媒体。 [CastFeature](../../features/cast/src/main/kotlin/app/tvlink/cast/CastFeature.kt) · [应用协作](application.md#独立拥有者的交接)
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
+现行 Cast 位于 `:application`（包名 `app.tvlink.app`），含投屏状态机（`CastFeature`）、控制通道 `CastController`、内嵌 HTTP 供片服务 `MediaHttpServer` 与媒体缓存/引用计数；宿主经 `TvLinkApp` 动作与 `AppSnapshot.cast` 交互，选媒经 `MediaPicker`/`AndroidMediaPicker`。 [CastFeature](../../core/application/src/androidMain/kotlin/app/tvlink/app/CastFeature.kt) · [应用协作](application.md#独立拥有者的交接)
 
 ## 模块边界与公开面
 
@@ -34,5 +37,5 @@
 
 ## 验证入口
 
-- `:cast:test`：覆盖 `CastControllerTest`（连失败清理、帧长规则、轮询与背靠背请求）、`MediaHttpServerTest`（全量/Range/416/IP 限制/请求限额与大文件零拷贝）、`PreparedCastMediaTest`（读者引用与伴随封面双释放）、`CastPickerTest`（槽位竞态、关闭等待与注入作用域准备）及 `CastFeatureDisconnectTest` / `CastFeatureHealTest` / `CastFeatureConcurrencyTest`（建连期 `pick`、在途控制期 `stop`、音频伴随封面替换与断线/换网回环）。
+- `:application:testAndroidHostTest`：覆盖 `CastControllerTest`（连失败清理、帧长规则、轮询与背靠背请求）、`MediaHttpServerTest`（全量/Range/416/IP 限制/请求限额与大文件零拷贝）、`PreparedCastMediaTest`（读者引用与伴随封面双释放）、`CastPickerTest`（槽位竞态、关闭等待与注入作用域准备）及 `CastFeatureDisconnectTest` / `CastFeatureHealTest` / `CastFeatureConcurrencyTest`（建连期 `pick`、在途控制期 `stop`、音频伴随封面替换与断线/换网回环）。
 - `:checkArchitecture` 与 `:checkDomainContracts`：校验 `:cast` 仅依赖 `:connection`、无 Android/Compose 导入，并验证外部仅可消费 `CastFeature.state`、无法直接访问 `internal` `CastController` 与 `MediaHttpServer`。

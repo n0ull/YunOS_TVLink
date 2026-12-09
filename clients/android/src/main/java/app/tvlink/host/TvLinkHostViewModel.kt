@@ -81,6 +81,8 @@ class TvLinkHostViewModel(
 
     val multicastLock: MulticastLock = MulticastLock(application)
 
+    // The owner scope is the host's own IO pool for blocking socket/file work (ADR 0001).
+    @Suppress("InjectDispatcher")
     private val owner =
         HostAppOwner(
             app = app,

@@ -1,5 +1,8 @@
 # 应用回合、装配与协作
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 AppStore 拥有导航、启动恢复资格、应用动作队列和共同关闭。Connection、History、Screenshot 及 Apps 各自持有权威业务状态，AppStore 协调它们并发布不可变的 `AppView`。 [架构索引](../architecture.md)
 
 ## 参与条件
@@ -70,4 +73,4 @@ Android 复用 Discovery 使用的 Wi-Fi 订阅，通过 `wifiRouteInvalidated()
 - **发现选台**：`AppViewModel.connectTo` 在点击时调用 `Discovery.resolve` 核对当前扫描身份并取得固定目标描述，再提交 `AppStore.choose`。重扫会使尚未解析的候选失效，已提交动作按捕获的目标和应用接纳资格处理。 [发现契约](discovery.md)
 - **配网完成交接**：`Provisioning` 判定配网成功，页面携访问句柄 `ProvisioningPage` 提交 `FindProvisionedDevice(page)`。`AppStore` 校验并撤销旧页面句柄，发布设备页后调用装配的扫描入口启动 `Discovery`。 [配网契约](provisioning.md)
 
-用 `:application:test` 核对换台一致快照、Apps 导航、配网发布顺序、队列压力与共同关闭。独立模块分别验证旧来源隔离和资源结算。真实路由变更时，按具体消费者和可复现行为判断是否需要共同撤销以及涉及的范围。 [模块反馈](change-feedback.md)
+用 `:application:testAndroidHostTest` 核对换台一致快照、Apps 导航、配网发布顺序、队列压力与共同关闭。独立模块分别验证旧来源隔离和资源结算。真实路由变更时，按具体消费者和可复现行为判断是否需要共同撤销以及涉及的范围。 [模块反馈](change-feedback.md)

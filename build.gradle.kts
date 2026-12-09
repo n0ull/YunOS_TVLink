@@ -1,7 +1,5 @@
 import dev.detekt.gradle.Detekt
 import dev.detekt.gradle.extensions.DetektExtension
-import java.util.zip.ZipFile
-import org.gradle.jvm.tasks.Jar
 import org.jlleitschuh.gradle.ktlint.KtlintExtension
 import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 
@@ -11,74 +9,71 @@ plugins {
     kotlin("plugin.serialization") version "2.4.21" apply false
     id("com.android.application") version "9.5.2" apply false
     id("com.android.kotlin.multiplatform.library") version "9.5.2" apply false
-    id("org.jetbrains.compose") version "1.12.2" apply false
-    // 静态分析与格式化
+    // Static analysis and formatting
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0" apply false
     id("dev.detekt") version "2.0.0-alpha.6" apply false
 }
 
+/** Declared project dependencies of [module] (simple names, self excluded). */
+fun declaredProjectDeps(module: String): Set<String> =
+    project(":$module").configurations.flatMap { it.dependencies }
+        .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
+        .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
+
+/** The final five-module dependency graph; nothing outside it may be declared. */
+val targetAllowedDependencies =
+    mapOf(
+        "protocol" to emptySet(),
+        "connection" to setOf("protocol"),
+        "application" to setOf("connection", "protocol"),
+        "androidApp" to setOf("application"),
+        "acceptance" to setOf("application"),
+    )
+
 val checkArchitecture = tasks.register("checkArchitecture") {
     group = "verification"
-    description = "Checks project dependencies and shared JVM import boundaries."
-    val sources = files(
-        fileTree(project(":shared").file("src/jvmCommonMain/kotlin")) { include("**/*.kt") },
-        listOf("apps", "apps-api", "protocol", "coordination", "connection", "cast", "discovery", "screenshot-api", "screenshot", "application", "history", "history-api", "remote", "idc-business", "provisioning").map {
-            fileTree(project(":$it").file("src/main/kotlin")) { include("**/*.kt") }
-        },
-    )
+    description = "Checks the five-module graph and that commonMain stays platform-free."
+    val commonMainDirs =
+        listOf(
+            "core/protocol/src/commonMain/kotlin",
+            "core/connection/src/commonMain/kotlin",
+            "core/application/src/commonMain/kotlin",
+        )
+    val sources = files(commonMainDirs.map { fileTree(it) { include("**/*.kt") } })
     inputs.files(sources)
-    val sharedProtoPrefix = project(":shared").file("src/jvmCommonMain/kotlin/app/tvlink/proto").relativeTo(rootDir).invariantSeparatorsPath + "/"
-    val protocolSrcPrefix = project(":protocol").file("src").relativeTo(rootDir).invariantSeparatorsPath + "/"
+    inputs.files(
+        listOf(
+            "clients/android/build.gradle.kts",
+            "core/application/build.gradle.kts",
+            "core/connection/build.gradle.kts",
+            "core/protocol/build.gradle.kts",
+            "acceptance/build.gradle.kts",
+            "settings.gradle.kts",
+        ).map { file(it) },
+    )
     doLast {
         val violations = mutableListOf<String>()
-        val androidImport = Regex("^\\s*import\\s+android\\.")
-        val applicationImport = Regex("^\\s*import\\s+app\\.tvlink\\.(ui|device|platform)(\\.|\\s|$)")
+        val platformImport = Regex("^\\s*import\\s+(android|java)\\.")
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
-            val protocolSource = path.startsWith(sharedProtoPrefix) ||
-                path.startsWith(protocolSrcPrefix)
             for (line in source.readLines()) {
-                if (androidImport.containsMatchIn(line)) {
-                    violations.add("$path: shared JVM code imports Android: ${line.trim()}")
-                }
-                if (protocolSource && applicationImport.containsMatchIn(line)) {
-                    violations.add("$path: protocol code imports an application module: ${line.trim()}")
+                if (platformImport.containsMatchIn(line)) {
+                    violations.add("$path: commonMain must not import platform APIs: ${line.trim()}")
                 }
             }
         }
-        val allowedDependencies = mapOf(
-            "protocol" to emptySet(),
-            "coordination" to emptySet(),
-            "connection" to setOf("protocol", "coordination"),
-            "cast" to setOf("connection"),
-            "discovery" to setOf("protocol"),
-            "screenshot-api" to setOf("connection"),
-            "screenshot" to setOf("screenshot-api"),
-            "application" to setOf(
-                "screenshot-api",
-                "screenshot",
-                "history",
-                "history-api",
-                "apps",
-                "apps-api",
-                "connection",
-                "protocol",
-            ),
-            "apps-api" to setOf("connection"),
-            "apps" to setOf("apps-api"),
-            "history-api" to setOf("connection"),
-            "history" to setOf("history-api"),
-            "remote" to setOf("connection"),
-            "idc-business" to setOf("connection"),
-            "provisioning" to emptySet(),
-            "shared" to setOf("application", "cast", "connection", "coordination", "discovery", "remote", "idc-business", "provisioning"),
-        )
-        for ((module, allowed) in allowedDependencies) {
-            val actual = project(":$module").configurations.flatMap { it.dependencies }
-                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
-                .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
+        val registered = rootProject.subprojects.map { it.name }.toSet()
+        val expected = targetAllowedDependencies.keys
+        if (registered != expected) {
+            violations.add("settings registers $registered; expected exactly the five target modules $expected.")
+        }
+        for ((module, allowed) in targetAllowedDependencies) {
+            val actual = declaredProjectDeps(module)
             for (dependency in actual - allowed) {
-                violations.add("$module depends on $dependency; allowed: $allowed. Revise docs/architecture/change-feedback.md and consumer checks together.")
+                violations.add("$module depends on $dependency; allowed: $allowed.")
+            }
+            if (module == "protocol" && actual.isNotEmpty()) {
+                violations.add("protocol must have zero project dependencies; found $actual.")
             }
         }
         check(violations.isEmpty()) { violations.joinToString("\n") }
@@ -86,30 +81,28 @@ val checkArchitecture = tasks.register("checkArchitecture") {
 }
 
 /**
- * Target-architecture gate for the redesign slices.
+ * Target-architecture gate (R6 final form).
  *
- * New sources (the packages listed here) must not import old packages, and the modules
- * they live in must stay inside the target dependency whitelist. Old modules still in
- * the same Gradle projects during the transition are allowlisted until the R6 cleanup
- * deletes them; the allowlist shrinks slice by slice, never grows.
+ * All five modules must stay inside the target dependency whitelist, new sources must not
+ * reference old packages or Compose Multiplatform, and the real resolved
+ * `:androidApp` debug runtime graph must contain only the target modules.
  */
 val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
     group = "verification"
-    description =
-        "Checks new redesign sources do not reference old code; declared dependencies stay inside the " +
-            "whitelist and the host runtime graph inside the R6 transition allowlist. Desktop/settings " +
-            "exit and the final runtime graph are R6 items (see docs/redesign/plan.md), not checked here yet."
+    description = "Checks new sources do not reference old code and the host runtime graph is the target graph."
     val newSourceDirs =
         listOf(
-            "core/protocol/src/main/kotlin/app/tvlink/protocol",
-            "core/connection/src/main/kotlin/app/tvlink/link",
-            "core/application/src/main/kotlin/app/tvlink/app",
-            "clients/android/src/main/java/app/tvlink/host",
-            "acceptance/src/main/kotlin/app/tvlink/acceptance",
+            "core/protocol/src/commonMain/kotlin",
+            "core/protocol/src/androidMain/kotlin",
+            "core/connection/src/commonMain/kotlin",
+            "core/connection/src/androidMain/kotlin",
+            "core/application/src/commonMain/kotlin",
+            "core/application/src/androidMain/kotlin",
+            "clients/android/src/main/java",
+            "acceptance/src/androidHostTest/kotlin",
         )
     val sources = files(newSourceDirs.map { fileTree(it) { include("**/*.kt") } })
-    inputs.files(sources)
-    // Declared dependencies are enforcement inputs too: editing a build script must re-run this check.
+    inputs.files(sources, androidAppRuntimeGraph)
     inputs.files(
         listOf(
             "clients/android/build.gradle.kts",
@@ -145,7 +138,7 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
             val isHostSource = path.startsWith("clients/android/src/main/java/app/tvlink/host/")
-            val isAppSource = path.startsWith("core/application/src/main/kotlin/app/tvlink/app/")
+            val isAppSource = path.startsWith("core/application/src/androidMain/kotlin/app/tvlink/app/")
             for (line in source.readLines()) {
                 if (forbiddenImport.containsMatchIn(line)) {
                     violations.add("$path: new code must not reference old code: ${line.trim()}")
@@ -159,28 +152,8 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
                 }
             }
         }
-        // Target whitelist; entries beyond the arrow are the R6 transition allowlist.
-        val allowedDependencies =
-            mapOf(
-                "protocol" to emptySet(),
-                "connection" to setOf("protocol", "coordination"),
-                "application" to setOf(
-                    "connection",
-                    "protocol",
-                    "apps-api",
-                    "apps",
-                    "screenshot-api",
-                    "history-api",
-                    "history",
-                    "screenshot",
-                ),
-                "androidApp" to setOf("application", "shared"),
-                "acceptance" to setOf("application"),
-            )
-        for ((module, allowed) in allowedDependencies) {
-            val actual = project(":$module").configurations.flatMap { it.dependencies }
-                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
-                .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
+        for ((module, allowed) in targetAllowedDependencies) {
+            val actual = declaredProjectDeps(module)
             for (dependency in actual - allowed) {
                 violations.add("$module depends on $dependency; target-allowed: $allowed.")
             }
@@ -189,83 +162,131 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
         val androidAppExternalGroups = project(":androidApp").configurations.flatMap { it.dependencies }
             .filterIsInstance<org.gradle.api.artifacts.ExternalModuleDependency>()
             .map { it.group }.toSet()
-        val usesComposeMultiplatform = androidAppExternalGroups.any { it?.startsWith("org.jetbrains.compose") == true }
-        if (usesComposeMultiplatform) {
+        if (androidAppExternalGroups.any { it?.startsWith("org.jetbrains.compose") == true }) {
             violations.add("androidApp depends on org.jetbrains.compose artifacts; use AndroidX Compose.")
         }
-        // Full runtime graph: no project outside the explicit transition allowlist may creep in.
-        // The allowlist must shrink to the target modules when R6 deletes the old code.
-        val runtimeAllowlist =
-            setOf(
-                "application",
-                "shared",
-                "connection",
-                "protocol",
-                "coordination",
-                "apps",
-                "apps-api",
-                "screenshot",
-                "screenshot-api",
-                "history",
-                "history-api",
-                "cast",
-                "discovery",
-                "remote",
-                "idc-business",
-                "provisioning",
-            )
-        // Declared-dependency closure from the host: every project reachable from :androidApp.
-        // (Resolving debugRuntimeClasspath here is variant-ambiguous outside AGP's own tasks.)
-        fun declaredProjectDeps(module: String): Set<String> =
-            project(":$module").configurations.flatMap { it.dependencies }
-                .filterIsInstance<org.gradle.api.artifacts.ProjectDependency>()
-                .map { it.path.substringAfterLast(':') }.filter { it != module }.toSet()
-        val runtimeProjects = mutableSetOf<String>()
-        val pending = ArrayDeque(declaredProjectDeps("androidApp"))
-        while (pending.isNotEmpty()) {
-            val next = pending.removeFirst()
-            if (runtimeProjects.add(next)) pending.addAll(declaredProjectDeps(next))
+        // Real resolved runtime graph of the host (exported by a task in :androidApp).
+        val graphLines = androidAppRuntimeGraph.get().readLines().filter { it.isNotBlank() }
+        val runtimeProjects = graphLines.filter { it.startsWith("project ") }.map { it.removePrefix("project ") }.toSet()
+        val expectedProjects = setOf(":androidApp", ":application", ":connection", ":protocol")
+        for (dependency in runtimeProjects - expectedProjects) {
+            violations.add("androidApp debug runtime graph contains $dependency; only target modules may appear.")
         }
-        for (dependency in runtimeProjects - runtimeAllowlist) {
-            violations.add("androidApp runtime graph contains $dependency; outside the R6 transition allowlist.")
+        for (expected in expectedProjects - ":androidApp") {
+            if (expected !in runtimeProjects) {
+                violations.add("androidApp debug runtime graph is missing $expected.")
+            }
+        }
+        for (line in graphLines.filter { it.startsWith("external ") }) {
+            val coordinate = line.removePrefix("external ")
+            if (coordinate.startsWith("org.jetbrains.compose")) {
+                violations.add("androidApp debug runtime graph contains Compose Multiplatform artifact $coordinate.")
+            }
         }
         check(violations.isEmpty()) { violations.joinToString("\n") }
     }
 }
 
 // Resolve classpaths in tasks of their owning projects so Gradle can hold the project lock.
-fun Project.exportContractClasspath(configurationName: String): Provider<File> {
+// AGP compile configurations only disambiguate their Android library variants when the
+// consumer asks for artifactType=android-classes-jar (the compile tasks do this
+// internally), so exports resolve through an artifact view carrying that attribute.
+fun Project.exportContractClasspath(configurationName: String, artifactType: String? = "android-classes-jar"): Provider<File> {
     val destination = layout.buildDirectory.file("contract-classpaths/$configurationName.txt")
     val ownerConfigurations = configurations
     val taskName = "write${configurationName.replaceFirstChar { it.uppercaseChar() }}ForContracts"
     return tasks.register(taskName) {
         val classpath = ownerConfigurations.named(configurationName)
-        inputs.files(classpath)
+        val files: org.gradle.api.file.FileCollection =
+            if (artifactType == null) {
+                classpath.get()
+            } else {
+                classpath.get().incoming.artifactView {
+                    attributes.attribute(
+                        org.gradle.api.artifacts.type.ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE,
+                        artifactType,
+                    )
+                }.files
+            }
+        inputs.files(files)
         outputs.file(destination)
         doLast {
             val file = destination.get().asFile
             file.parentFile.mkdirs()
-            file.writeText(classpath.get().asPath)
+            file.writeText(files.asPath)
         }
     }.map { destination.get().asFile }
 }
 
-val compilerContractClasspath = project(":application").exportContractClasspath("kotlinCompilerClasspath")
-val uiContractClasspath = project(":shared").exportContractClasspath("desktopCompileClasspath")
-val engineContractClasspath = project(":application").exportContractClasspath("compileClasspath")
-val domainContractClasspath = project(":screenshot").exportContractClasspath("compileClasspath")
-val screenshotJar = project(":screenshot").layout.buildDirectory.file("libs/screenshot.jar")
+/** Writes the real resolved component list of one configuration (project paths + external coordinates). */
+fun Project.exportRuntimeGraph(configurationName: String): Provider<File> {
+    val destination = layout.buildDirectory.file("contract-classpaths/$configurationName.txt")
+    val ownerConfigurations = configurations
+    val taskName = "write${configurationName.replaceFirstChar { it.uppercaseChar() }}ForContracts"
+    return tasks.register(taskName) {
+        val classpath = ownerConfigurations.named(configurationName)
+        // Standalone resolution needs an explicit artifact type; without it the
+        // library runtime variants stay ambiguous. KMP Android libraries publish
+        // their runtime classes as the 'jar' variant.
+        classpath.get().incoming.attributes.attribute(
+            org.gradle.api.artifacts.type.ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE,
+            "jar",
+        )
+        inputs.files(classpath)
+        outputs.file(destination)
+        doLast {
+            val lines =
+                classpath.get().incoming.resolutionResult.allComponents.map { component ->
+                    when (val id = component.id) {
+                        is org.gradle.api.artifacts.component.ProjectComponentIdentifier -> "project ${id.projectPath}"
+                        is org.gradle.api.artifacts.component.ModuleComponentIdentifier -> "external ${id.group}:${id.module}:${id.version}"
+                        else -> "other ${component.id}"
+                    }
+                }.sorted()
+            val file = destination.get().asFile
+            file.parentFile.mkdirs()
+            file.writeText(lines.joinToString("\n") + "\n")
+        }
+    }.map { destination.get().asFile }
+}
+
+val compilerContractClasspath = project(":application").exportContractClasspath("kotlinCompilerClasspath", artifactType = null)
+val hostContractClasspath = project(":androidApp").exportContractClasspath("debugCompileClasspath")
+// The host-test compile configuration cannot be resolved standalone (its variant
+// attributes are only completed by the compile task), so acceptance fixtures run
+// against its androidMain compile classpath: same product dependency (:application),
+// differing only in test-only libraries the fixtures never reference.
+val acceptanceContractClasspath = project(":acceptance").exportContractClasspath("androidCompileClasspath")
+val applicationContractClasspath = project(":application").exportContractClasspath("androidCompileClasspath")
+val connectionContractClasspath = project(":connection").exportContractClasspath("androidCompileClasspath")
+val protocolContractClasspath = project(":protocol").exportContractClasspath("androidCompileClasspath")
+val androidAppRuntimeGraph = project(":androidApp").exportRuntimeGraph("debugRuntimeClasspath")
 
 val checkDomainContracts = tasks.register("checkDomainContracts") {
     group = "verification"
-    description = "Compiles consumer examples to verify domain and UI visibility boundaries."
-    dependsOn(":protocol:jar", ":application:jar", ":cast:jar", ":connection:jar", ":discovery:jar", ":screenshot:jar", ":shared:compileKotlinDesktop")
-    inputs.files(compilerContractClasspath, uiContractClasspath, engineContractClasspath, domainContractClasspath, screenshotJar)
+    description = "Compiles consumer examples to verify product-contract visibility boundaries."
+    dependsOn(
+        ":protocol:compileAndroidHostTest",
+        ":connection:compileAndroidHostTest",
+        ":application:compileAndroidHostTest",
+        ":acceptance:compileAndroidHostTest",
+        ":androidApp:compileDebugKotlin",
+    )
+    inputs.files(
+        compilerContractClasspath,
+        hostContractClasspath,
+        acceptanceContractClasspath,
+        applicationContractClasspath,
+        connectionContractClasspath,
+        protocolContractClasspath,
+    )
     doLast {
         val compiler = compilerContractClasspath.get().readText()
-        val uiClasspath = uiContractClasspath.get().readText()
-        val engineClasspath = engineContractClasspath.get().readText()
-        val domainClasspath = domainContractClasspath.get().readText() + File.pathSeparator + screenshotJar.get().asFile
+        val hostClasspath = hostContractClasspath.get().readText()
+        val acceptanceClasspath = acceptanceContractClasspath.get().readText()
+        val applicationClasspath = applicationContractClasspath.get().readText()
+        val connectionClasspath = connectionContractClasspath.get().readText()
+        val protocolClasspath = protocolContractClasspath.get().readText()
         val javaName = if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java"
         val java = File(System.getProperty("java.home"), "bin/$javaName").absolutePath
         val directory = layout.buildDirectory.dir("contract-fixtures").get().asFile.apply { mkdirs() }
@@ -285,84 +306,119 @@ val checkDomainContracts = tasks.register("checkDomainContracts") {
             }
             logger.lifecycle("Contract fixture $name: ${if (shouldPass) "compiled" else "rejected as required"}")
         }
-        compile("ui-view", "fun render(view: app.tvlink.screenshot.ScreenshotView) = view.capture", uiClasspath, true)
-        compile("application-engine", "fun read(engine: app.tvlink.screenshot.Screenshot) = engine.initialView", engineClasspath, true)
-        compile("ui-engine", "fun bypass(engine: app.tvlink.screenshot.Screenshot) = engine.initialView", uiClasspath, false, "Screenshot")
-        compile("private-state", "fun bypass(engine: app.tvlink.screenshot.Screenshot) = engine.operation", engineClasspath, false, "operation")
-        compile("ui-history-view", "fun render(view: app.tvlink.history.HistoryView) = view.status", uiClasspath, true)
-        compile("application-history-engine", "fun read(engine: app.tvlink.history.History) = engine.initialView", engineClasspath, true)
-        compile("ui-history-engine", "fun bypass(engine: app.tvlink.history.History) = engine.initialView", uiClasspath, false, "History")
-        compile("history-private-state", "fun bypass(engine: app.tvlink.history.History) = engine.latest", engineClasspath, false, "latest")
-        compile("ui-apps-view", "fun render(view: app.tvlink.apps.AppsView) = view.apps", uiClasspath, true)
-        compile("application-apps-engine", "fun read(engine: app.tvlink.apps.Apps) = engine.initialView", engineClasspath, true)
-        compile("ui-apps-engine", "fun bypass(engine: app.tvlink.apps.Apps) = engine.initialView", uiClasspath, false, "Apps")
-        compile("apps-private-state", "fun bypass(engine: app.tvlink.apps.Apps) = engine.list", engineClasspath, false, "list")
-        compile("domain-app", "fun bypass(view: app.tvlink.application.AppView) = view.revision", domainClasspath, false, "application")
-        compile(
-            "application-connection-access",
+        val assemble =
             """
-            fun idc(selection: app.tvlink.device.DeviceSelection): app.tvlink.connection.IdcAccess = selection.idcAccess
-            fun ib(selection: app.tvlink.device.DeviceSelection): app.tvlink.connection.IbAccess = selection.ibAccess
+            import app.tvlink.app.PlatformServices
+            import app.tvlink.app.TvLinkApp
+            import app.tvlink.app.createApp
+
+            fun assemble(services: PlatformServices): TvLinkApp = createApp(services)
+            """.trimIndent()
+        val readAndAct =
+            """
+            import app.tvlink.app.AppSnapshot
+            import app.tvlink.app.Channel
+            import app.tvlink.app.Tab
+            import app.tvlink.app.TvLinkApp
+            import app.tvlink.app.historyFailureMessage
+
+            fun readViews(snapshot: AppSnapshot): List<Any?> =
+                listOf(
+                    snapshot.devices, snapshot.idc, snapshot.ib, snapshot.remote, snapshot.cast,
+                    snapshot.screenshot, snapshot.apps, snapshot.property, snapshot.notices,
+                    snapshot.history, snapshot.settings,
+                )
+
+            fun act(app: TvLinkApp) {
+                app.searchDevices()
+                app.retry(Channel.IDC, 1L)
+                app.openTab(Tab.REMOTE)
+                app.acknowledgeNotice(1L)
+            }
+
+            suspend fun lifecycle(app: TvLinkApp) {
+                app.start()
+                val report = app.close()
+                val message: String? = report.historyFailureMessage
+            }
+            """.trimIndent()
+        // Positives: Host and Acceptance assemble the app and read every domain view;
+        // :application itself may use DeviceLink and Protocol types.
+        compile("host-assembles-app", assemble, hostClasspath, true)
+        compile("acceptance-assembles-app", assemble, acceptanceClasspath, true)
+        compile("host-reads-snapshot", readAndAct, hostClasspath, true)
+        compile("acceptance-reads-snapshot", readAndAct, acceptanceClasspath, true)
+        compile(
+            "application-uses-link",
+            """
+            import app.tvlink.link.Channel
+            import app.tvlink.link.EffectiveRoute
+
+            fun routeId(route: EffectiveRoute): Long = route.selectionId
+            fun lane(): Channel = Channel.IDC
             """.trimIndent(),
-            engineClasspath,
+            applicationClasspath,
             true,
         )
         compile(
-            "external-native-idc",
-            "fun bypass(selection: app.tvlink.device.DeviceSelection) = selection.connection",
-            uiClasspath,
-            false,
-            "cannot access 'val connection:",
-        )
-        compile(
-            "ui-discovery",
-            "fun read(discovery: app.tvlink.discovery.Discovery) = discovery.state",
-            uiClasspath,
+            "application-uses-protocol",
+            """
+            import app.tvlink.protocol.IdcConst
+
+            fun port(): Int = IdcConst.TCP_PORT
+            """.trimIndent(),
+            applicationClasspath,
             true,
         )
         compile(
-            "external-mdns",
-            "fun bypass() = app.tvlink.discovery.Mdns.SERVICE",
-            uiClasspath,
-            false,
-            "Mdns",
-        )
-        compile(
-            "discovery-private-scan",
-            "fun bypass(device: app.tvlink.discovery.Discovery.FoundDevice) = device.scanId",
-            uiClasspath,
-            false,
-            "scanId",
-        )
-        compile(
-            "ui-cast",
-            "fun read(cast: app.tvlink.cast.CastFeature) = cast.state",
-            uiClasspath,
+            "connection-uses-protocol",
+            """
+            import app.tvlink.protocol.IdcConst
+
+            fun port(): Int = IdcConst.TCP_PORT
+            """.trimIndent(),
+            connectionClasspath,
             true,
         )
         compile(
-            "external-cast-controller",
-            "fun bypass() = app.tvlink.cast.CastController(\"127.0.0.1\")",
-            uiClasspath,
-            false,
-            "CastController",
+            "protocol-uses-coroutines",
+            """
+            import kotlinx.coroutines.CoroutineDispatcher
+
+            fun take(dispatcher: CoroutineDispatcher): CoroutineDispatcher = dispatcher
+            """.trimIndent(),
+            protocolClasspath,
+            true,
         )
-        compile(
-            "external-media-http-server",
-            "fun bypass() = app.tvlink.cast.MediaHttpServer()",
-            uiClasspath,
-            false,
-            "MediaHttpServer",
-        )
+        // Negatives: DeviceLink and Protocol stay behind the product contract.
+        compile("host-link-device-selection", "import app.tvlink.link.DeviceSelection\nfun bypass(s: DeviceSelection) = s", hostClasspath, false, "unresolved reference 'DeviceSelection'")
+        compile("host-link-socket-discovery", "import app.tvlink.link.SocketDiscovery\nfun bypass(s: SocketDiscovery) = s", hostClasspath, false, "unresolved reference 'SocketDiscovery'")
+        compile("host-link-effective-route", "import app.tvlink.link.EffectiveRoute\nfun bypass(r: EffectiveRoute) = r", hostClasspath, false, "unresolved reference 'EffectiveRoute'")
+        compile("acceptance-link-device-selection", "import app.tvlink.link.DeviceSelection\nfun bypass(s: DeviceSelection) = s", acceptanceClasspath, false, "unresolved reference 'DeviceSelection'")
+        compile("host-protocol-idc-transport", "import app.tvlink.protocol.IdcTransport\nfun bypass(t: IdcTransport) = t", hostClasspath, false, "unresolved reference 'IdcTransport'")
+        compile("acceptance-protocol-idc-codec", "import app.tvlink.protocol.IdcCodec\nfun bypass(c: IdcCodec) = c", acceptanceClasspath, false, "unresolved reference 'IdcCodec'")
+        compile("host-protocol-ib-transport", "import app.tvlink.protocol.IbTransport\nfun bypass(t: IbTransport) = t", hostClasspath, false, "unresolved reference 'IbTransport'")
+        // Negatives: module internals are not product surface.
+        compile("host-notice-queue", "import app.tvlink.app.NoticeQueue\nfun bypass() = NoticeQueue()", hostClasspath, false, "cannot access 'class NoticeQueue")
+        compile("host-control-loop", "import app.tvlink.app.ControlLoop\nfun bypass(l: ControlLoop) = l", hostClasspath, false, "cannot access 'class ControlLoop")
+        compile("acceptance-cast-controller", "import app.tvlink.app.CastController\nfun bypass(c: CastController) = c", acceptanceClasspath, false, "cannot access 'class CastController")
+        compile("host-cast-feature", "import app.tvlink.app.CastFeature\nfun bypass(c: CastFeature) = c", hostClasspath, false, "cannot access 'class CastFeature")
+        compile("acceptance-media-http-server", "import app.tvlink.app.MediaHttpServer\nfun bypass(s: MediaHttpServer) = s", acceptanceClasspath, false, "cannot access 'class MediaHttpServer")
+        compile("acceptance-screenshot-service", "import app.tvlink.app.ScreenshotService\nfun bypass(s: ScreenshotService) = s", acceptanceClasspath, false, "cannot access 'class ScreenshotService")
+        compile("host-apps-service", "import app.tvlink.app.AppsService\nfun bypass(s: AppsService) = s", hostClasspath, false, "cannot access 'class AppsService")
+        compile("acceptance-rc-controller", "import app.tvlink.app.RcController\nfun bypass(c: RcController) = c", acceptanceClasspath, false, "cannot access 'class RcController")
+        // Negatives: lower layers never reference the product snapshot.
+        compile("connection-app-snapshot", "import app.tvlink.app.AppSnapshot\nfun bypass(s: AppSnapshot) = s", connectionClasspath, false, "unresolved reference 'AppSnapshot'")
+        compile("protocol-app-snapshot", "import app.tvlink.app.AppSnapshot\nfun bypass(s: AppSnapshot) = s", protocolClasspath, false, "unresolved reference 'AppSnapshot'")
     }
 }
 
-project(":shared") {
+project(":androidApp") {
     afterEvaluate { tasks.named("check") { dependsOn(checkDomainContracts) } }
 }
 
 // ---------------------------------------------------------------------------
-// ktlint + detekt：统一在根工程对所有子模块（shared / androidApp / desktopApp）生效
+// ktlint + detekt：统一在根工程对所有子模块生效
 // 职责划分：ktlint 管「格式」，detekt 管「静态分析」，二者规则不重叠（detekt 关闭 formatting 规则集）。
 // 执行：
 //   ./gradlew check          # 运行全部子模块的测试 + ktlintCheck + detekt（CI 入口）
@@ -384,9 +440,6 @@ subprojects {
             reporter(ReporterType.HTML)
             reporter(ReporterType.SARIF)
         }
-        // 排除构建产物与生成代码（要求 #4）由 .editorconfig 的 [**/build/**] 段统一实现。
-        // 此前的 filter 闭包对 KMP 源集检查任务不生效（build/generated 被注册为源集根，
-        // 实测 ActualResourceCollectors.kt 等生成文件仍被检查），故移除，避免「看似已排除」的假象。
     }
 
     configure<DetektExtension> {
@@ -411,6 +464,14 @@ subprojects {
         }
     }
 
+    plugins.withId("com.android.kotlin.multiplatform.library") {
+        afterEvaluate {
+            // Host tests are the module's local unit tests; make `check` run them
+            // even where AGP does not wire the KMP host-test task into check itself.
+            tasks.named("check") { dependsOn(tasks.named("testAndroidHostTest")) }
+        }
+    }
+
     // 将 ktlint / detekt 检查挂到 check 任务，使 `./gradlew check` 成为统一入口。
     // 放在 afterEvaluate 中，确保 androidApp 等模块的 check 任务（由各模块的 android/kotlin 插件稍后注册）已存在。
     afterEvaluate {
@@ -428,37 +489,21 @@ subprojects {
                 tasks.matching {
                     it.name.startsWith("detekt") &&
                         !it.name.contains("Baseline", ignoreCase = true) &&
-                        it.name != "detektGenerateConfig"
+                        it.name != "detektGenerateConfig" &&
+                        // KMP per-source-set test tasks run without type resolution, so
+                        // @Test naming exemptions cannot apply there; the compilation
+                        // tasks (detektHostTestAndroid) cover the same files instead.
+                        !it.name.endsWith("TestSourceSet")
                 },
             )
         }
     }
-
-    plugins.withId("org.jetbrains.kotlin.jvm") {
-        tasks.named<Jar>("jar") {
-            dependsOn(tasks.named("compileKotlin"))
-            doLast {
-                val hasKotlinSources =
-                    fileTree("src/main/kotlin") { include("**/*.kt") }.files.isNotEmpty()
-                if (!hasKotlinSources) return@doLast
-                val jarFile = archiveFile.get().asFile
-                val hasClasses =
-                    ZipFile(jarFile).use { zip ->
-                        zip.entries().asSequence().any { !it.isDirectory && it.name.endsWith(".class") }
-                    }
-                check(hasClasses) {
-                    "$path produced ${jarFile.name} (${jarFile.length()} bytes) with no compiled .class entries"
-                }
-            }
-        }
-    }
 }
 
-// 要求 #4 同样适用于 detekt：排除 build/ 下的生成代码（Compose 资源生成器产出的
-// Res.kt / ActualResourceCollectors.kt 等，其风格由生成器决定，不应由人工源码规则裁决）。
+// detekt 同样排除 build/ 下的生成代码。
 // 必须用 projectsEvaluated：detekt 的 KMP 集成在子项目应用 kotlin 插件后才注册自己的
 // afterEvaluate 向任务追加源集目录（含 build/generated），普通 afterEvaluate 里的
-// setSource 会被其覆盖（实测 Res.kt 仍被分析）；projectsEvaluated 晚于一切 afterEvaluate。
+// setSource 会被其覆盖；projectsEvaluated 晚于一切 afterEvaluate。
 gradle.projectsEvaluated {
     subprojects {
         tasks.withType<Detekt>().matching { !it.name.contains("Baseline", ignoreCase = true) }.configureEach {

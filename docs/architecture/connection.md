@@ -1,5 +1,8 @@
 # Connection 接口
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 当前产品经 DeviceSelection 处理目标及 IDC/IB 回合、首连与恢复、资源和最终发送资格。IDC 使用接口提供绑定到会话与具体模块实例的资格。
 首连、恢复和手动重试政策由本文维护。
 
@@ -92,7 +95,7 @@ Protocol 提供线格式、本地已完成前缀及零帧事实。Connection 将
 
 Remote 无法在原 IB 完成必要收尾时调用 `reportInputLoss(ref)`。Connection 同步撤销仍有效且匹配的 ref，按已建立会话掉线政策处理。同选台的替换会话不受旧 ref 影响。当前应用观察仍按连接取最新值并附单调 sequence，订阅最多 16 个。
 
-从 `:protocol:test :connection:test` 核对实际许可、队列、终止和结算，再由 `:remote:test :shared:desktopTest` 核对输入语义。 [Remote 契约](remote.md)
+从 `:protocol:testAndroidHostTest :connection:testAndroidHostTest` 核对实际许可、队列、终止和结算，再由 `:application:testAndroidHostTest :androidApp:testDebugUnitTest` 核对输入语义。 [Remote 契约](remote.md)
 
 ## 供 IDC 领域使用的接口
 
@@ -114,7 +117,7 @@ interface IdcWriter {
 }
 ```
 
-签名来源为 [IdcAccess](../../core/connection/src/main/kotlin/app/tvlink/connection/IdcAccess.kt)，协议类型由 protocol 提供。
+现行对应签名见 [DeviceSelection 写句柄](../../core/connection/src/androidMain/kotlin/app/tvlink/link/DeviceSelection.kt) 与 ChannelWriters，协议类型由 protocol 提供。
 订阅的 `close()` 幂等。领域在开始选台前安装订阅，关闭期间撤销订阅。应用装配完成后开始接受动作。
 模块按包类型或真实模块键订阅；`IdcModuleKey(name, category)`保留两个独立字段，原APK依据见RE05，不解析名称中的冒号。这是 IDC 多路复用的固定职责，不推广成任意应用 EventBus。
 回调只转换成该领域的内部输入并尝试交付，不在 reader 上计算业务或等待 Store。

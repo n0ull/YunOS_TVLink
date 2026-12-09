@@ -1,5 +1,8 @@
 # History接口
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 History 持有一次启动读取、最近成功目标的持久化、串行写入、忘记记录和关闭尾写。当前电视和重连由 Connection 管理。
 
 ```kotlin

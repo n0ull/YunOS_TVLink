@@ -75,7 +75,10 @@ private const val MAX_ACTIVE_CAPTURE_GROUPS = 2
     "ktlint:standard:function-naming",
     "LongMethod",
     "CyclomaticComplexMethod",
+    "InjectDispatcher",
 ) // Compose 约定可组合函数为 PascalCase；租约/权限状态机集中在此面板。
+// Blocking preview decode/save runs on the host-owned IO pool (ADR 0001); the
+// dispatcher is a platform choice of the host, not an injected domain dependency.
 @Composable
 fun ScreenshotPanel(
     app: TvLinkApp,

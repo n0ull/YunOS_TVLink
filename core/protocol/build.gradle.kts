@@ -1,14 +1,37 @@
-plugins { kotlin("jvm") }
-
-java {
-    sourceCompatibility = JavaVersion.VERSION_11
-    targetCompatibility = JavaVersion.VERSION_11
+plugins {
+    kotlin("multiplatform")
+    id("com.android.kotlin.multiplatform.library")
 }
 
-kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11) } }
+kotlin {
+    android {
+        namespace = "app.tvlink.protocol"
+        compileSdk {
+            version =
+                release(37) {
+                    minorApiLevel = 2
+                }
+        }
+        buildToolsVersion = "37.0.0"
+        minSdk = 23
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
+        }
+        withHostTest {}
+    }
 
-dependencies {
-    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
-    testImplementation(kotlin("test"))
+    sourceSets {
+        getByName("androidMain").apply {
+            dependsOn(getByName("commonMain"))
+            dependencies {
+                api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+                implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+            }
+        }
+        getByName("androidHostTest").apply {
+            dependencies {
+                implementation(kotlin("test"))
+            }
+        }
+    }
 }

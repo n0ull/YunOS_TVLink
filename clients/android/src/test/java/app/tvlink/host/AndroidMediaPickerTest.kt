@@ -13,6 +13,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
+// Picks are exercised on a real Default pool so cancellation races stay real.
+@Suppress("InjectDispatcher")
 class AndroidMediaPickerTest {
     private fun awaitPending(
         picks: PendingMediaPicks,

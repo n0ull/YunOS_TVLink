@@ -1,5 +1,8 @@
 # Properties、ASR与Dongle设置
 
+> 状态：本文以重设计前的旧实现为对象，领域规则与协议事实仍有效。主要对应关系：旧 AppStore/AppViewModel/AppView → 现行 AppControl/`TvLinkHostViewModel`/`AppSnapshot`；旧 features/* 领域模块 → `:application` 领域；旧 `:shared` UI → `:androidApp` 宿主；旧 `:coordination` → 并入 `:connection`/`:application`。现行契约入口见[架构总览](../architecture.md)。
+
+
 SysPropService、AsrTextService 与 DongleSettingService 已进入独立的 `idc-business` 工程，包名为 `app.tvlink.device`。各服务在构造时安装固定的 IdcAccess 订阅，通过 StateFlow 提供反馈，经 destroy/awaitStopped 结算资源。
 
 装配者经 `shared` 接入三个服务，为它们提供 IdcAccess 和已提交的 ConnectionChange。属性应答解码保留 `cmdReqID`，SysPropService 按会话和请求回显完成读取。同一会话内缺少匹配回显时以未确认结束，断开或换台会清除旧查询。调用者随 `protocol`、`idc-business` 和 `shared` 重编译。 [属性协议](../re/05-idc-modules.md)
@@ -27,4 +30,4 @@ SysPropService、AsrTextService 与 DongleSettingService 已进入独立的 `idc
 ## 生命周期与验证
 
 - 三个服务均在构造时安装固定订阅并在 `connection` 变化时同步调用 `reconcile` 清理旧会话状态、撤销旧 `writer` 与在途任务；`AppStore` 关闭时由 `AppViewModel` 调用各自的 `destroy()` 与 `awaitStopped()` 结算。
-- `:idc-business:test` 覆盖 `AsrTextServiceTest`（模块名常量、JSON 编码与转义、真实回环 `sendText` 三段发送与 `ModuleRef` 收敛）与 `DongleSettingServiceTest`（模块名与 `SysInfo` 字段/非目标包过滤）；`:shared:desktopTest` 中的 `ModuleSubscriptionTest` 核对三者跨模块同选台并行订阅与断开清理。
+- `:application:testAndroidHostTest` 覆盖 `AsrTextServiceTest`（模块名常量、JSON 编码与转义、真实回环 `sendText` 三段发送与 `ModuleRef` 收敛）与 `DongleSettingServiceTest`（模块名与 `SysInfo` 字段/非目标包过滤）；`:androidApp:testDebugUnitTest` 中的 `ModuleSubscriptionTest` 核对三者跨模块同选台并行订阅与断开清理。
