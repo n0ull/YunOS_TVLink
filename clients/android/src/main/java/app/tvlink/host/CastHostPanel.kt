@@ -39,21 +39,41 @@ fun CastHostPanel(
     app: TvLinkApp,
     cast: CastView,
     picker: AndroidMediaPicker,
+    idcAvailable: Boolean,
 ) {
     val pendingPick by picker.pendingPick.collectAsState()
 
+    // A live cast session (media already registered) stays controllable while the
+    // IDC lane is down; only starting a fresh cast needs IDC, and the page then
+    // says so inline instead of silently disabling a working control surface.
+    val hasLiveCastSession = cast.title != null
+    val controlsEnabled = idcAvailable || hasLiveCastSession
+    // Picking fresh media needs a live route (pickMedia requires one), unlike the
+    // transport controls of an already-registered session; without IDC only the
+    // pick buttons are disabled, with an inline hint saying why.
+    val pickEnabled = idcAvailable && pendingPick == null && !cast.canCancelPreparation
+
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Text("投屏")
+        if (!idcAvailable) {
+            val channelHint =
+                if (hasLiveCastSession) {
+                    "电视控制通道不可用，可继续控制当前投屏，无法选择新媒体"
+                } else {
+                    "电视控制通道不可用"
+                }
+            Text(channelHint, modifier = Modifier.padding(top = 8.dp))
+        }
         CastPickRow(
-            pickEnabled = pendingPick == null && !cast.canCancelPreparation,
+            pickEnabled = pickEnabled,
             onPick = app::pickMedia,
         )
         CastPreparationRow(cast = cast, onCancel = app::cancelMediaPreparation)
         CastStatusLines(cast = cast)
-        CastTransportRow(onAction = app::cast)
-        CastSeekControl(cast = cast, onSeek = app::seekTo)
-        CastRateRow(currentRate = cast.rate, onRate = app::setRate)
-        CastVolumeControl(currentVolume = cast.volume, onVolume = app::setVolume)
+        CastTransportRow(onAction = app::cast, enabled = controlsEnabled)
+        CastSeekControl(cast = cast, onSeek = app::seekTo, enabled = controlsEnabled)
+        CastRateRow(currentRate = cast.rate, onRate = app::setRate, enabled = controlsEnabled)
+        CastVolumeControl(currentVolume = cast.volume, onVolume = app::setVolume, enabled = controlsEnabled)
         Spacer(modifier = Modifier.height(4.dp))
         CastServerInfoLines(serverInfo = cast.serverInfo)
     }
@@ -120,17 +140,20 @@ private fun CastStatusLines(cast: CastView) {
 
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun CastTransportRow(onAction: (CastAction) -> Unit) {
+private fun CastTransportRow(
+    onAction: (CastAction) -> Unit,
+    enabled: Boolean,
+) {
     Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Button(onClick = { onAction(CastAction.PLAY) }, modifier = Modifier.weight(1f)) {
+        Button(onClick = { onAction(CastAction.PLAY) }, enabled = enabled, modifier = Modifier.weight(1f)) {
             Text("播放")
         }
         Spacer(modifier = Modifier.width(8.dp))
-        Button(onClick = { onAction(CastAction.PAUSE) }, modifier = Modifier.weight(1f)) {
+        Button(onClick = { onAction(CastAction.PAUSE) }, enabled = enabled, modifier = Modifier.weight(1f)) {
             Text("暂停")
         }
         Spacer(modifier = Modifier.width(8.dp))
-        Button(onClick = { onAction(CastAction.STOP) }, modifier = Modifier.weight(1f)) {
+        Button(onClick = { onAction(CastAction.STOP) }, enabled = enabled, modifier = Modifier.weight(1f)) {
             Text("停止")
         }
     }
@@ -141,9 +164,11 @@ private fun CastTransportRow(onAction: (CastAction) -> Unit) {
 private fun CastSeekControl(
     cast: CastView,
     onSeek: (Long) -> Unit,
+    enabled: Boolean,
 ) {
     var dragPosition by remember(cast.title) { mutableStateOf<Float?>(null) }
     Slider(
+        enabled = enabled,
         value = dragPosition ?: cast.positionMs.toFloat(),
         onValueChange = { dragPosition = it },
         onValueChangeFinished = {
@@ -161,13 +186,14 @@ private fun CastSeekControl(
 private fun CastRateRow(
     currentRate: Int,
     onRate: (Int) -> Unit,
+    enabled: Boolean,
 ) {
     Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
         Text("倍速：")
         for (value in listOf(1, 2, 3)) {
             Button(
                 onClick = { onRate(value) },
-                enabled = currentRate != value,
+                enabled = enabled && currentRate != value,
                 modifier = Modifier.weight(1f),
             ) {
                 Text(value.toString())
@@ -182,10 +208,12 @@ private fun CastRateRow(
 private fun CastVolumeControl(
     currentVolume: Int,
     onVolume: (Int) -> Unit,
+    enabled: Boolean,
 ) {
     var dragValue by remember { mutableStateOf<Float?>(null) }
     Text(text = "音量：${(dragValue ?: currentVolume.toFloat()).toInt()}", modifier = Modifier.padding(top = 8.dp))
     Slider(
+        enabled = enabled,
         value = dragValue ?: currentVolume.toFloat(),
         onValueChange = { dragValue = it },
         onValueChangeFinished = {

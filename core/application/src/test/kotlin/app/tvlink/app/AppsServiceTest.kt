@@ -36,6 +36,7 @@ import kotlinx.serialization.json.JsonObject
  * write settles, and the close report (依据 spec S12 与 inventory 3.7).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
+@Suppress("LargeClass") // 应用管理全量单测共用同一套内部替身与驱动夹具。
 class AppsServiceTest {
     private class FakeHandle : IdcFrameWriterHandle {
         val outcome = CompletableDeferred<IdcTransport.WriteResult>()
@@ -69,6 +70,7 @@ class AppsServiceTest {
     private class FakeModuleWriter {
         var autoComplete = true
         var completeNotWrittenOnRevoke = true
+        val unavailableTypes = mutableSetOf<Int>()
         val modules = mutableListOf<IdcModuleRef>()
         val payloads = mutableListOf<ByteArray>()
         val messages = mutableListOf<RpmCodec.Message>()
@@ -80,7 +82,9 @@ class AppsServiceTest {
         ): IdcFrameAdmission {
             modules += module
             payloads += payload.copyOf()
-            RpmCodec.decode(payload)?.let { messages += it }
+            val decoded = RpmCodec.decode(payload)
+            decoded?.let { messages += it }
+            if (decoded?.type in unavailableTypes) return IdcFrameAdmission.Unavailable
             val handle = FakeHandle()
             handle.completeNotWrittenOnRevoke = completeNotWrittenOnRevoke
             if (autoComplete) handle.completeWritten()
@@ -131,6 +135,7 @@ class AppsServiceTest {
         val moduleWriter = FakeModuleWriter()
         val commandWriter = FakeCommandWriter()
         val notices = mutableListOf<String>()
+        val publishedReadiness = mutableListOf<AppsReadiness>()
         val filters = mutableListOf<IdcInboundFilter>()
         var observer: IdcInboundObserver? = null
 
@@ -139,7 +144,7 @@ class AppsServiceTest {
                 override fun <T> turn(block: () -> T): T = block()
             }
 
-        val apps =
+        val apps: AppsService =
             AppsService(
                 scope = scope.backgroundScope,
                 clock = clock,
@@ -153,6 +158,7 @@ class AppsServiceTest {
                 writeFrame = commandWriter::write,
                 writeModule = moduleWriter::write,
                 notify = { notices += it },
+                onStateChanged = { publishedReadiness += apps.view.readiness },
             )
 
         fun connected(pageActive: Boolean = true) {
@@ -318,7 +324,7 @@ class AppsServiceTest {
                     .map { it.packageName },
             )
 
-            fixture.apps.action(AppsAction.Refresh, SELECTION_ID)
+            fixture.apps.action(AppsAction.Refresh(SELECTION_ID))
             val invalidListId = fixture.moduleWriter.lastRequestId(RpmCodec.LIST_REQUEST)
             fixture.emitPayload(
                 RpmCodec.LIST_RESPONSE,
@@ -334,7 +340,7 @@ class AppsServiceTest {
             assertTrue(fixture.notices.contains("应用列表读取失败"), fixture.notices.toString())
             runCurrent()
 
-            fixture.apps.action(AppsAction.Refresh, SELECTION_ID)
+            fixture.apps.action(AppsAction.Refresh(SELECTION_ID))
             assertEquals(AppsReadiness.LOADING, fixture.apps.view.readiness)
             fixture.emit(IdcInboundEvent.ModulePayload(MODULE_REF, byteArrayOf(1, 2, 3)))
             runCurrent()
@@ -403,7 +409,7 @@ class AppsServiceTest {
             fixture.connected(pageActive = true)
             fixture.online()
 
-            fixture.apps.action(AppsAction.Open("a.pkg"), SELECTION_ID)
+            fixture.apps.action(AppsAction.Open("a.pkg", SELECTION_ID))
             runCurrent()
 
             assertEquals(0, fixture.moduleWriter.count(RpmCodec.OPEN_REQUEST))
@@ -420,7 +426,7 @@ class AppsServiceTest {
             val fixture = Fixture(this)
             fixture.readyWith(listOf(TvApp("a.pkg", "Alpha")))
 
-            fixture.apps.action(AppsAction.AskUninstall("a.pkg"), SELECTION_ID)
+            fixture.apps.action(AppsAction.AskUninstall("a.pkg", SELECTION_ID))
             val confirmation = assertNotNull(fixture.apps.view.confirmation)
             assertEquals("a.pkg", confirmation.packageName)
             assertEquals(30_000L, confirmation.remainingMillis)
@@ -430,7 +436,7 @@ class AppsServiceTest {
             val ticking = assertNotNull(fixture.apps.view.confirmation)
             assertTrue(ticking.remainingMillis in 1..29_500, "remaining was ${ticking.remainingMillis}")
 
-            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id), SELECTION_ID)
+            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id))
             assertNull(fixture.apps.view.confirmation)
             assertEquals(1, fixture.moduleWriter.count(RpmCodec.UNINSTALL_REQUEST))
             val uninstallId = fixture.moduleWriter.lastRequestId(RpmCodec.UNINSTALL_REQUEST)
@@ -445,7 +451,7 @@ class AppsServiceTest {
             assertEquals(AppsOperationKind.UNINSTALL, operation.kind)
             assertEquals(AppsStage.CONFIRMED, operation.stage)
 
-            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id), SELECTION_ID)
+            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id))
             runCurrent()
             assertEquals(1, fixture.moduleWriter.count(RpmCodec.UNINSTALL_REQUEST), "token must be single-use")
         }
@@ -455,14 +461,14 @@ class AppsServiceTest {
         runTest {
             val fixture = Fixture(this)
             fixture.readyWith(listOf(TvApp("a.pkg", "Alpha")))
-            fixture.apps.action(AppsAction.AskUninstall("a.pkg"), SELECTION_ID)
+            fixture.apps.action(AppsAction.AskUninstall("a.pkg", SELECTION_ID))
             val confirmation = assertNotNull(fixture.apps.view.confirmation)
 
             advanceTimeBy(30_000)
             runCurrent()
             assertNull(fixture.apps.view.confirmation)
 
-            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id), SELECTION_ID)
+            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id))
             runCurrent()
             assertEquals(0, fixture.moduleWriter.count(RpmCodec.UNINSTALL_REQUEST))
         }
@@ -472,13 +478,13 @@ class AppsServiceTest {
         runTest {
             val fixture = Fixture(this)
             fixture.readyWith(listOf(TvApp("a.pkg", "Alpha")))
-            fixture.apps.action(AppsAction.AskUninstall("a.pkg"), SELECTION_ID)
+            fixture.apps.action(AppsAction.AskUninstall("a.pkg", SELECTION_ID))
             val confirmation = assertNotNull(fixture.apps.view.confirmation)
 
             fixture.emit(IdcInboundEvent.ModuleOffline(MODULE_REF))
             assertNull(fixture.apps.view.confirmation)
 
-            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id), SELECTION_ID)
+            fixture.apps.action(AppsAction.ConfirmUninstall(confirmation.id))
             runCurrent()
             assertEquals(0, fixture.moduleWriter.count(RpmCodec.UNINSTALL_REQUEST))
         }
@@ -597,7 +603,7 @@ class AppsServiceTest {
             fixture.moduleWriter.completeNotWrittenOnRevoke = false
 
             repeat(8) { index ->
-                fixture.apps.action(AppsAction.Open("pkg.$index"), SELECTION_ID)
+                fixture.apps.action(AppsAction.Open("pkg.n$index", SELECTION_ID))
             }
             runCurrent()
             assertEquals(8, fixture.moduleWriter.count(RpmCodec.OPEN_REQUEST))
@@ -607,12 +613,12 @@ class AppsServiceTest {
                     .count { it.stage == AppsStage.SENDING },
             )
 
-            fixture.apps.action(AppsAction.Open("pkg.ninth"), SELECTION_ID)
+            fixture.apps.action(AppsAction.Open("pkg.ninth", SELECTION_ID))
             runCurrent()
             assertEquals(8, fixture.moduleWriter.count(RpmCodec.OPEN_REQUEST))
             assertTrue(fixture.notices.contains("操作正忙，请稍后重试"), fixture.notices.toString())
 
-            fixture.apps.action(AppsAction.Cancel, SELECTION_ID)
+            fixture.apps.action(AppsAction.Cancel)
             runCurrent()
             assertEquals(
                 8,
@@ -625,7 +631,7 @@ class AppsServiceTest {
             )
 
             // Cancelled locally, but the writes have not settled: the slot is still held.
-            fixture.apps.action(AppsAction.Open("pkg.ninth"), SELECTION_ID)
+            fixture.apps.action(AppsAction.Open("pkg.ninth", SELECTION_ID))
             runCurrent()
             assertEquals(8, fixture.moduleWriter.count(RpmCodec.OPEN_REQUEST))
 
@@ -633,7 +639,7 @@ class AppsServiceTest {
                 .takeLast(8)
                 .forEach { it.completeNotWritten() }
             runCurrent()
-            fixture.apps.action(AppsAction.Open("pkg.ninth"), SELECTION_ID)
+            fixture.apps.action(AppsAction.Open("pkg.ninth", SELECTION_ID))
             runCurrent()
             assertEquals(9, fixture.moduleWriter.count(RpmCodec.OPEN_REQUEST))
         }
@@ -649,7 +655,7 @@ class AppsServiceTest {
             fixture.moduleWriter.autoComplete = false
             fixture.moduleWriter.completeNotWrittenOnRevoke = false
 
-            fixture.apps.action(AppsAction.Refresh, SELECTION_ID)
+            fixture.apps.action(AppsAction.Refresh(SELECTION_ID))
             runCurrent()
             val listCountAfterRefresh = fixture.moduleWriter.count(RpmCodec.LIST_REQUEST)
             val stalledHandle = fixture.moduleWriter.handles.last()
@@ -666,6 +672,241 @@ class AppsServiceTest {
             assertEquals(listCountAfterRefresh + 1, fixture.moduleWriter.count(RpmCodec.LIST_REQUEST))
         }
 
+    @Test
+    fun systemRequestUnavailableIsRecoverableByRefresh() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected(pageActive = true)
+            runCurrent()
+            fixture.moduleWriter.unavailableTypes += RpmCodec.SYSTEM_REQUEST
+
+            fixture.online()
+            runCurrent()
+
+            assertEquals(AppsReadiness.WAITING_FOR_SYSTEM_INFO, fixture.apps.view.readiness)
+            assertTrue(fixture.apps.view.canRetrySystemInfo)
+
+            fixture.moduleWriter.unavailableTypes -= RpmCodec.SYSTEM_REQUEST
+            fixture.apps.action(AppsAction.Refresh(SELECTION_ID))
+            runCurrent()
+
+            assertEquals(2, fixture.moduleWriter.count(RpmCodec.SYSTEM_REQUEST))
+            assertTrue(!fixture.apps.view.canRetrySystemInfo)
+
+            val retriedId = fixture.moduleWriter.lastRequestId(RpmCodec.SYSTEM_REQUEST)
+            fixture.emitPayload(RpmCodec.SYSTEM_RESPONSE, retriedId, "{}")
+            assertEquals(AppsReadiness.LOADING, fixture.apps.view.readiness)
+        }
+
+    @Test
+    fun systemRequestTimeoutIsRecoverableByRefresh() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.moduleWriter.autoComplete = false
+            fixture.connected(pageActive = true)
+            fixture.online()
+            runCurrent()
+            assertEquals(1, fixture.moduleWriter.count(RpmCodec.SYSTEM_REQUEST))
+
+            advanceTimeBy(10_000)
+            runCurrent()
+            assertEquals(AppsReadiness.WAITING_FOR_SYSTEM_INFO, fixture.apps.view.readiness)
+            assertTrue(fixture.apps.view.canRetrySystemInfo)
+
+            fixture.moduleWriter.autoComplete = true
+            fixture.apps.action(AppsAction.Refresh(SELECTION_ID))
+            runCurrent()
+            assertEquals(2, fixture.moduleWriter.count(RpmCodec.SYSTEM_REQUEST))
+            assertTrue(!fixture.apps.view.canRetrySystemInfo)
+        }
+
+    @Test
+    fun initialDirectoryOnlineDoesNotRevokeQueuedWake() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected(pageActive = true)
+            runCurrent()
+            val wakeHandle = fixture.commandWriter.handles.single()
+            assertTrue(!wakeHandle.revoked)
+
+            // The module was already known from the initial directory: its online
+            // event lands right after the wake was queued in the same flow.
+            fixture.online()
+            runCurrent()
+
+            assertTrue(!wakeHandle.revoked, "queued wake write must survive the directory replay")
+            assertEquals(1, fixture.moduleWriter.count(RpmCodec.SYSTEM_REQUEST))
+        }
+
+    @Test
+    fun systemResponsePublishesLoadingWithoutReadyFlash() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected(pageActive = true)
+            fixture.online()
+            val systemRequestId = fixture.moduleWriter.lastRequestId(RpmCodec.SYSTEM_REQUEST)
+
+            fixture.emitPayload(RpmCodec.SYSTEM_RESPONSE, systemRequestId, "{}")
+
+            assertEquals(AppsReadiness.LOADING, fixture.apps.view.readiness)
+            assertTrue(
+                AppsReadiness.READY !in fixture.publishedReadiness,
+                "observers must not see READY before the first list finishes: ${fixture.publishedReadiness}",
+            )
+        }
+
+    @Test
+    fun installStatusPushDoesNotOverwriteInFlightInstallStage() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.readyWith(emptyList())
+            fixture.apps.submitInstall("a.pkg", "http://192.168.1.10/a.apk", SELECTION_ID)
+            runCurrent()
+            assertEquals(
+                AppsStage.SENT,
+                fixture.apps.view.operations
+                    .single()
+                    .stage,
+            )
+
+            // Status 22 (uninstalled) arrives while the request is still in flight:
+            // it is its own projected fact and must not rewrite the SENT stage.
+            fixture.emitPayload(
+                RpmCodec.INSTALL_STATUS,
+                0,
+                """{"appInfo":{"packageName":"a.pkg"},"appStatus":22,"errorCode":0}""",
+            )
+            runCurrent()
+
+            val stages =
+                fixture.apps.view.operations
+                    .filter { it.packageName == "a.pkg" }
+                    .map { it.stage }
+            assertTrue(AppsStage.SENT in stages, "in-flight stage must survive the push: $stages")
+            assertTrue(AppsStage.UNINSTALLED in stages, "status 22 projects as uninstalled: $stages")
+
+            val installId = fixture.moduleWriter.lastRequestId(RpmCodec.INSTALL_REQUEST)
+            fixture.emitPayload(
+                RpmCodec.INSTALL_RESPONSE,
+                installId,
+                """{"packageName":"a.pkg","result":2}""",
+            )
+            val installs =
+                fixture.apps.view.operations
+                    .filter { it.kind == AppsOperationKind.INSTALL }
+            assertEquals(listOf(AppsStage.DOWNLOAD_STARTED), installs.map { it.stage })
+        }
+
+    @Test
+    fun installValidationRejectsBadAuthorityPortAndPackageShapes() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.readyWith(emptyList())
+            fixture.apps.openInstallDialog()
+
+            fun rejected(
+                packageName: String,
+                url: String,
+            ) {
+                fixture.apps.submitInstall(packageName, url, SELECTION_ID)
+                assertTrue(
+                    fixture.apps.view.installDialogOpen,
+                    "dialog must stay open for $packageName $url",
+                )
+                assertNotNull(fixture.apps.view.installError)
+            }
+
+            rejected("a.pkg", "http://[not-ip]/a.apk")
+            rejected("a.pkg", "http://[::1]:0/a.apk")
+            rejected("a.pkg", "http://[::1]:65536/a.apk")
+            rejected("a.pkg", "http://example.com:99999/a.apk")
+            rejected("bad pkg", "http://192.168.1.10/a.apk")
+            rejected("1bad.pkg", "http://192.168.1.10/a.apk")
+            assertEquals(0, fixture.moduleWriter.count(RpmCodec.INSTALL_REQUEST))
+
+            fixture.apps.submitInstall("a.pkg", "http://[::1]:8080/a.apk", SELECTION_ID)
+            assertTrue(!fixture.apps.view.installDialogOpen)
+            assertEquals(1, fixture.moduleWriter.count(RpmCodec.INSTALL_REQUEST))
+        }
+
+    @Test
+    fun installValidationRejectsBadIpv6ZoneAndNumericQuadAndAllowsEmptyPort() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.readyWith(emptyList())
+            fixture.apps.openInstallDialog()
+
+            fun rejected(url: String) {
+                fixture.apps.submitInstall("a.pkg", url, SELECTION_ID)
+                assertTrue(fixture.apps.view.installDialogOpen, "dialog must stay open for $url")
+                assertNotNull(fixture.apps.view.installError)
+            }
+
+            // An IPv4 tail cannot be followed by compressed zero groups.
+            rejected("http://[1.2.3.4::]/a.apk")
+            // Zone ids are interface names: no punctuation, empty, or a second '%'.
+            rejected("http://[fe80::1%eth!0]/a.apk")
+            rejected("http://[fe80::1%]/a.apk")
+            rejected("http://[fe80::1%eth%30]/a.apk")
+            // A four-part all-numeric host is an IPv4 attempt, never a DNS name.
+            rejected("http://999.999.999.999/a.apk")
+            rejected("http://256.1.1.1/a.apk")
+            assertEquals(0, fixture.moduleWriter.count(RpmCodec.INSTALL_REQUEST))
+
+            // RFC 3986 port is *DIGIT: an empty port means the scheme default.
+            fixture.apps.submitInstall("a.pkg", "http://example.com:/a.apk", SELECTION_ID)
+            assertTrue(!fixture.apps.view.installDialogOpen)
+            assertEquals(1, fixture.moduleWriter.count(RpmCodec.INSTALL_REQUEST))
+
+            fixture.apps.openInstallDialog()
+            fixture.apps.submitInstall("a.pkg", "http://[fe80::1%eth0]/a.apk", SELECTION_ID)
+            assertTrue(!fixture.apps.view.installDialogOpen)
+            assertEquals(2, fixture.moduleWriter.count(RpmCodec.INSTALL_REQUEST))
+        }
+
+    @Test
+    fun staleSelectionActionsAreRejected() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.readyWith(emptyList())
+
+            fixture.apps.action(AppsAction.Open("a.pkg", SELECTION_ID + 99))
+            runCurrent()
+            assertEquals(0, fixture.moduleWriter.count(RpmCodec.OPEN_REQUEST))
+            assertTrue(fixture.notices.contains("设备已切换，请重试"), fixture.notices.toString())
+
+            fixture.apps.openInstallDialog()
+            fixture.apps.submitInstall("a.pkg", "http://192.168.1.10/a.apk", SELECTION_ID + 99)
+            assertTrue(fixture.apps.view.installDialogOpen)
+            assertEquals("设备已切换，请重试", fixture.apps.view.installError)
+            assertEquals(0, fixture.moduleWriter.count(RpmCodec.INSTALL_REQUEST))
+        }
+
+    @Test
+    fun staleConfirmationTokenCannotCloseNewPopup() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.readyWith(listOf(TvApp("a.pkg", "Alpha"), TvApp("b.pkg", "Beta")))
+
+            fixture.apps.action(AppsAction.AskUninstall("a.pkg", SELECTION_ID))
+            val first = assertNotNull(fixture.apps.view.confirmation)
+            fixture.apps.action(AppsAction.AskUninstall("b.pkg", SELECTION_ID))
+            val second = assertNotNull(fixture.apps.view.confirmation)
+            assertTrue(second.id != first.id)
+
+            fixture.apps.action(AppsAction.ConfirmUninstall(first.id))
+            runCurrent()
+            assertEquals(second.id, assertNotNull(fixture.apps.view.confirmation).id)
+            assertEquals(0, fixture.moduleWriter.count(RpmCodec.UNINSTALL_REQUEST))
+
+            fixture.apps.action(AppsAction.DismissUninstall(first.id))
+            assertEquals(second.id, assertNotNull(fixture.apps.view.confirmation).id)
+
+            fixture.apps.action(AppsAction.ConfirmUninstall(second.id))
+            assertNull(fixture.apps.view.confirmation)
+            assertEquals(1, fixture.moduleWriter.count(RpmCodec.UNINSTALL_REQUEST))
+        }
+
     // ------------------------------------------------------------------ close
 
     @Test
@@ -675,7 +916,7 @@ class AppsServiceTest {
             fixture.readyWith(emptyList())
             fixture.moduleWriter.autoComplete = false
             fixture.moduleWriter.completeNotWrittenOnRevoke = false
-            fixture.apps.action(AppsAction.Open("a.pkg"), SELECTION_ID)
+            fixture.apps.action(AppsAction.Open("a.pkg", SELECTION_ID))
             runCurrent()
             val handle = fixture.moduleWriter.handles.last()
 
@@ -749,6 +990,13 @@ class RpmCodecTest {
                     .array(),
             ),
         )
+    }
+
+    @Test
+    fun status22IsUninstalledNeverRejected() {
+        assertEquals(AppsStage.UNINSTALLED, RpmCodec.installationStage(22))
+        assertEquals(AppsStage.REJECTED, RpmCodec.installationStage(20))
+        assertEquals(AppsStage.CONFIRMED, RpmCodec.installationStage(18))
     }
 
     @Test

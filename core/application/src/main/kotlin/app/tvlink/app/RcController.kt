@@ -215,6 +215,16 @@ internal class RcController(
         requireTurn()
         val held = heldKey ?: return
         if (held.key != key) return
+        settleHeldKey()
+    }
+
+    /**
+     * Settles the still-held key exactly as a release does: stops its repeat timer and
+     * sends (or defers until the down settlement) the up. Used on release and on a mode
+     * switch, so no repeat job can keep sending the old key into the new mode.
+     */
+    private fun settleHeldKey() {
+        val held = heldKey ?: return
         heldKey = null
         repeatJob?.cancel()
         repeatJob = null
@@ -403,6 +413,7 @@ internal class RcController(
                 return
             }
             // Keypad and touchpad are local intents that need no IB session yet.
+            settleHeldKey()
             desiredMode = mode
             publishedMode = mode
             bumpModeEpoch()
@@ -422,6 +433,9 @@ internal class RcController(
         selectionId: Long,
         sessionId: Long,
     ) {
+        // A mode switch settles a still-held (possibly repeating) key first, so its
+        // repeat timer cannot keep sending the old key under the new mode.
+        settleHeldKey()
         val operation =
             Transition(
                 mode = mode,
@@ -493,8 +507,12 @@ internal class RcController(
                 is IbTransport.WriteResult.NotWritten -> {
                     when (outcome.noWrite) {
                         IbTransport.WriteResult.NoWrite.QUEUE_FULL -> {
-                            // The TV may still hold non-neutral axes; do not claim the mode changed.
-                            settleTransition(operation, InputFailureReason.UNCONFIRMED, sessionLost = true)
+                            // The TV may still hold non-neutral axes and DeviceLink has not
+                            // retired this IB session: keep that fact (sessionLost stays
+                            // false) until a neutral frame is really written or the session
+                            // is retired through onSelectionState, so the next switch still
+                            // recentres instead of jumping straight to CHANGETYPE.
+                            settleTransition(operation, InputFailureReason.UNCONFIRMED, sessionLost = false)
                         }
 
                         else -> {
@@ -902,10 +920,14 @@ internal class RcController(
     private fun settleIdcClick(handle: IdcWriterHandle) {
         scope.launch {
             try {
-                val outcome = withTimeoutOrNull(WRITE_TIMEOUT_MS) { handle.result.await() }
+                var outcome = withTimeoutOrNull(WRITE_TIMEOUT_MS) { handle.result.await() }
                 if (outcome == null) {
+                    // Revoke, then wait for the real settlement: a timed-out click may
+                    // already be in its native write and must not be reported as not sent.
                     handle.revoke()
-                } else if (outcome is IdcTransport.WriteResult.NotWritten && outcome.reason == "QueueFull") {
+                    outcome = handle.result.await()
+                }
+                if (outcome is IdcTransport.WriteResult.NotWritten && outcome.reason == "QueueFull") {
                     control.turn { notify(BUSY_TEXT) }
                 }
             } catch (error: CancellationException) {
@@ -917,7 +939,13 @@ internal class RcController(
         }
     }
 
-    /** Awaits one batch with a bounded wait; a timeout revokes the batch and reports it unwritten. */
+    /**
+     * Awaits one batch with a bounded first wait. On timeout the batch is revoked and
+     * the real settlement is awaited instead of fabricating a certain NotWritten: a
+     * batch revoked before its native write settles NotWritten at once, while one
+     * already writing settles with its true outcome, so a deferred key release is
+     * still sent exactly when the down really landed.
+     */
     private suspend fun awaitOutcome(
         handle: IbBatchHandle,
         timeoutMillis: Long,
@@ -925,7 +953,7 @@ internal class RcController(
         try {
             withTimeoutOrNull(timeoutMillis) { handle.result.await() } ?: run {
                 handle.revoke()
-                IbTransport.WriteResult.NotWritten("Timeout", IbTransport.WriteResult.NoWrite.UNUSABLE)
+                handle.result.await()
             }
         } catch (error: CancellationException) {
             handle.revoke()

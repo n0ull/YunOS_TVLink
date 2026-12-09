@@ -5,6 +5,7 @@ import app.tvlink.link.ControlAccess
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
+import app.tvlink.link.IdcInboundFilter
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IdcCodec
@@ -49,13 +50,16 @@ internal const val SCREENSHOT_MIN_RCS_VERSION = 2_100_200_800
  * inside the turn, so the inbound frame quota is returned as soon as delivery
  * processing ends and no payload is retained through the frame.
  */
-@Suppress("LongParameterList") // The service wires the same turn, clock and write port as its siblings.
+@Suppress(
+    "LongParameterList",
+    "LargeClass",
+) // The service wires the same turn, clock and write port as its siblings.
 internal class ScreenshotService(
     private val scope: CoroutineScope,
     private val clock: MonotonicClock,
     private val control: ControlAccess,
     private val requireTurn: () -> Unit,
-    observeInbound: (IdcInboundObserver) -> AutoCloseable,
+    observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable,
     private val writeFrame: (
         selectionId: Long,
         idcSessionId: Long,
@@ -114,7 +118,20 @@ internal class ScreenshotService(
         val isReleased = AtomicBoolean(false)
     }
 
-    /** Lease implementation: exactly-once release via [AtomicBoolean], settled by the service. */
+    /** Pin implementation: exactly-once release via [AtomicBoolean], settled by the service. */
+    private class ScreenshotPinImpl(
+        override val imageId: Long,
+        private val onRelease: (ScreenshotPinLease) -> Unit,
+    ) : ScreenshotPinLease {
+        private val isClosed = AtomicBoolean(false)
+
+        override fun close() {
+            if (isClosed.compareAndSet(false, true)) {
+                onRelease(this)
+            }
+        }
+    }
+
     private class ScreenshotLeaseImpl(
         override val imageId: Long,
         override val jpeg: ByteArray,
@@ -138,10 +155,21 @@ internal class ScreenshotService(
         var previewReaders: Int = 0
         var saveReaders: Int = 0
 
+        /** Lightweight presentation/save pins; unlike readers they hold no byte copy. */
+        var pins: Int = 0
+
         fun totalReaders(): Int = previewReaders + saveReaders
+
+        fun isEvictable(
+            displayedId: Long?,
+            latestId: Long?,
+        ): Boolean = id != displayedId && id != latestId && totalReaders() == 0 && pins == 0
     }
 
-    private val subscription = observeInbound { event -> onInbound(event) }
+    private val subscription =
+        observeInboundFiltered(IdcInboundFilter(packetId = IdcConst.ID_CMD_SCREENSHOT_RESP)) { event ->
+            onInbound(event)
+        }
 
     var view: ScreenshotView = ScreenshotView()
         private set
@@ -171,6 +199,9 @@ internal class ScreenshotService(
     private val jobsLock = Any()
     private val jobs = mutableSetOf<Job>()
     private val previewLeases = mutableSetOf<ScreenshotImageLease>()
+
+    /** Outstanding lightweight pins; guarded by [jobsLock]. */
+    private val activePins = mutableSetOf<ScreenshotPinLease>()
 
     /** Service-wide outstanding readers (preview leases plus the save reader); at most two. */
     private val outstandingReaders = AtomicInteger(0)
@@ -319,6 +350,21 @@ internal class ScreenshotService(
         return lease
     }
 
+    /**
+     * Pins one retained image against eviction without a byte copy or a read slot, so
+     * the presented frame (and a legacy-permission save wait) can be retained while the
+     * next candidate decodes. Null when the image is gone or the service is closing.
+     */
+    fun pin(imageId: Long): ScreenshotPinLease? {
+        requireTurn()
+        if (isClosed) return null
+        val entry = images[imageId] ?: return null
+        entry.pins++
+        val pin = ScreenshotPinImpl(imageId) { released -> releasePin(released) }
+        synchronized(jobsLock) { activePins += pin }
+        return pin
+    }
+
     fun onSelectionState(
         selectionId: Long,
         idcSessionId: Long,
@@ -356,11 +402,11 @@ internal class ScreenshotService(
         groups.toList().forEach { finishGroupLocked(it, CLOSED_TEXT) }
         saveDeadlineJob?.cancel()
         saveJob?.cancel()
-        val drained = images.values.filter { it.totalReaders() == 0 }
+        val drained = images.values.filter { it.totalReaders() == 0 && it.pins == 0 }
         drained.forEach { removeImageLocked(it) }
         publish()
         synchronized(jobsLock) {
-            if (frozenCloseReport == null && jobs.isEmpty() && previewLeases.isEmpty()) {
+            if (frozenCloseReport == null && jobs.isEmpty() && previewLeases.isEmpty() && activePins.isEmpty()) {
                 frozenCloseReport = CloseReport(closed = true)
             }
         }
@@ -376,7 +422,7 @@ internal class ScreenshotService(
         expireCloseLocked()
         return synchronized(jobsLock) {
             frozenCloseReport?.let { return@synchronized it }
-            if (jobs.isEmpty() && previewLeases.isEmpty()) {
+            if (jobs.isEmpty() && previewLeases.isEmpty() && activePins.isEmpty()) {
                 CloseReport(closed = true).also { frozenCloseReport = it }
             } else {
                 null
@@ -393,7 +439,7 @@ internal class ScreenshotService(
         if (!isClosed || clock.nowMillis() < closeDeadlineMillis) return
         synchronized(jobsLock) {
             if (frozenCloseReport != null) return
-            val unsettled = jobs.size + previewLeases.size
+            val unsettled = jobs.size + previewLeases.size + activePins.size
             if (unsettled > 0) {
                 frozenCloseReport = CloseReport(closed = false, failedOwner = OWNER, unsettled = unsettled)
             }
@@ -419,6 +465,7 @@ internal class ScreenshotService(
                 planned = foreground?.frames?.size ?: 0,
                 received = foreground?.receivedCount() ?: 0,
                 running = foreground != null && !foreground.isFinished,
+                activeGroups = synchronized(jobsLock) { groups.size + retiringGroups.size },
                 endReason = foreground?.endReason,
             )
         onStateChanged()
@@ -639,9 +686,9 @@ internal class ScreenshotService(
         if (frame.arrivalSeq > latestArrivalSeq) {
             latestArrivalSeq = frame.arrivalSeq
             latestId = id
-            val isPreviewPinned =
-                synchronized(jobsLock) { previewLeases.any { it.imageId == displayedId } }
-            if (!isPreviewPinned) displayedId = id
+            val displayedEntry = displayedId?.let { images[it] }
+            val isDisplayedHeld = displayedEntry?.let { isHeldAgainstEvictionLocked(it) } ?: false
+            if (!isDisplayedHeld) displayedId = id
         }
         return true
     }
@@ -649,7 +696,7 @@ internal class ScreenshotService(
     /** Bytes of retained frames that may be evicted: not displayed, not latest, not being read. */
     private fun evictableBytesLocked(): Int =
         images.values
-            .filter { entry -> entry.id != displayedId && entry.id != latestId && entry.totalReaders() == 0 }
+            .filter { entry -> entry.isEvictable(displayedId, latestId) }
             .sumOf { it.jpeg.size }
 
     private fun evictForLocked(incomingBytes: Int) {
@@ -657,9 +704,7 @@ internal class ScreenshotService(
         // count here too; otherwise eviction stops short and retention wrongly rejects.
         while (residentBytes + rawBytes + incomingBytes > imageBudgetBytes) {
             val victim =
-                images.values.firstOrNull { entry ->
-                    entry.id != displayedId && entry.id != latestId && entry.totalReaders() == 0
-                } ?: return
+                images.values.firstOrNull { entry -> entry.isEvictable(displayedId, latestId) } ?: return
             removeImageLocked(victim)
         }
     }
@@ -691,7 +736,7 @@ internal class ScreenshotService(
                 notify(saveResultText(settledResult))
             }
             saveTimedOut = false
-            if (entry.totalReaders() == 0 && isClosed) removeImageLocked(entry)
+            if (entry.totalReaders() == 0 && entry.pins == 0 && isClosed) removeImageLocked(entry)
         }
         if (wasCancelled) throw CancellationException()
     }
@@ -702,6 +747,22 @@ internal class ScreenshotService(
             ScreenshotSaveResult.PermissionDenied -> PERMISSION_TEXT
             is ScreenshotSaveResult.Failed -> "截图保存失败：${result.reason}"
         }
+
+    /**
+     * Whether [entry] is held against eviction by a preview lease or a presentation pin.
+     * Both release paths and retention use this one predicate, so releasing a decode
+     * lease can never advance [displayedId] past a frame a pin still presents.
+     */
+    private fun isHeldAgainstEvictionLocked(entry: StoredImage): Boolean =
+        entry.pins > 0 ||
+            synchronized(jobsLock) { previewLeases.any { it.imageId == entry.id } }
+
+    /** Advances [displayedId] to the latest retained frame once [entry] no longer holds it. */
+    private fun advanceDisplayedLocked(entry: StoredImage) {
+        if (entry.id == displayedId && !isHeldAgainstEvictionLocked(entry)) {
+            latestId?.takeIf { images.containsKey(it) }?.let { displayedId = it }
+        }
+    }
 
     /**
      * Lease release entry: [ScreenshotLeaseImpl.close] may run on any thread, including
@@ -721,14 +782,28 @@ internal class ScreenshotService(
                     val entry = images[lease.imageId]
                     if (entry != null) {
                         entry.previewReaders = (entry.previewReaders - 1).coerceAtLeast(0)
-                        if (entry.id == displayedId) {
-                            val stillPinned =
-                                synchronized(jobsLock) { previewLeases.any { it.imageId == displayedId } }
-                            if (!stillPinned) {
-                                latestId?.takeIf { images.containsKey(it) }?.let { displayedId = it }
-                            }
-                        }
-                        if (isClosed && entry.totalReaders() == 0) removeImageLocked(entry)
+                        advanceDisplayedLocked(entry)
+                        if (isClosed && entry.totalReaders() == 0 && entry.pins == 0) removeImageLocked(entry)
+                    }
+                }
+                publish()
+            }
+        }
+    }
+
+    /** Pin release entry: like preview leases, settlement runs in a fresh turn, never nested. */
+    private fun releasePin(pin: ScreenshotPinLease) {
+        scope.launch {
+            control.turn {
+                expireCloseLocked()
+                val wasTracked =
+                    synchronized(jobsLock) { activePins.remove(pin) }
+                if (wasTracked) {
+                    val entry = images[pin.imageId]
+                    if (entry != null) {
+                        entry.pins = (entry.pins - 1).coerceAtLeast(0)
+                        advanceDisplayedLocked(entry)
+                        if (isClosed && entry.totalReaders() == 0 && entry.pins == 0) removeImageLocked(entry)
                     }
                 }
                 publish()

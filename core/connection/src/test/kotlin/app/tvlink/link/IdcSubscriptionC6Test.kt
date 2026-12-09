@@ -18,10 +18,30 @@ import kotlin.test.assertTrue
  * the same order from its replay instead of missing the one-time broadcast.
  */
 class IdcSubscriptionC6Test {
-    private val immediateControl =
-        object : ControlAccess {
-            override fun <T> turn(block: () -> T): T = block()
+    /**
+     * Faithful turn double: [isInTurn] tracks the calling thread exactly like the
+     * production loop, and a nested turn fails loudly. A subscription made inside
+     * the acceptance callback therefore has to take the inline replay path; a
+     * double that always reported "not in turn" would hide a nested-turn bug.
+     */
+    private class ImmediateControl : ControlAccess {
+        private val active = ThreadLocal<Boolean>()
+
+        override val isInTurn: Boolean
+            get() = active.get() == true
+
+        override fun <T> turn(block: () -> T): T {
+            check(active.get() != true) { "Control turns cannot nest" }
+            active.set(true)
+            return try {
+                block()
+            } finally {
+                active.set(false)
+            }
         }
+    }
+
+    private val immediateControl = ImmediateControl()
 
     private class RecordingObserver : IdcInboundObserver {
         private val recorded = mutableListOf<IdcInboundEvent>()
@@ -159,6 +179,66 @@ class IdcSubscriptionC6Test {
             } finally {
                 selection.close()
             }
+        }
+    }
+
+    @Test
+    fun subscribeInsideAcceptanceCallbackGetsDirectoryExactlyOnce() {
+        LoopbackTv(
+            modulesOnLogin = listOf(7 to "com.yunos.idc.appstore", 9 to "com.yunos.tv.asr:etao"),
+        ).use { tv ->
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            try {
+                val lateObserver = RecordingObserver()
+                val subscribed = AtomicBoolean(false)
+                val mainObserver =
+                    IdcInboundObserver { event ->
+                        if (event is IdcInboundEvent.SessionAccepted && subscribed.compareAndSet(false, true)) {
+                            selection.observeIdcInboundFiltered(
+                                IdcInboundFilter(moduleKey = ModuleKey("com.yunos.idc.appstore")),
+                                lateObserver,
+                            )
+                        }
+                    }
+                val subscription = selection.observeIdcInbound(mainObserver)
+                try {
+                    selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+                    awaitCondition { lateObserver.online(7).size == 1 }
+
+                    assertEquals(
+                        listOf("accepted", "online:7"),
+                        lateObserver.events().map { event ->
+                            when (event) {
+                                is IdcInboundEvent.SessionAccepted -> "accepted"
+                                is IdcInboundEvent.ModuleOnline -> "online:${event.module.moduleId}"
+                                else -> "other"
+                            }
+                        },
+                        "in-callback subscriber must see acceptance then directory exactly once",
+                    )
+                } finally {
+                    subscription.close()
+                }
+            } finally {
+                selection.close()
+            }
+        }
+    }
+
+    @Test
+    fun subscribeAfterCloseDeliversNothing() {
+        LoopbackTv().use { tv ->
+            val selection = DeviceSelection(ConnectionPorts(idc = tv.port))
+            selection.select(DeviceSelection.Target(ip = "127.0.0.1"), immediateControl) { }
+            awaitCondition { selection.state.phase == LanePhase.CONNECTED }
+
+            selection.close()
+
+            val observer = RecordingObserver()
+            val subscription = selection.observeIdcInboundFiltered(IdcInboundFilter(), observer)
+            Thread.sleep(200)
+            assertTrue(observer.events().isEmpty(), "closed owner must deliver nothing: ${observer.events()}")
+            subscription.close()
         }
     }
 

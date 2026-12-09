@@ -64,6 +64,8 @@ internal class AppsService(
         var isWriteSettled: Boolean = false,
         var isFinished: Boolean = false,
         var isSlotReleased: Boolean = false,
+        /** Monotonic projection order for finished/status facts; newest per package wins. */
+        var projectionSeq: Long = 0L,
     ) {
         fun public(): AppsOperation = AppsOperation(kind = kind, packageName = packageName, stage = stage)
     }
@@ -120,6 +122,13 @@ internal class AppsService(
 
     private val pendingOps = linkedMapOf<Long, OperationState>()
     private val finishedOps = mutableListOf<OperationState>()
+
+    /** Latest install-status push per package; merged over finished installs at publish. */
+    private val statusOpsByPackage = linkedMapOf<String, OperationState>()
+    private var nextProjectionSeq = 0L
+
+    /** Last system-info request certainly failed or timed out; Refresh may retry it. */
+    private var systemInfoFailed = false
     private var occupiedSlots = 0
     private var nextWireId = 1L
     private var nextOperationId = 0L
@@ -143,14 +152,20 @@ internal class AppsService(
 
     // ------------------------------------------------------------------ actions
 
-    fun action(
-        action: AppsAction,
-        selectionId: Long,
-    ) {
+    fun action(action: AppsAction) {
         requireTurn()
         if (isClosed) return
+        // List actions carry the selection they were presented under; the owner
+        // checks that identity instead of substituting the current selection.
+        val selectionId =
+            when (action) {
+                is AppsAction.Refresh -> action.selectionId
+                is AppsAction.Open -> action.selectionId
+                is AppsAction.AskUninstall -> action.selectionId
+                else -> trackedSelectionId
+            }
         when (action) {
-            AppsAction.Refresh -> {
+            is AppsAction.Refresh -> {
                 refresh(selectionId)
             }
 
@@ -446,12 +461,15 @@ internal class AppsService(
                 }
 
                 IdcFrameAdmission.Unavailable -> {
+                    systemInfoFailed = true
+                    publish()
                     notify(UNAVAILABLE_TEXT)
                     return
                 }
             }
         val pending = PendingSystem(moduleRef, wireRequestId, handle)
         pendingSystem = pending
+        systemInfoFailed = false
         launchTracked {
             watchHandle(handle) { outcome -> onSystemSettled(pending, outcome) }
         }
@@ -463,6 +481,7 @@ internal class AppsService(
                     if (pendingSystem === pending && !isClosed) {
                         pendingSystem = null
                         pending.handle?.revoke()
+                        systemInfoFailed = true
                         publish()
                         notify(SYSTEM_TIMEOUT_TEXT)
                     }
@@ -479,6 +498,9 @@ internal class AppsService(
         if (!wasWritten) {
             pendingSystem = null
             pending.deadlineJob?.cancel()
+            // A null outcome is a cancelled watcher, not a failure verdict; a real
+            // NotWritten/Uncertain leaves the page recoverable via Refresh.
+            if (outcome != null) systemInfoFailed = true
             publish()
         }
     }
@@ -621,6 +643,8 @@ internal class AppsService(
             notify(BUSY_TEXT)
             return
         }
+        // A fresh install attempt supersedes any earlier status push for its package.
+        if (kind == AppsOperationKind.INSTALL) statusOpsByPackage.remove(packageName)
         val wireRequestId =
             nextWireRequestId() ?: run {
                 publish()
@@ -707,6 +731,15 @@ internal class AppsService(
         operation.isFinished = true
         pendingOps.remove(operation.id)
         operation.deadlineJob?.cancel()
+        operation.projectionSeq = ++nextProjectionSeq
+        if (operation.kind == AppsOperationKind.INSTALL) {
+            // Install outcomes project per package: the newest finish replaces older
+            // finished installs and any status push it supersedes for that package.
+            finishedOps.removeAll {
+                it.kind == AppsOperationKind.INSTALL && it.packageName == operation.packageName
+            }
+            statusOpsByPackage.remove(operation.packageName)
+        }
         finishedOps += operation
         while (finishedOps.size > MAX_FINISHED_OPERATIONS) {
             finishedOps.removeAt(0)
@@ -784,14 +817,13 @@ internal class AppsService(
 
     private fun confirmUninstall(id: Long) {
         val pending = confirmation
-        // The popup closes first, whatever the verdict: a used or expired token
+        // Token first: a stale callback (an older dialog's confirm) must never
+        // close the popup now on screen, so a mismatched id is ignored outright.
+        if (pending == null || pending.id != id) return
+        // The matching popup closes before the verdict: a used or expired token
         // can never be confirmed a second time through a lingering dialog.
         dismissConfirmation()
         publish()
-        if (pending == null || pending.id != id) {
-            notify(STALE_CONFIRMATION_TEXT)
-            return
-        }
         val isExpired = clock.nowMillis() >= pending.deadlineMillis
         if (isExpired) {
             notify(EXPIRED_TEXT)
@@ -882,10 +914,10 @@ internal class AppsService(
         module = moduleRef
         if (readyModule != moduleRef) readyModule = null
         isUnsupported = false
-        wakeDeadlineJob?.cancel()
-        wakeDeadlineJob = null
-        wakeHandle?.revoke()
-        wakeHandle = null
+        // Never revoke a just-queued wake write here: the initial-directory replay
+        // can deliver this known module right after ensureFlow queued the wake in
+        // the acceptance turn, and revoking it would strand hasSentWake=true with
+        // nothing sent. The wake deadline job self-neutralises once module != null.
         if (previousModule != null) {
             retireModuleInstance(previousModule)
         }
@@ -912,6 +944,7 @@ internal class AppsService(
         if (module == moduleRef) module = null
         if (readyModule == moduleRef) readyModule = null
         isUnsupported = false
+        systemInfoFailed = false
         // The next flow for a replacement module starts with a fresh wake.
         hasSentWake = false
         if (isPageOpen) {
@@ -966,12 +999,11 @@ internal class AppsService(
         pendingSystem = null
         pending.deadlineJob?.cancel()
         readyModule = moduleRef
-        publish()
+        // One settlement, one publish: starting the first list flips readiness to
+        // LOADING inside this same publication, so no READY flash precedes it.
         val hasDemand = isPageOpen || needsInitialList
-        if (hasDemand) {
-            ensureFlow()
-            publish()
-        }
+        if (hasDemand) ensureFlow()
+        publish()
     }
 
     private fun onListResponse(
@@ -1035,23 +1067,13 @@ internal class AppsService(
         if (packageName.isBlank() || packageName.length > MAX_PACKAGE_CHARS) return
         val statusCode = message.int("appStatus") ?: return
         val stage = RpmCodec.installationStage(statusCode)
-        val pendingOperation =
-            pendingOps.values.firstOrNull { operation ->
-                operation.kind == AppsOperationKind.INSTALL && operation.packageName == packageName
-            }
-        if (pendingOperation != null) {
-            pendingOperation.stage = stage
-            publish()
-            return
-        }
-        val finishedOperation =
-            finishedOps.lastOrNull { operation ->
-                operation.kind == AppsOperationKind.INSTALL && operation.packageName == packageName
-            }
-        if (finishedOperation != null) {
-            finishedOperation.stage = stage
-            finishedOps.remove(finishedOperation)
-            finishedOps += finishedOperation
+        // The push is an independent fact about the package: it never rewrites the
+        // stage of a still-in-flight install request for the same package. It lands
+        // in the per-package status projection, merged with finishes at publish.
+        val existing = statusOpsByPackage[packageName]
+        if (existing != null) {
+            existing.stage = stage
+            existing.projectionSeq = ++nextProjectionSeq
             publish()
             return
         }
@@ -1068,9 +1090,11 @@ internal class AppsService(
         statusOperation.isFinished = true
         statusOperation.isWriteSettled = true
         statusOperation.isSlotReleased = true
-        finishedOps += statusOperation
-        while (finishedOps.size > MAX_FINISHED_OPERATIONS) {
-            finishedOps.removeAt(0)
+        statusOperation.projectionSeq = ++nextProjectionSeq
+        statusOpsByPackage[packageName] = statusOperation
+        while (statusOpsByPackage.size > MAX_FINISHED_OPERATIONS) {
+            val oldest = statusOpsByPackage.values.minByOrNull { it.projectionSeq } ?: break
+            statusOpsByPackage.remove(oldest.packageName)
         }
         publish()
     }
@@ -1090,10 +1114,12 @@ internal class AppsService(
         module = null
         readyModule = null
         isUnsupported = false
+        systemInfoFailed = false
         needsInitialList = false
         appsList = emptyList()
         if (isSelectionChanged) {
             finishedOps.clear()
+            statusOpsByPackage.clear()
         }
     }
 
@@ -1187,6 +1213,25 @@ internal class AppsService(
         return job
     }
 
+    /**
+     * Finished operations as published: non-install finishes as-is, install finishes
+     * and status pushes merged per package keeping only the newest fact, in
+     * projection order, capped at the last eight.
+     */
+    private fun projectedFinished(): List<OperationState> {
+        val candidates = finishedOps + statusOpsByPackage.values
+        val latestInstallByPackage =
+            candidates
+                .filter { it.kind == AppsOperationKind.INSTALL }
+                .groupBy { it.packageName }
+                .values
+                .mapNotNull { entries -> entries.maxByOrNull { it.projectionSeq } }
+        val others = candidates.filter { it.kind != AppsOperationKind.INSTALL }
+        return (others + latestInstallByPackage)
+            .sortedBy { it.projectionSeq }
+            .takeLast(MAX_FINISHED_OPERATIONS)
+    }
+
     private fun publish() {
         requireTurn()
         expireCloseLocked()
@@ -1197,7 +1242,7 @@ internal class AppsService(
                 UninstallConfirmation(id = pending.id, packageName = pending.packageName, remainingMillis = remaining)
             }
         val operations =
-            finishedOps.takeLast(MAX_FINISHED_OPERATIONS).map { operation -> operation.public() } +
+            projectedFinished().map { operation -> operation.public() } +
                 pendingOps.values.map { operation -> operation.public() }
         view =
             AppsView(
@@ -1207,6 +1252,7 @@ internal class AppsService(
                 confirmation = confirmationView,
                 installDialogOpen = installDialogOpen,
                 installError = installError,
+                canRetrySystemInfo = systemInfoFailed,
             )
         onStateChanged()
     }
@@ -1214,7 +1260,16 @@ internal class AppsService(
     private fun isValidPackage(value: String): Boolean {
         if (value.isBlank() || value.length > MAX_PACKAGE_CHARS) return false
         if (value.toByteArray(Charsets.UTF_8).size > MAX_PACKAGE_CHARS) return false
-        return value.none { character -> character.code < 0x20 || character.code == 0x7F }
+        // Standard Android package name: at least two dot-separated segments, each
+        // starting with an ASCII letter and continuing with ASCII letters, digits or
+        // underscores. Spaces and any other characters fail segment by segment.
+        val segments = value.split('.')
+        if (segments.size < 2) return false
+        return segments.all { segment ->
+            segment.isNotEmpty() &&
+                segment.first().isAsciiLetter() &&
+                segment.all { it.isAsciiLetter() || it.isAsciiDigit() || it == '_' }
+        }
     }
 
     private fun isValidInstallUrl(value: String): Boolean {
@@ -1254,20 +1309,123 @@ internal class AppsService(
     private fun isValidAuthority(authority: String): Boolean {
         if ('@' in authority) return false
         if (authority.startsWith("[")) return isValidBracketedAuthority(authority)
-        val host = authority.substringBefore(':')
-        if (host.isEmpty()) return false
-        val port = authority.substringAfter(':', missingDelimiterValue = "")
-        return port.all { character -> character.isDigit() }
+        if ('[' in authority || ']' in authority) return false
+        val colonIndex = authority.indexOf(':')
+        val host = if (colonIndex < 0) authority else authority.substring(0, colonIndex)
+        if (!isValidHostName(host)) return false
+        if (colonIndex < 0) return true
+        return isValidPort(authority.substring(colonIndex + 1))
     }
 
     private fun isValidBracketedAuthority(authority: String): Boolean {
         val closingBracket = authority.indexOf(']')
         if (closingBracket <= 1) return false
+        val host = authority.substring(1, closingBracket)
+        if (!isValidIpv6Literal(host)) return false
         val portSuffix = authority.substring(closingBracket + 1)
         if (portSuffix.isEmpty()) return true
         if (!portSuffix.startsWith(":")) return false
-        return portSuffix.substring(1).all { character -> character.isDigit() }
+        return isValidPort(portSuffix.substring(1))
     }
+
+    private fun isValidPort(port: String): Boolean {
+        // RFC 3986 port is *DIGIT: an empty port after ':' means the scheme default.
+        if (port.isEmpty()) return true
+        if (!port.all { it.isAsciiDigit() }) return false
+        val value = port.toIntOrNull() ?: return false
+        return value in 1..65535
+    }
+
+    private fun isValidHostName(host: String): Boolean {
+        if (host.isEmpty() || host.length > 253) return false
+        val labels = host.split('.')
+        // A four-part all-numeric host is an IPv4 attempt, not a DNS name: its parts
+        // must be in byte range (999.999.999.999 must not pass as four digit labels).
+        val isNumericQuad =
+            labels.size == 4 && labels.all { label -> label.isNotEmpty() && label.all { it.isAsciiDigit() } }
+        if (isNumericQuad) return isValidNumericQuad(labels)
+        return labels.all { label -> isValidHostLabel(label) }
+    }
+
+    private fun isValidNumericQuad(labels: List<String>): Boolean =
+        labels.all { label -> label.length <= 3 && (label.toIntOrNull() ?: -1) in 0..255 }
+
+    private fun isValidHostLabel(label: String): Boolean {
+        if (label.isEmpty() || label.length > 63) return false
+        val hasValidCharacters =
+            label.all { character ->
+                character.isAsciiLetter() || character.isAsciiDigit() || character == '-' || character == '_'
+            }
+        val hasValidStart = label.first().isAsciiLetter() || label.first().isAsciiDigit()
+        val hasValidEnd = label.last().isAsciiLetter() || label.last().isAsciiDigit()
+        return hasValidCharacters && hasValidStart && hasValidEnd
+    }
+
+    private fun isValidIpv6Literal(value: String): Boolean {
+        val partsBeforeZone = value.split('%')
+        if (partsBeforeZone.size > 2) return false
+        if (partsBeforeZone.size == 2 && !isValidZoneId(partsBeforeZone[1])) return false
+        return isValidIpv6Address(partsBeforeZone.first())
+    }
+
+    private fun isValidIpv6Address(address: String): Boolean {
+        if (address.isEmpty() || ':' !in address) return false
+        if (address.contains(":::")) return false
+        if (hasBadEdgeColon(address)) return false
+        val hasMultipleCompressions = address.indexOf("::") != address.lastIndexOf("::")
+        if (hasMultipleCompressions) return false
+        val groups = address.split(':').filter { it.isNotEmpty() }
+        // An IPv4 tail must be the final component: "1.2.3.4::" would place the
+        // compressed zero groups after it, which is not a valid mixed address.
+        val hasIpv4Tail = '.' in groups.lastOrNull().orEmpty()
+        val hasCompressedGroupsAfterIpv4Tail = hasIpv4Tail && address.endsWith("::")
+        if (hasCompressedGroupsAfterIpv4Tail) return false
+        val sizes = groups.mapIndexed { index, group -> ipv6GroupSize(group, index == groups.lastIndex) }
+        if (sizes.any { it == 0 }) return false
+        val totalSize = sizes.sum()
+        return if ("::" in address) totalSize < 8 else totalSize == 8
+    }
+
+    private fun hasBadEdgeColon(address: String): Boolean {
+        val hasBadLeadingColon = address.startsWith(':') && !address.startsWith("::")
+        val hasBadTrailingColon = address.endsWith(':') && !address.endsWith("::")
+        return hasBadLeadingColon || hasBadTrailingColon
+    }
+
+    /** Zone ids are interface names: ASCII letters/digits plus `-`, `.` and `_` only. */
+    private fun isValidZoneId(zone: String): Boolean =
+        zone.isNotEmpty() &&
+            zone.all { character ->
+                character.isAsciiLetter() || character.isAsciiDigit() ||
+                    character == '-' || character == '.' || character == '_'
+            }
+
+    private fun ipv6GroupSize(
+        group: String,
+        isLast: Boolean,
+    ): Int =
+        if ('.' in group) {
+            if (isLast && isValidIpv4Tail(group)) 2 else 0
+        } else if (group.length in 1..4 && group.all { it.isAsciiHexDigit() }) {
+            1
+        } else {
+            0
+        }
+
+    private fun isValidIpv4Tail(value: String): Boolean {
+        val parts = value.split('.')
+        return parts.size == 4 &&
+            parts.all { part ->
+                part.isNotEmpty() && part.length <= 3 && part.all { it.isAsciiDigit() } &&
+                    (part.toIntOrNull() ?: -1) in 0..255
+            }
+    }
+
+    private fun Char.isAsciiLetter(): Boolean = this in 'A'..'Z' || this in 'a'..'z'
+
+    private fun Char.isAsciiDigit(): Boolean = this in '0'..'9'
+
+    private fun Char.isAsciiHexDigit(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
 
     private companion object {
         const val OWNER = "Apps"

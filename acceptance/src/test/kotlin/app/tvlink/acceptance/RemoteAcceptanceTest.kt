@@ -126,8 +126,8 @@ class RemoteAcceptanceTest {
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
                 advance(10)
 
-                app.touchpadMove(10, -5)
-                app.touchpadClick()
+                app.touchpadMove(10, -5, app.state.value.remote.modeEpoch)
+                app.touchpadClick(app.state.value.remote.modeEpoch)
                 advance(100)
 
                 assertTrue(host.received.contains(TvMessage.MouseMove(10, -5)))
@@ -148,7 +148,7 @@ class RemoteAcceptanceTest {
 
                 assertEquals(RemoteMode.TOUCHPAD, app.state.value.remote.mode)
                 assertFalse(app.state.value.remote.pointerEnabled)
-                app.touchpadMove(10, 10)
+                app.touchpadMove(10, 10, app.state.value.remote.modeEpoch)
                 advance(100)
                 assertTrue(host.received.none { it is TvMessage.MouseMove })
             }
@@ -184,9 +184,16 @@ class RemoteAcceptanceTest {
                 app.setRemoteMode(RemoteMode.JOYSTICK)
                 advance(10)
 
-                app.joystick(GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f))
+                app.joystick(
+                    GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f),
+                    modeEpoch = app.state.value.remote.modeEpoch,
+                )
                 advance(50)
-                app.joystick(GamepadAxes(leftX = 0f, leftY = 0f, rightX = 1f, rightY = 1f), release = true)
+                app.joystick(
+                    GamepadAxes(leftX = 0f, leftY = 0f, rightX = 1f, rightY = 1f),
+                    release = true,
+                    modeEpoch = app.state.value.remote.modeEpoch,
+                )
                 advance(50)
 
                 val last = host.received.filterIsInstance<TvMessage.Joystick>().last()
@@ -203,7 +210,10 @@ class RemoteAcceptanceTest {
                 app.setRemoteMode(RemoteMode.JOYSTICK)
                 awaitCondition { app.state.value.remote.mode == RemoteMode.JOYSTICK }
 
-                app.joystick(GamepadAxes(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f))
+                app.joystick(
+                    GamepadAxes(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f),
+                    modeEpoch = app.state.value.remote.modeEpoch,
+                )
                 advance(50)
 
                 val last = host.received.filterIsInstance<TvMessage.Joystick>().last()
@@ -219,7 +229,10 @@ class RemoteAcceptanceTest {
                 val host = connect(app, env)
                 app.setRemoteMode(RemoteMode.JOYSTICK)
                 advance(10)
-                app.joystick(GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f))
+                app.joystick(
+                    GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f),
+                    modeEpoch = app.state.value.remote.modeEpoch,
+                )
                 advance(50)
 
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
@@ -241,7 +254,7 @@ class RemoteAcceptanceTest {
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
                 advance(10)
 
-                repeat(10) { app.touchpadMove(1, 1) }
+                repeat(10) { app.touchpadMove(1, 1, app.state.value.remote.modeEpoch) }
                 advance(1)
                 assertEquals(1, host.received.count { it is TvMessage.MouseMove })
                 advance(40)
@@ -270,9 +283,38 @@ class RemoteAcceptanceTest {
                 // settlement lands in the control turn, so keep sampling like a held stick
                 // until a frame is delivered on the new session.
                 awaitCondition {
-                    app.joystick(GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f))
+                    app.joystick(
+                        GamepadAxes(leftX = 1f, leftY = 0f, rightX = 0f, rightY = 0f),
+                        modeEpoch = app.state.value.remote.modeEpoch,
+                    )
                     host.received.filterIsInstance<TvMessage.Joystick>().any { it.axes == listOf(255, 128, 128, 128) }
                 }
+            }
+        }
+
+    /** C3 原始输入身份：上一代 modeEpoch 的采样在产品入口处被拒，当前代仍可送达。 */
+    @Test
+    fun `S8 a stale mode epoch sample is dropped at the product entry`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
+                advance(200)
+                val staleEpoch = app.state.value.remote.modeEpoch
+
+                app.setRemoteMode(RemoteMode.KEYPAD)
+                advance(200)
+                val movesBefore = host.received.count { it is TvMessage.MouseMove }
+
+                app.touchpadMove(9, 9, staleEpoch)
+                advance(100)
+                assertEquals(movesBefore, host.received.count { it is TvMessage.MouseMove })
+
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
+                advance(200)
+                app.touchpadMove(9, 9, app.state.value.remote.modeEpoch)
+                advance(100)
+                assertEquals(movesBefore + 1, host.received.count { it is TvMessage.MouseMove })
             }
         }
 

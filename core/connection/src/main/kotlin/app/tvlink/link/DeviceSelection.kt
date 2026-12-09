@@ -203,7 +203,10 @@ class DeviceSelection internal constructor(
     private class ObserverEntry(
         val filter: IdcInboundFilter,
         val observer: IdcInboundObserver,
-    )
+    ) {
+        /** Session whose accepted directory this entry already claimed; guarded by [lock]. */
+        var acceptanceClaimedSessionId: Long = 0L
+    }
 
     private data class AcceptedSnapshot(
         val selectionId: Long,
@@ -525,16 +528,8 @@ class DeviceSelection internal constructor(
      * it lands in the session directory and is replayed right after the accepted
      * state is published, in the same turn.
      */
-    fun observeIdcInbound(observer: IdcInboundObserver): AutoCloseable {
-        val entry = ObserverEntry(IdcInboundFilter(), observer)
-        synchronized(lock) {
-            check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
-            idcObservers += entry
-        }
-        return AutoCloseable {
-            synchronized(lock) { idcObservers.remove(entry) }
-        }
-    }
+    fun observeIdcInbound(observer: IdcInboundObserver): AutoCloseable =
+        observeIdcInboundFiltered(IdcInboundFilter(), observer)
 
     /**
      * Subscribes to the inbound events matching [filter]. Registration and the
@@ -551,48 +546,54 @@ class DeviceSelection internal constructor(
         observer: IdcInboundObserver,
     ): AutoCloseable {
         val entry = ObserverEntry(filter, observer)
-        val control =
-            synchronized(lock) {
-                check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
-                lastControl
+        // Registration, the close check, the replay snapshot and the replay delivery
+        // are one step inside a single control turn. The control to replay through
+        // is read under the lock first (an accepted session implies an attempt
+        // already stored it); the turn then either runs inline when the caller
+        // already holds it (isInTurn) or is opened here. Holding the turn across
+        // snapshot and delivery means no live module event can take a turn in
+        // between and overtake the accepted directory replay. Registration and
+        // the snapshot stay atomic under the same lock the acceptance publisher
+        // flips isAcceptedPublished under, and the exactly-once claim in
+        // deliverAccepted makes the acceptance path and this replay path meet
+        // with neither a duplicate nor a miss, including a subscription made
+        // from inside an acceptance callback.
+        val control = synchronized(lock) { lastControl }
+        val isRegistered =
+            when {
+                control == null -> registerAndReplay(entry)
+                control.isInTurn -> registerAndReplay(entry)
+                else -> control.turn { registerAndReplay(entry) }
             }
-        if (control == null) {
-            synchronized(lock) {
-                check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
-                idcObservers += entry
-            }
-            return AutoCloseable {
-                synchronized(lock) { idcObservers.remove(entry) }
-            }
-        }
-        val registerAndReplay: () -> Unit = {
-            val snapshot =
-                synchronized(lock) {
-                    check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
-                    if (isClosed) {
-                        null
-                    } else {
-                        idcObservers += entry
-                        acceptedSnapshotLocked()
-                    }
-                }
-            if (snapshot != null) {
-                deliverAccepted(entry, snapshot)
-            }
-        }
-        try {
-            control.turn { registerAndReplay() }
-        } catch (error: IllegalStateException) {
-            // The real control loop rejects nested turns; the caller is already
-            // inside its turn, so registering and replaying inline keeps the
-            // same order without a second turn.
-            val isRegistered = synchronized(lock) { entry in idcObservers }
-            if (isRegistered) throw error
-            registerAndReplay()
-        }
+        if (!isRegistered) return AutoCloseable {}
         return AutoCloseable {
             synchronized(lock) { idcObservers.remove(entry) }
         }
+    }
+
+    /**
+     * Registers [entry], captures its accepted-directory snapshot and replays it.
+     * Must run inside a control turn (inline or freshly opened) whenever a session
+     * may be replayed; with no control ever stored no session can exist, the
+     * snapshot is always null, and only the registration itself takes effect.
+     * Returns false without registering when this owner is already closed.
+     */
+    private fun registerAndReplay(entry: ObserverEntry): Boolean {
+        var snapshot: AcceptedSnapshot? = null
+        var isRegistered = false
+        synchronized(lock) {
+            if (!isClosed) {
+                check(idcObservers.size < MAX_IDC_OBSERVERS) { "Too many IDC inbound observers" }
+                idcObservers += entry
+                isRegistered = true
+                snapshot =
+                    (idc.current as? Session.Idc)
+                        ?.takeIf { it.isAcceptedPublished }
+                        ?.let { acceptedSnapshotLocked() }
+            }
+        }
+        snapshot?.let { deliverAccepted(entry, it) }
+        return isRegistered
     }
 
     /** The live accepted IDC session and its online modules, or null outside one. Caller holds [lock]. */
@@ -619,6 +620,21 @@ class DeviceSelection internal constructor(
         entry: ObserverEntry,
         snapshot: AcceptedSnapshot,
     ) {
+        // Exactly-once per entry per session, claimed atomically: whichever path
+        // (acceptance publish or late replay) claims first delivers, the other
+        // stands down. A snapshot whose session is no longer the live accepted
+        // one is stale and dropped; its replacement session delivers afresh.
+        val shouldDeliver =
+            synchronized(lock) {
+                val isCurrent =
+                    !isClosed &&
+                        entry in idcObservers &&
+                        entry.acceptanceClaimedSessionId != snapshot.idcSessionId &&
+                        acceptedSnapshotLocked()?.idcSessionId == snapshot.idcSessionId
+                if (isCurrent) entry.acceptanceClaimedSessionId = snapshot.idcSessionId
+                isCurrent
+            }
+        if (!shouldDeliver) return
         entry.observer.onEvent(
             IdcInboundEvent.SessionAccepted(snapshot.selectionId, snapshot.idcSessionId),
         )

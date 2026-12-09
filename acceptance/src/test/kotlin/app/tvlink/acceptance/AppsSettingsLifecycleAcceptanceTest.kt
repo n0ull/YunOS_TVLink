@@ -13,6 +13,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
@@ -76,7 +77,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 val host = connect(app, env, ib = false) { modules += appStoreModule }
                 app.openMore(MorePage.APPS)
 
-                app.apps(Open("a.pkg"))
+                app.apps(Open("a.pkg", app.state.value.idc.selectionId))
                 advance(100)
 
                 assertTrue(host.received.none { it is TvMessage.AppsFrame && it.type == 14 })
@@ -95,7 +96,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                     app.state.value.apps.apps
                         .isNotEmpty()
                 }
-                app.apps(AskUninstall("a.pkg"))
+                app.apps(AskUninstall("a.pkg", app.state.value.idc.selectionId))
                 advance(10)
                 val confirmation = assertNotNull(app.state.value.apps.confirmation)
                 assertTrue(confirmation.remainingMillis > 0)
@@ -118,7 +119,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 app.openMore(MorePage.APPS)
                 app.openInstallDialog()
 
-                app.submitInstall("", "not-a-url")
+                app.submitInstall("", "not-a-url", app.state.value.idc.selectionId)
                 advance(100)
 
                 assertTrue(app.state.value.apps.installDialogOpen)
@@ -138,7 +139,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
                 app.openInstallDialog()
 
-                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk")
+                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk", app.state.value.idc.selectionId)
                 advance(1_000)
 
                 val install =
@@ -161,7 +162,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                         .isNotEmpty() &&
                         app.state.value.apps.readiness == AppsReadiness.READY
                 }
-                app.apps(AskUninstall("a.pkg"))
+                app.apps(AskUninstall("a.pkg", app.state.value.idc.selectionId))
                 advance(10)
                 val confirmation = assertNotNull(app.state.value.apps.confirmation)
 
@@ -188,7 +189,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
 
                 app.openInstallDialog()
-                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk")
+                app.submitInstall("a.pkg", "http://192.168.1.10/a.apk", app.state.value.idc.selectionId)
                 advance(1_000)
                 val installed =
                     app.state.value.apps.operations.filter {
@@ -224,6 +225,38 @@ class AppsSettingsLifecycleAcceptanceTest {
                 assertTrue(
                     app.state.value.apps.apps
                         .none { it.packageName == "stale.pkg" },
+                )
+            }
+        }
+
+    /** C6 单次公开快照：接纳回合只发布一致快照（无撕裂），Apps 不闪 READY。 */
+    @Test
+    fun `S12 acceptance publishes one consistent snapshot without a ready flash`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val recorded = mutableListOf<AppSnapshot>()
+                val job = backgroundScope.launch { app.state.collect { recorded += it } }
+                val host = connect(app, env, ib = false) { modules += appStoreModule }
+                host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
+                app.openMore(MorePage.APPS)
+                awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
+                advance(200)
+                job.cancel()
+                runCurrent()
+
+                assertTrue(
+                    recorded.none { snapshot ->
+                        snapshot.idc.phase == ChannelPhase.CONNECTED &&
+                            snapshot.apps.readiness == AppsReadiness.WAITING_FOR_MODULE
+                    },
+                    "torn acceptance snapshot must never be published",
+                )
+                val readinessSequence = recorded.map { snapshot -> snapshot.apps.readiness }
+                val firstLoading = readinessSequence.indexOf(AppsReadiness.LOADING)
+                val firstReady = readinessSequence.indexOf(AppsReadiness.READY)
+                assertTrue(
+                    firstLoading >= 0 && (firstReady < 0 || firstLoading < firstReady),
+                    "READY must not precede the first LOADING: $readinessSequence",
                 )
             }
         }

@@ -25,6 +25,7 @@ import kotlinx.coroutines.test.runTest
  * S6 Wi-Fi 变化见 [WifiAcceptanceTest]。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
+@Suppress("LargeClass") // 连接场景全集共用同一回环夹具，按场景分节而非拆类。
 class ConnectionAcceptanceTest {
     // ------------------------------------------------------------------ S1
 
@@ -379,6 +380,86 @@ class ConnectionAcceptanceTest {
                     app.state.value.notices
                         .any { it.text.contains("设备已切换") },
                 )
+            }
+        }
+
+    /** C9 设备页：双通道首连均失败时留在设备页，并按原 selectionId 单通道重试；旧 id 被拒。 */
+    @Test
+    fun `S4 dual first-connect failure stays on the device page and retries one channel`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = env.lan.addHost("192.168.1.20", "TV")
+                host.idcAvailable = false
+                host.ibAvailable = false
+                app.start()
+                app.connect("192.168.1.20")
+                awaitCondition {
+                    app.state.value.idc.phase == ChannelPhase.UNAVAILABLE &&
+                        app.state.value.ib.phase == ChannelPhase.UNAVAILABLE
+                }
+                assertEquals(DevicePicker, app.state.value.screen)
+                assertEquals(ChannelFailure.FIRST_CONNECT_FAILED, app.state.value.idc.failure)
+                assertEquals(ChannelFailure.FIRST_CONNECT_FAILED, app.state.value.ib.failure)
+                val selectionId = app.state.value.idc.selectionId
+                assertEquals(selectionId, app.state.value.ib.selectionId)
+                assertTrue(selectionId != 0L)
+
+                app.retry(Channel.IDC, selectionId + 99)
+                assertTrue(
+                    app.state.value.notices
+                        .any { it.text.contains("设备已切换") },
+                )
+
+                host.ibAvailable = true
+                app.retry(Channel.IB, selectionId)
+                awaitCondition { app.state.value.ib.phase == ChannelPhase.CONNECTED }
+                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+            }
+        }
+
+    /** C9 手动 IP：选台前先停止正在进行的发现搜索（与点击候选一致）。 */
+    @Test
+    fun `S2 a manual IP connection stops an ongoing search`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                env.lan.addHost("192.168.1.20", "TV")
+                app.start()
+                app.searchDevices()
+                assertTrue(app.state.value.searching)
+
+                app.connect("192.168.1.20")
+                assertFalse(app.state.value.searching)
+            }
+        }
+
+    /** C9 IB-only：遥控按键仍经 IB 送达，IDC 依赖在产品层报告不可用且无投屏会话。 */
+    @Test
+    fun `S4 IB-only remote sends keys while IDC pages report unavailable`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, idc = false)
+                awaitCondition { app.state.value.idc.phase == ChannelPhase.UNAVAILABLE }
+                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+
+                app.keyDown(RemoteKey.UP)
+                app.keyUp(RemoteKey.UP)
+                advance(100)
+                val keys = host.received.filterIsInstance<TvMessage.Key>()
+                assertEquals(
+                    listOf(
+                        TvMessage.Key(Channel.IB, 103, true),
+                        TvMessage.Key(Channel.IB, 103, false),
+                    ),
+                    keys,
+                )
+
+                app.queryProperty("ro.product.model")
+                advance(10)
+                assertTrue(
+                    app.state.value.notices
+                        .any { it.text.contains("电视控制通道不可用") },
+                )
+                assertNull(app.state.value.cast.title)
             }
         }
 

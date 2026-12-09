@@ -4,6 +4,7 @@ import app.tvlink.link.ControlAccess
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
+import app.tvlink.link.IdcInboundFilter
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.IdcModuleRef
 import app.tvlink.link.ModuleKey
@@ -134,10 +135,11 @@ class AsrSysPropServiceTest {
                 override fun <T> turn(block: () -> T): T = block()
             }
 
-        private val observeInbound: (IdcInboundObserver) -> AutoCloseable = { observer ->
-            observers += observer
-            AutoCloseable { observers.remove(observer) }
-        }
+        private val observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable =
+            { _, observer ->
+                observers += observer
+                AutoCloseable { observers.remove(observer) }
+            }
 
         val asr =
             AsrTextService(
@@ -145,7 +147,7 @@ class AsrSysPropServiceTest {
                 clock = TestClock(scope),
                 control = immediateControl,
                 requireTurn = {},
-                observeInbound = observeInbound,
+                observeInboundFiltered = observeInboundFiltered,
                 writeModule = moduleWriter::write,
                 notify = { notices += it },
             )
@@ -155,7 +157,7 @@ class AsrSysPropServiceTest {
                 clock = TestClock(scope),
                 control = immediateControl,
                 requireTurn = {},
-                observeInbound = observeInbound,
+                observeInboundFiltered = observeInboundFiltered,
                 writeFrame = commandWriter::write,
                 notify = { notices += it },
             )

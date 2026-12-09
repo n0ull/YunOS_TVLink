@@ -171,7 +171,7 @@ class ScreenshotServiceTest {
                 clock = clock,
                 control = control,
                 requireTurn = {},
-                observeInbound = { observer ->
+                observeInboundFiltered = { _, observer ->
                     observers += observer
                     AutoCloseable { observers.remove(observer) }
                 },
@@ -966,6 +966,179 @@ class ScreenshotServiceTest {
                     .contentEquals(byteArrayOf(1)),
             )
             assertEquals(listOf("截图已保存"), fixture.notices)
+        }
+
+    @Test
+    fun pinKeepsPresentedFrameSaveableWhenBudgetFills() =
+        runTest {
+            val fixture = Fixture(this, imageBudgetBytes = 8)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1, 1, 1, 1))
+            val firstId = assertNotNull(fixture.service.view.latestId)
+            val pin = assertNotNull(fixture.service.pin(firstId))
+            assertNull(fixture.service.pin(999L))
+
+            // A pin holds no read slot: readers still fit beside it.
+            assertNotNull(fixture.service.acquire(firstId))?.close()
+            runCurrent()
+
+            fixture.captureOne(this, byteArrayOf(2, 2, 2, 2))
+            val secondId = assertNotNull(fixture.service.view.latestId)
+            assertEquals(firstId, fixture.service.view.displayedId)
+
+            // Both frames are protected and the budget is full: a third capture is
+            // refused over budget instead of evicting the pinned presented frame.
+            fixture.captureOne(this, byteArrayOf(3, 3, 3, 3))
+            assertTrue(
+                fixture.notices.contains("图片资源暂不可用，请稍后重试"),
+                fixture.notices.toString(),
+            )
+
+            fixture.service.save(firstId)
+            runCurrent()
+            assertTrue(
+                fixture.images.saved
+                    .single()
+                    .contentEquals(byteArrayOf(1, 1, 1, 1)),
+            )
+
+            pin.close()
+            runCurrent()
+            assertEquals(secondId, fixture.service.view.displayedId)
+        }
+
+    @Test
+    fun previewLeaseReleaseDoesNotAdvanceDisplayedWhilePinHeld() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1))
+            val firstId = assertNotNull(fixture.service.view.latestId)
+            val lease = assertNotNull(fixture.service.acquire(firstId))
+            val pin = assertNotNull(fixture.service.pin(firstId))
+
+            fixture.captureOne(this, byteArrayOf(2))
+            val secondId = assertNotNull(fixture.service.view.latestId)
+            assertEquals(firstId, fixture.service.view.displayedId)
+
+            // Releasing the decode lease must respect the still-held presented
+            // pin: displayedId stays on the pinned frame, exactly as a pin
+            // release would leave it, instead of jumping to the latest frame.
+            lease.close()
+            runCurrent()
+            assertEquals(firstId, fixture.service.view.displayedId)
+
+            pin.close()
+            runCurrent()
+            assertEquals(secondId, fixture.service.view.displayedId)
+        }
+
+    @Test
+    fun closeCountsEachHeldLeaseAndPinOnce() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1))
+            val imageId = assertNotNull(fixture.service.view.latestId)
+            val lease = assertNotNull(fixture.service.acquire(imageId))
+            val pin = assertNotNull(fixture.service.pin(imageId))
+
+            fixture.service.beginClose(deadlineMillis = fixture.clock.nowMillis() + 5_000)
+            advanceTimeBy(5_000)
+            runCurrent()
+
+            val report = assertNotNull(fixture.service.closeResult())
+            assertEquals(false, report.closed)
+            assertEquals(2, report.unsettled, "one lease plus one pin, each counted once")
+
+            lease.close()
+            pin.close()
+            runCurrent()
+            assertEquals(report, fixture.service.closeResult())
+        }
+
+    @Test
+    fun activeGroupsTrackTwoConcurrentGroups() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.writer.autoOutcome = null
+            fixture.connected()
+
+            fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(1, fixture.service.view.activeGroups)
+
+            fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(2, fixture.service.view.activeGroups)
+
+            fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(2, fixture.service.view.activeGroups)
+            assertEquals(listOf("截取正忙，请稍后重试"), fixture.notices)
+        }
+
+    @Test
+    fun presentedFrameStaysSaveableWhileNextDecodeIsBlocked() =
+        runTest {
+            val fixture = Fixture(this, imageBudgetBytes = 8, realTime = true)
+            try {
+                fixture.connected()
+                val firstBytes = byteArrayOf(1, 1, 1, 1)
+                fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                awaitRealCondition { fixture.writer.bodies.size == 1 }
+                fixture.emitResponse(wireId = 1, jpeg = firstBytes)
+                awaitRealCondition { fixture.service.view.latestId == 1L }
+                val firstId = assertNotNull(fixture.service.view.latestId)
+                val pin = assertNotNull(fixture.service.pin(firstId))
+
+                // The next frame's decode blocks, holding the rest of the budget.
+                val gatedBytes = byteArrayOf(2, 2, 2, 2)
+                fixture.images.gateBytes = gatedBytes
+                fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+                awaitRealCondition { fixture.writer.bodies.size == 2 }
+                fixture.emitResponse(wireId = 2, jpeg = gatedBytes)
+
+                // The frame still on screen saves its exact bytes mid-decode.
+                fixture.service.save(firstId)
+                awaitRealCondition { fixture.images.saved.size == 1 }
+                assertTrue(
+                    fixture.images.saved
+                        .single()
+                        .contentEquals(firstBytes),
+                )
+
+                fixture.images.gate.countDown()
+                awaitRealCondition { fixture.service.view.latestId == 2L }
+                assertEquals(firstId, fixture.service.view.displayedId)
+
+                pin.close()
+                awaitRealCondition { fixture.service.view.displayedId == 2L }
+            } finally {
+                fixture.images.gate.countDown()
+                fixture.shutdown()
+            }
+        }
+
+    @Test
+    fun activeGroupsReportsTwoParallelGroups() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.writer.autoOutcome = null
+            fixture.connected()
+
+            fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(1, fixture.service.view.activeGroups)
+
+            fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(2, fixture.service.view.activeGroups)
+
+            fixture.service.capture(burst = false, selectionId = SELECTION_ID)
+            runCurrent()
+            assertEquals(listOf("截取正忙，请稍后重试"), fixture.notices)
+            assertEquals(2, fixture.service.view.activeGroups)
         }
 
     private companion object {

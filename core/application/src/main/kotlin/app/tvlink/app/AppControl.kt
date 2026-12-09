@@ -46,7 +46,7 @@ internal class AppControl(
             clock = services.clock,
             control = controlLoop,
             requireTurn = { controlLoop.requireTurn() },
-            observeInbound = selection::observeIdcInbound,
+            observeInboundFiltered = selection::observeIdcInboundFiltered,
             writeModule = { module, payload -> selection.writeIdcModule(module, payload) },
             notify = { text -> addNotice(text) },
         )
@@ -56,7 +56,7 @@ internal class AppControl(
             clock = services.clock,
             control = controlLoop,
             requireTurn = { controlLoop.requireTurn() },
-            observeInbound = selection::observeIdcInbound,
+            observeInboundFiltered = selection::observeIdcInboundFiltered,
             writeFrame = { selectionId, idcSessionId, packetId, body ->
                 selection.writeIdcFrame(selectionId, idcSessionId, packetId, body)
             },
@@ -69,7 +69,7 @@ internal class AppControl(
             clock = services.clock,
             control = controlLoop,
             requireTurn = { controlLoop.requireTurn() },
-            observeInbound = selection::observeIdcInbound,
+            observeInboundFiltered = selection::observeIdcInboundFiltered,
             writeFrame = { selectionId, idcSessionId, packetId, body ->
                 selection.writeIdcFrame(selectionId, idcSessionId, packetId, body)
             },
@@ -133,6 +133,10 @@ internal class AppControl(
         MutableStateFlow(AppSnapshot(settings = SettingsView(appVersion = services.appVersion)))
     override val state: StateFlow<AppSnapshot> = mutableState
 
+    init {
+        controlLoop.setOnTurnEnd { flushDeferredSnapshot() }
+    }
+
     private var isStarted = false
     private var isClosed = false
 
@@ -142,6 +146,15 @@ internal class AppControl(
      * stay silent so no observer can read a half-merged snapshot in this turn.
      */
     private var snapshotBatchDepth = 0
+
+    /**
+     * A merged IDC-acceptance snapshot held until the end of its control turn: the
+     * same turn still delivers SessionAccepted plus the initial module directory,
+     * whose owner updates fold into this snapshot, so observers see exactly one
+     * consistent publication for the acceptance instead of a torn pair.
+     */
+    private var deferredSnapshot: AppSnapshot? = null
+    private var lastAcceptedIdcSessionId = 0L
     private var canRestoreOnStartup = true
     private var closeDeferred: CompletableDeferred<CloseReport>? = null
     private val mdnsNoticedScanIds = mutableSetOf<Long>()
@@ -216,7 +229,9 @@ internal class AppControl(
                 mutableState.value = mutableState.value.copy(manualInputError = "地址格式不正确，请输入 IP 地址")
                 return@turn
             }
-            mutableState.value = mutableState.value.copy(manualInputError = null)
+            // Same stop-search step as tapping a candidate card, before selecting.
+            discovery.stop()
+            mutableState.value = mutableState.value.copy(manualInputError = null, searching = false)
             selectTarget(DeviceSelection.Target(ip = ip, name = ip))
         }
     }
@@ -325,6 +340,16 @@ internal class AppControl(
         } finally {
             snapshotBatchDepth--
         }
+        val pendingScreen = deferredSnapshot
+        if (pendingScreen != null) {
+            deferredSnapshot =
+                pendingScreen.copy(
+                    screen = nextScreen,
+                    apps = apps.view,
+                    notices = noticeQueue.snapshot(),
+                )
+            return
+        }
         mutableState.value =
             mutableState.value.copy(
                 screen = nextScreen,
@@ -378,6 +403,11 @@ internal class AppControl(
         controlLoop.requireTurn()
         if (snapshotBatchDepth > 0) return
         val remoteView = buildRemoteView()
+        val pendingRemote = deferredSnapshot
+        if (pendingRemote != null) {
+            if (pendingRemote.remote != remoteView) deferredSnapshot = pendingRemote.copy(remote = remoteView)
+            return
+        }
         if (mutableState.value.remote != remoteView) {
             mutableState.value = mutableState.value.copy(remote = remoteView)
         }
@@ -392,9 +422,6 @@ internal class AppControl(
             modeEpoch = remote.modeEpoch,
         )
 
-    /** The caller's captured epoch, or Remote's current one when the caller passed the default. */
-    private fun resolveModeEpoch(modeEpoch: Long): Long = if (modeEpoch == -1L) remote.modeEpoch else modeEpoch
-
     override fun touchpadMove(
         dx: Int,
         dy: Int,
@@ -402,14 +429,14 @@ internal class AppControl(
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.touchpadMove(dx, dy, mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
+            remote.touchpadMove(dx, dy, mutableState.value.idc.selectionId, modeEpoch)
         }
     }
 
     override fun touchpadClick(modeEpoch: Long) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.touchpadClick(mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
+            remote.touchpadClick(mutableState.value.idc.selectionId, modeEpoch)
         }
     }
 
@@ -420,7 +447,7 @@ internal class AppControl(
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.joystick(axes, release, mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
+            remote.joystick(axes, release, mutableState.value.idc.selectionId, modeEpoch)
         }
     }
 
@@ -431,14 +458,14 @@ internal class AppControl(
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.wheelMove(dx, dy, mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
+            remote.wheelMove(dx, dy, mutableState.value.idc.selectionId, modeEpoch)
         }
     }
 
     override fun wheelClick(modeEpoch: Long) {
         controlLoop.turn {
             if (isClosed) return@turn
-            remote.wheelClick(mutableState.value.idc.selectionId, resolveModeEpoch(modeEpoch))
+            remote.wheelClick(mutableState.value.idc.selectionId, modeEpoch)
         }
     }
 
@@ -498,6 +525,23 @@ internal class AppControl(
         controlLoop.requireTurn()
         if (snapshotBatchDepth > 0) return
         val castView = castFeature.view
+        val pendingCast = deferredSnapshot
+        if (pendingCast != null) {
+            if (pendingCast.cast != castView || pendingCast.settings.mediaServerUrl != castView.mediaServerUrl ||
+                pendingCast.settings.serverInfo != castView.serverInfo
+            ) {
+                deferredSnapshot =
+                    pendingCast.copy(
+                        cast = castView,
+                        settings =
+                            pendingCast.settings.copy(
+                                mediaServerUrl = castView.mediaServerUrl,
+                                serverInfo = castView.serverInfo,
+                            ),
+                    )
+            }
+            return
+        }
         val current = mutableState.value
         if (current.cast != castView || current.settings.mediaServerUrl != castView.mediaServerUrl ||
             current.settings.serverInfo != castView.serverInfo
@@ -542,11 +586,25 @@ internal class AppControl(
             if (isClosed) null else screenshot.acquire(imageId)
         }
 
+    override fun pinScreenshot(imageId: Long): ScreenshotPinLease? =
+        controlLoop.turn {
+            if (isClosed) null else screenshot.pin(imageId)
+        }
+
     /** Publishes Screenshot-owned capture state; runs only in the turn. */
     private fun syncScreenshotView() {
         controlLoop.requireTurn()
         if (snapshotBatchDepth > 0) return
         val screenshotView = screenshot.view
+        val pendingShot = deferredSnapshot
+        if (pendingShot != null) {
+            if (pendingShot.screenshot !=
+                screenshotView
+            ) {
+                deferredSnapshot = pendingShot.copy(screenshot = screenshotView)
+            }
+            return
+        }
         if (mutableState.value.screenshot != screenshotView) {
             mutableState.value = mutableState.value.copy(screenshot = screenshotView)
         }
@@ -555,7 +613,7 @@ internal class AppControl(
     override fun apps(action: AppsAction) {
         controlLoop.turn {
             if (isClosed) return@turn
-            apps.action(action, mutableState.value.idc.selectionId)
+            apps.action(action)
             syncAppsView()
         }
     }
@@ -571,10 +629,11 @@ internal class AppControl(
     override fun submitInstall(
         packageName: String,
         url: String,
+        selectionId: Long,
     ) {
         controlLoop.turn {
             if (isClosed) return@turn
-            apps.submitInstall(packageName, url, mutableState.value.idc.selectionId)
+            apps.submitInstall(packageName, url, selectionId)
             syncAppsView()
         }
     }
@@ -592,6 +651,11 @@ internal class AppControl(
         controlLoop.requireTurn()
         if (snapshotBatchDepth > 0) return
         val appsView = apps.view
+        val pendingApps = deferredSnapshot
+        if (pendingApps != null) {
+            if (pendingApps.apps != appsView) deferredSnapshot = pendingApps.copy(apps = appsView)
+            return
+        }
         if (mutableState.value.apps != appsView) {
             mutableState.value = mutableState.value.copy(apps = appsView)
         }
@@ -613,6 +677,14 @@ internal class AppControl(
         controlLoop.requireTurn()
         if (snapshotBatchDepth > 0) return
         val propertyView = buildPropertyView()
+        val pendingProperty = deferredSnapshot
+        if (pendingProperty != null) {
+            if (pendingProperty.propertyView != propertyView) {
+                deferredSnapshot =
+                    pendingProperty.copy(property = propertyView.result, propertyView = propertyView)
+            }
+            return
+        }
         if (mutableState.value.propertyView != propertyView) {
             mutableState.value = mutableState.value.copy(property = propertyView.result, propertyView = propertyView)
         }
@@ -725,6 +797,7 @@ internal class AppControl(
 
     private fun applyDisconnected(settled: DeviceSelection.State) {
         controlLoop.requireTurn()
+        lastAcceptedIdcSessionId = 0L
         val merged = mergedSelectionSnapshot(settled, screenOverride = Screen.DevicePicker)
         mutableState.value =
             merged.copy(
@@ -779,7 +852,36 @@ internal class AppControl(
     private fun applySelection(settled: DeviceSelection.State) {
         controlLoop.requireTurn()
         if (isClosed) return
-        mutableState.value = mergedSelectionSnapshot(settled)
+        val merged = mergedSelectionSnapshot(settled)
+        val isIdcAcceptance =
+            settled.phase == LanePhase.CONNECTED &&
+                settled.idcSessionId != 0L &&
+                settled.idcSessionId != lastAcceptedIdcSessionId
+        if (settled.phase == LanePhase.CONNECTED && settled.idcSessionId != 0L) {
+            lastAcceptedIdcSessionId = settled.idcSessionId
+        }
+        if (isIdcAcceptance) {
+            // DeviceSelection delivers SessionAccepted + the initial directory in
+            // this same turn, right after this callback. Holding the merged
+            // snapshot until turn end folds those owner updates into one
+            // publication; sync callbacks below redirect into it meanwhile.
+            deferredSnapshot = merged
+        } else {
+            mutableState.value = merged
+        }
+    }
+
+    /**
+     * Publishes the held acceptance snapshot; runs at the end of its turn, inside it.
+     * [ControlLoop.turn] invokes it from finally, so a turn whose block threw still
+     * settles (publishes and clears) its own held snapshot here: a stale snapshot
+     * can never survive into a later turn and overwrite that turn's direct publish.
+     * Clearing before publishing keeps a re-entrant flush from republishing it.
+     */
+    private fun flushDeferredSnapshot() {
+        val pending = deferredSnapshot ?: return
+        deferredSnapshot = null
+        mutableState.value = pending
     }
 
     /**
@@ -965,6 +1067,11 @@ internal class AppControl(
         controlLoop.requireTurn()
         noticeQueue.push(text, severity)
         if (snapshotBatchDepth > 0) return
+        val pendingNotice = deferredSnapshot
+        if (pendingNotice != null) {
+            deferredSnapshot = pendingNotice.copy(notices = noticeQueue.snapshot())
+            return
+        }
         mutableState.value = mutableState.value.copy(notices = noticeQueue.snapshot())
     }
 

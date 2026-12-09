@@ -136,6 +136,8 @@ sealed interface IdcInboundEvent {
 data class IdcInboundFilter(
     val moduleKey: ModuleKey? = null,
     val packetId: Int? = null,
+    /** Additional module keys accepted beside [moduleKey] (e.g. a bare-name alias). */
+    val moduleKeys: Set<ModuleKey> = emptySet(),
 ) {
     fun matches(event: IdcInboundEvent): Boolean =
         when (event) {
@@ -153,8 +155,12 @@ data class IdcInboundFilter(
     }
 
     private fun matchesModule(eventModuleKey: ModuleKey): Boolean {
-        val wantsModuleEvents = moduleKey != null || packetId == null
-        val isModuleKeyMatch = moduleKey == null || moduleKey == eventModuleKey
+        val hasModuleFilter = moduleKey != null || moduleKeys.isNotEmpty()
+        val wantsModuleEvents = hasModuleFilter || packetId == null
+        val hasNoModuleFilter = moduleKey == null && moduleKeys.isEmpty()
+        val matchesSingleKey = moduleKey == eventModuleKey
+        val matchesExtraKey = eventModuleKey in moduleKeys
+        val isModuleKeyMatch = hasNoModuleFilter || matchesSingleKey || matchesExtraKey
         return wantsModuleEvents && isModuleKeyMatch
     }
 }

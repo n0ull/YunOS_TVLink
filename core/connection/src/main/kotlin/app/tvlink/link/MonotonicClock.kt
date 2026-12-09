@@ -36,4 +36,12 @@ data class CloseReport(
  */
 interface ControlAccess {
     fun <T> turn(block: () -> T): T
+
+    /**
+     * True while the calling thread already holds this loop's turn. Subscription
+     * contracts use it to deliver a replay inline instead of asking for a nested
+     * turn (which the real loop rejects), without guessing from exceptions.
+     */
+    val isInTurn: Boolean
+        get() = false
 }

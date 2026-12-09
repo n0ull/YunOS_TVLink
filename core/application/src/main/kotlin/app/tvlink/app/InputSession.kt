@@ -298,12 +298,16 @@ internal class InputSession(
         }
     }
 
-    /** Awaits one batch, revoking it on timeout; release stays with the caller exactly once. */
+    /**
+     * Awaits one batch, revoking it on timeout and then awaiting the real settlement:
+     * a batch already in its native write may still land, and only its true outcome
+     * may advance the axes/throttle state. Release stays with the caller exactly once.
+     */
     private suspend fun awaitOutcome(handle: IbBatchHandle): IbTransport.WriteResult =
         try {
             withTimeoutOrNull(WRITE_TIMEOUT_MILLIS) { handle.result.await() } ?: run {
                 handle.revoke()
-                unusableOutcome()
+                handle.result.await()
             }
         } catch (error: CancellationException) {
             handle.revoke()

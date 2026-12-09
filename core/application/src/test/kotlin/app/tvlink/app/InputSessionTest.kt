@@ -463,6 +463,35 @@ class InputSessionTest {
             assertEquals(listOf(InputSettlement(InputEnd.REVOKED, null, false)), settlements)
         }
 
+    @Test
+    fun writeTimeoutWaitsForTheRealSettlement() =
+        runTest {
+            val writer = FakeWriter()
+            val settlements = mutableListOf<InputSettlement>()
+            val session = newSession(writer, settlements)
+
+            session.submit(ContinuousSample.Pointer(1, 1))
+            advanceTimeBy(3_000)
+            runCurrent()
+            // Timeout revoked the wait but fabricated no certain outcome: the
+            // stream is still pending its real settlement.
+            assertTrue(writer.handles[0].revoked)
+            assertTrue(settlements.isEmpty())
+
+            writer.handles[0].completeWritten(atMillis = 3_000)
+            runCurrent()
+            assertTrue(settlements.isEmpty())
+
+            // Throttling anchors at the real completion time, not the timeout.
+            session.submit(ContinuousSample.Pointer(2, 2))
+            advanceTimeBy(39)
+            runCurrent()
+            assertEquals(1, writer.batches.size)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(listOf("[2,0,1,1,0]", "[2,0,2,2,0]"), writer.bodies())
+        }
+
     private companion object {
         const val SELECTION_ID = 11L
         const val SESSION_ID = 7L

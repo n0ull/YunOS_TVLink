@@ -201,7 +201,11 @@ private fun ConnectedScreen(
                     }
                 }
             }
-            SystemPropertyCard(app = app, propertyView = snapshot.propertyView)
+            SystemPropertyCard(
+                app = app,
+                propertyView = snapshot.propertyView,
+                idcAvailable = snapshot.idc.phase == ChannelPhase.CONNECTED,
+            )
         }
         when {
             mainScreen.more == MorePage.SCREENSHOT -> {
@@ -209,11 +213,21 @@ private fun ConnectedScreen(
             }
 
             mainScreen.more == MorePage.APPS -> {
-                AppsPanel(app = app, apps = snapshot.apps, deviceName = settings.deviceName)
+                AppsPanel(
+                    app = app,
+                    apps = snapshot.apps,
+                    deviceName = settings.deviceName,
+                    selectionId = snapshot.idc.selectionId,
+                )
             }
 
             mainScreen.tab == Tab.CAST && mainScreen.more == null -> {
-                CastHostPanel(app = app, cast = snapshot.cast, picker = castPicker)
+                CastHostPanel(
+                    app = app,
+                    cast = snapshot.cast,
+                    picker = castPicker,
+                    idcAvailable = snapshot.idc.phase == ChannelPhase.CONNECTED,
+                )
             }
 
             mainScreen.tab == Tab.REMOTE && mainScreen.more == null -> {
@@ -647,8 +661,6 @@ private fun StickArea(
     // is never sent under the old epoch.
     var offset by remember(label, modeEpoch) { mutableStateOf(Offset.Zero) }
     val currentOffset by rememberUpdatedState(offset)
-    val currentOnValue by rememberUpdatedState(onValue)
-    val currentOnRelease by rememberUpdatedState(onRelease)
     BoxWithConstraints(modifier = Modifier.size(150.dp)) {
         val radiusPx = with(LocalDensity.current) { maxWidth.toPx() } / 2f
         Box(
@@ -657,21 +669,31 @@ private fun StickArea(
                     .fillMaxSize()
                     .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
                     .pointerInput(label, radiusPx, modeEpoch) {
+                        // Lock this gesture's release action and epoch at drag
+                        // start: cancelling after a recomposition under a new
+                        // epoch must release the gesture that actually started,
+                        // never the newest composition's callback via updated state.
+                        var gestureOnValue = onValue
+                        var gestureOnRelease = onRelease
                         detectDragGestures(
+                            onDragStart = {
+                                gestureOnValue = onValue
+                                gestureOnRelease = onRelease
+                            },
                             onDragEnd = {
                                 offset = Offset.Zero
-                                currentOnRelease()
+                                gestureOnRelease()
                             },
                             onDragCancel = {
                                 offset = Offset.Zero
-                                currentOnRelease()
+                                gestureOnRelease()
                             },
                         ) { change, dragAmount ->
                             change.consume()
                             val candidate = currentOffset + dragAmount
                             val clamped = clampToRadius(candidate, radiusPx)
                             offset = clamped
-                            currentOnValue(
+                            gestureOnValue(
                                 (clamped.x / radiusPx).coerceIn(-1f, 1f),
                                 (clamped.y / radiusPx).coerceIn(-1f, 1f),
                             )
@@ -823,12 +845,16 @@ private fun TextCommandDialog(
 private fun SystemPropertyCard(
     app: TvLinkApp,
     propertyView: PropertyView,
+    idcAvailable: Boolean,
 ) {
     var key by remember { mutableStateOf("") }
     val property = propertyView.result
     Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text("系统属性")
+            if (!idcAvailable) {
+                Text("电视控制通道不可用", modifier = Modifier.padding(top = 4.dp))
+            }
             Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
                 OutlinedTextField(
                     value = key,
@@ -836,10 +862,11 @@ private fun SystemPropertyCard(
                     label = { Text("属性键，如 ro.product.model") },
                     singleLine = true,
                     isError = propertyView.errorText != null,
+                    enabled = idcAvailable,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Button(onClick = { app.queryProperty(key) }) {
+                Button(onClick = { app.queryProperty(key) }, enabled = idcAvailable) {
                     Text("查询")
                 }
             }

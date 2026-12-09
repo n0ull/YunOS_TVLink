@@ -154,6 +154,19 @@ interface ScreenshotImageLease : AutoCloseable {
 }
 
 /**
+ * A lightweight retention pin on one retained screenshot: while held, the frame cannot be
+ * evicted from the image budget. Unlike [ScreenshotImageLease] a pin copies no bytes and
+ * occupies no read slot, so a presented preview frame can stay pinned while the next frame
+ * decodes and a save still fits the two-reader bound. Closing is idempotent and settles
+ * exactly once in the service's control turn.
+ */
+interface ScreenshotPinLease : AutoCloseable {
+    val imageId: Long
+
+    override fun close()
+}
+
+/**
  * One picked medium as a segmented, closeable byte stream. [read] copies into the caller's
  * buffer at [offset] and returns the count, or -1 at end of stream. Implementations block;
  * callers run them off the main thread. Pure Kotlin so the contract stays portable.
@@ -378,6 +391,9 @@ enum class AppsStage {
     NOT_WRITTEN,
     UNCONFIRMED,
     CANCELLED,
+
+    /** Wire status 22: the package is installed no longer (already uninstalled). */
+    UNINSTALLED,
 }
 
 enum class AppsOperationKind { OPEN, INSTALL, UNINSTALL }
@@ -478,6 +494,8 @@ data class ScreenshotView(
     val planned: Int = 0,
     val received: Int = 0,
     val running: Boolean = false,
+    /** Unfinished capture groups (including still-decoding retired ones); the service allows two. */
+    val activeGroups: Int = 0,
     val endReason: String? = null,
 )
 
@@ -506,6 +524,12 @@ data class AppsView(
     val confirmation: UninstallConfirmation? = null,
     val installDialogOpen: Boolean = false,
     val installError: String? = null,
+    /**
+     * The last system-info request certainly failed or timed out, so the page is in a
+     * recoverable waiting state: Refresh must stay enabled to retry it instead of
+     * stranding the user on a disabled button.
+     */
+    val canRetrySystemInfo: Boolean = false,
 )
 
 sealed interface PropertyResult {
@@ -574,14 +598,19 @@ data class AppSnapshot(
 )
 
 sealed interface AppsAction {
-    data object Refresh : AppsAction
+    /** List actions carry the selection the caller saw; a stale id is rejected by the owner. */
+    data class Refresh(
+        val selectionId: Long,
+    ) : AppsAction
 
     data class Open(
         val packageName: String,
+        val selectionId: Long,
     ) : AppsAction
 
     data class AskUninstall(
         val packageName: String,
+        val selectionId: Long,
     ) : AppsAction
 
     data class ConfirmUninstall(
@@ -644,31 +673,31 @@ interface TvLinkApp {
 
     /**
      * Continuous-input actions carry the [RemoteView.modeEpoch] the gesture was captured
-     * under. The default (-1) means "the epoch current when the action executes" for
-     * callers that do not bind a gesture (existing call sites and acceptance); the Host
-     * always passes its captured epoch so a stale drag, sample or release is dropped.
+     * under; there is no default epoch. A sample, click or release whose epoch is not the
+     * current one is dropped instead of landing on a new mode or session, so every caller
+     * must bind the epoch it captured when the gesture started.
      */
     fun touchpadMove(
         dx: Int,
         dy: Int,
-        modeEpoch: Long = -1L,
+        modeEpoch: Long,
     )
 
-    fun touchpadClick(modeEpoch: Long = -1L)
+    fun touchpadClick(modeEpoch: Long)
 
     fun joystick(
         axes: GamepadAxes,
         release: Boolean = false,
-        modeEpoch: Long = -1L,
+        modeEpoch: Long,
     )
 
     fun wheelMove(
         dx: Int,
         dy: Int,
-        modeEpoch: Long = -1L,
+        modeEpoch: Long,
     )
 
-    fun wheelClick(modeEpoch: Long = -1L)
+    fun wheelClick(modeEpoch: Long)
 
     fun textCommand(text: String)
 
@@ -700,14 +729,23 @@ interface TvLinkApp {
      */
     fun acquireScreenshot(imageId: Long): ScreenshotImageLease?
 
+    /**
+     * Pins the retained image [imageId] against eviction without occupying a read slot,
+     * or null when the image is gone or the app is closing. The caller must close the pin;
+     * the presented preview frame and a legacy-permission save wait keep one.
+     */
+    fun pinScreenshot(imageId: Long): ScreenshotPinLease?
+
     // Apps and properties
     fun apps(action: AppsAction)
 
     fun openInstallDialog()
 
+    /** Install submission carries the selection the dialog was presented under. */
     fun submitInstall(
         packageName: String,
         url: String,
+        selectionId: Long,
     )
 
     fun dismissInstallDialog()

@@ -4,6 +4,7 @@ import app.tvlink.link.ControlAccess
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
+import app.tvlink.link.IdcInboundFilter
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.IdcModuleRef
 import app.tvlink.link.ModuleKey
@@ -37,7 +38,7 @@ internal class AsrTextService(
     private val clock: MonotonicClock,
     private val control: ControlAccess,
     private val requireTurn: () -> Unit,
-    observeInbound: (IdcInboundObserver) -> AutoCloseable,
+    observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable,
     private val writeModule: (
         module: IdcModuleRef,
         payload: ByteArray,
@@ -59,7 +60,12 @@ internal class AsrTextService(
         var isCancelled: Boolean = false
     }
 
-    private val subscription = observeInbound { event -> onInbound(event) }
+    private val subscription =
+        observeInboundFiltered(
+            IdcInboundFilter(moduleKey = MODULE_KEY, moduleKeys = setOf(BARE_MODULE_KEY)),
+        ) { event ->
+            onInbound(event)
+        }
 
     private var trackedSelectionId = 0L
     private var trackedIdcSessionId = 0L

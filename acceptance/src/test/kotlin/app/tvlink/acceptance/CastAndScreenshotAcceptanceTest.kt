@@ -1,5 +1,6 @@
 package app.tvlink.acceptance
 
+import app.tvlink.app.Screen.DevicePicker
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -519,6 +520,57 @@ class CastAndScreenshotAcceptanceTest {
                 assertTrue(!screenshot.running)
                 val endReason = screenshot.endReason.orEmpty()
                 assertTrue(endReason.contains("取消"))
+            }
+        }
+
+    /** C2 设备页离线保存：断开后保留的截屏仍可经产品入口直接保存。 */
+    @Test
+    fun `S11 a received screenshot stays saveable after disconnect`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+                val frame = jpeg(0x0000FF)
+                host.queueScreenshot(frame)
+                app.openMore(MorePage.SCREENSHOT)
+                app.capture()
+                advance(1_000)
+                val displayedId =
+                    assertNotNull(app.state.value.screenshot.displayedId ?: app.state.value.screenshot.latestId)
+
+                app.disconnect()
+                advance(100)
+                assertEquals(DevicePicker, app.state.value.screen)
+                assertNotNull(app.state.value.screenshot.latestId)
+
+                app.saveScreenshot(displayedId)
+                advance(1_000)
+                val saved = Files.list(env.picturesDir).use { it.toList() }.single()
+                assertContentEquals(frame, Files.readAllBytes(saved))
+            }
+        }
+
+    /** C2 截屏额度：两组在途可同时发起（activeGroups=2），第三组被拒。 */
+    @Test
+    fun `S11 two capture groups run together and the third is busy`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env, ib = false)
+                repeat(2) { host.queueScreenshot(jpeg(0xFF0000)) }
+                app.openMore(MorePage.SCREENSHOT)
+
+                app.capture()
+                app.capture()
+                assertEquals(2, app.state.value.screenshot.activeGroups)
+
+                app.capture()
+                assertTrue(
+                    app.state.value.notices
+                        .any { it.text.contains("截取正忙") },
+                )
+
+                advance(1_000)
+                assertEquals(2, host.received.count { it is TvMessage.ScreenshotRequest })
+                assertNotNull(app.state.value.screenshot.latestId)
             }
         }
 

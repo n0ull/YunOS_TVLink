@@ -44,10 +44,14 @@ fun AppsPanel(
     app: TvLinkApp,
     apps: AppsView,
     deviceName: String,
+    selectionId: Long,
 ) {
     val isReady = apps.readiness == AppsReadiness.READY
     var installPackage by remember(apps.installDialogOpen) { mutableStateOf("") }
     var installUrl by remember(apps.installDialogOpen) { mutableStateOf("") }
+    // The selection the install dialog was opened under; a switch while it is up
+    // makes the eventual submit stale instead of silently retargeting it.
+    val installSelectionId = remember(apps.installDialogOpen) { selectionId }
 
     Column(
         modifier =
@@ -60,8 +64,10 @@ fun AppsPanel(
         AppsReadinessText(readiness = apps.readiness)
         Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
             Button(
-                onClick = { app.apps(AppsAction.Refresh) },
-                enabled = isReady,
+                onClick = { app.apps(AppsAction.Refresh(selectionId)) },
+                // A failed system-info read stays recoverable: Refresh remains
+                // enabled to retry it instead of stranding the page on waiting.
+                enabled = isReady || apps.canRetrySystemInfo,
                 modifier = Modifier.weight(1f),
             ) {
                 Text("刷新")
@@ -90,7 +96,7 @@ fun AppsPanel(
                     }
                     Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
                         Button(
-                            onClick = { app.apps(AppsAction.Open(tvApp.packageName)) },
+                            onClick = { app.apps(AppsAction.Open(tvApp.packageName, selectionId)) },
                             enabled = isReady,
                             modifier = Modifier.weight(1f),
                         ) {
@@ -98,7 +104,7 @@ fun AppsPanel(
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Button(
-                            onClick = { app.apps(AppsAction.AskUninstall(tvApp.packageName)) },
+                            onClick = { app.apps(AppsAction.AskUninstall(tvApp.packageName, selectionId)) },
                             enabled = isReady,
                             modifier = Modifier.weight(1f),
                         ) {
@@ -113,8 +119,22 @@ fun AppsPanel(
         if (apps.operations.isEmpty()) {
             Text("暂无操作", modifier = Modifier.padding(top = 8.dp))
         }
+        // Cancel is global (it stops every local wait), so one clear button serves
+        // all rows instead of a repeated per-row control with the same effect.
+        val hasInFlightOperation =
+            apps.operations.any { operation ->
+                operation.stage == AppsStage.SENDING || operation.stage == AppsStage.SENT
+            }
+        if (hasInFlightOperation) {
+            Button(
+                onClick = { app.apps(AppsAction.Cancel) },
+                modifier = Modifier.padding(top = 8.dp),
+            ) {
+                Text("取消全部等待")
+            }
+        }
         apps.operations.forEach { operation ->
-            AppsOperationRow(app = app, operation = operation)
+            AppsOperationRow(operation = operation)
         }
         Spacer(modifier = Modifier.height(16.dp))
     }
@@ -180,7 +200,7 @@ fun AppsPanel(
                 }
             },
             confirmButton = {
-                Button(onClick = { app.submitInstall(installPackage, installUrl) }) {
+                Button(onClick = { app.submitInstall(installPackage, installUrl, installSelectionId) }) {
                     Text("提交")
                 }
             },
@@ -212,22 +232,12 @@ private fun AppsReadinessText(readiness: AppsReadiness) {
 
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun AppsOperationRow(
-    app: TvLinkApp,
-    operation: AppsOperation,
-) {
-    val isInFlight =
-        operation.stage == AppsStage.SENDING || operation.stage == AppsStage.SENT
+private fun AppsOperationRow(operation: AppsOperation) {
     Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Text(
             text = "${operation.kind.label()} ${operation.packageName}：${operation.stage.label()}",
             modifier = Modifier.weight(1f),
         )
-        if (isInFlight) {
-            TextButton(onClick = { app.apps(AppsAction.Cancel) }) {
-                Text("取消")
-            }
-        }
     }
 }
 
@@ -249,4 +259,5 @@ private fun AppsStage.label(): String =
         AppsStage.NOT_WRITTEN -> "未发送"
         AppsStage.UNCONFIRMED -> "结果未确认"
         AppsStage.CANCELLED -> "已取消本地等待，电视端操作可能继续"
+        AppsStage.UNINSTALLED -> "已卸载"
     }

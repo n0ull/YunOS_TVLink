@@ -4,6 +4,7 @@ import app.tvlink.link.ControlAccess
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.link.IdcInboundEvent
+import app.tvlink.link.IdcInboundFilter
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.MonotonicClock
 import app.tvlink.protocol.IdcCodec
@@ -30,7 +31,7 @@ internal class SysPropService(
     private val clock: MonotonicClock,
     private val control: ControlAccess,
     private val requireTurn: () -> Unit,
-    observeInbound: (IdcInboundObserver) -> AutoCloseable,
+    observeInboundFiltered: (IdcInboundFilter, IdcInboundObserver) -> AutoCloseable,
     private val writeFrame: (
         selectionId: Long,
         idcSessionId: Long,
@@ -51,7 +52,10 @@ internal class SysPropService(
         var job: Job? = null
     }
 
-    private val subscription = observeInbound { event -> onInbound(event) }
+    private val subscription =
+        observeInboundFiltered(IdcInboundFilter(packetId = IdcConst.ID_CMD_SYSPROP_RESP)) { event ->
+            onInbound(event)
+        }
 
     var result: PropertyResult? = null
         private set

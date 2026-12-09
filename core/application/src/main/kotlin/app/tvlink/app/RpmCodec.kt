@@ -172,10 +172,16 @@ internal object RpmCodec {
     fun installationStage(statusCode: Int): AppsStage =
         when (statusCode) {
             2 -> AppsStage.SENDING
+
             10 -> AppsStage.DOWNLOAD_STARTED
+
             18 -> AppsStage.CONFIRMED
+
             20 -> AppsStage.REJECTED
-            22 -> AppsStage.REJECTED
+
+            // Wire status 22 is UNINSTALLED (re/05: 22 -> onPackageRemoved), never a rejection.
+            22 -> AppsStage.UNINSTALLED
+
             else -> AppsStage.ACKNOWLEDGED
         }
 }
