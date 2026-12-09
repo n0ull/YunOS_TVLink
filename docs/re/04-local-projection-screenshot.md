@@ -1,139 +1,69 @@
-# 04 本地投屏 / 截图（cast-agent）
+# 04 本地投屏与截屏
 
-## 1. 投屏协议判定：阿里 YunOS 私有协议，非 DLNA/UPnP
+来源：`com.yunos.tvhelper` v5.2.2 反编译（`jadx_out/sources/`）。本页维护 YunOS 私有投屏控制协议、本地 HTTP 供片规则与 IDC 截屏报文事实；真机端口校准与实测记录见[设备验证记录](../history/device-validation-2026-07.md)。
 
-依据：
-- 投屏代码路径中没有任何 `AVTransport`/`SetAVTransportURI`/SOAP/cling/CyberLink 引用（全库 grep 命中均与投屏无关）。
-- 协议由两个自建部分组成：
-  1. **控制通道**：手机作 TCP 客户端，直连电视媒体控制端口，跑 HTTP/1.1 风格私有文本协议（YunOS 自定义 header，如 `yunos-session-id`）。
-  2. **媒体通道**：手机内嵌 NanoHTTPD 改造的 HTTP 文件服务器，电视凭 URL 回拉手机上的媒体文件。
+## 1. 投屏协议判定：YunOS 私有协议（非 DLNA/UPnP）
 
-## 2. 整体架构与连接建立
+全库无 `AVTransport`/`SetAVTransportURI`/SOAP/cling/CyberLink 投屏调用。协议由两部分组成：
 
-- 设备发现/连接走 IDC 通道（`com.tmalltv.tv.lib.ali_tvidclib`，与遥控器同链路）。IDC 建立后触发投屏初始化：
-  - `localprojection/biz/LprojBizBu.java:17-33` `onEstablished()` → `ProjectionMgr.createInst()` + `initMediaProjection()`
-  - `LprojBizBu.java:73-87`：控制端口默认 **13520**；若 ddh 参数含 key `mediaprojection` 的 JSON，取 `projectionport` 覆盖；目标地址 `idcDevInfo.mDevAddr`（电视 IP）。
-- 手机 HTTP 媒体服务器：
-  - `ui/localprojection/UiLocalProjectionBu.java:60-69` 进入本地媒体功能时 `initMediaServer()`，把 `手机IP:端口` 注入 PhotoHelper/MusicDataMgr/VideoDataMgr；WiFi 变化时重启（`:19-27`）。
-  - `mediaserver/MediaServer.java:20-34`：**从 8192 起逐端口尝试绑定直到成功**；`:46-66` IP 取 `wlan0` 的 IPv4。
+1. **控制通道**：手机作 TCP 客户端直连电视媒体控制端口，运行 HTTP/1.1 风格私有文本协议（含自定义头 `yunos-session-id` 等）。
+2. **媒体通道**：手机内嵌 HTTP 文件服务器（原 App 基于 NanoHTTPD 改造），电视凭 URL 回拉手机媒体流。
 
-## 3. 媒体推送流程（选片 → 播放）
+## 2. 连接建立与媒体推送流程
 
-1. 选媒体 → 注册内容节点并拼 URL：
-   - 视频 `video/VideoDataMgr.java:99-111`：`video-item-<id>` → `http://<手机IP:port>/video-item-<id>`，`ContentTree.addNode(id, ContentNode(id, item, 本地路径))`
-   - 音乐 `music/MusicDataMgr.java:165-185`：`addMediaNode` 注册音频 `ContentTree` 节点（key=`audio-item-<id>`，fullPath=本地路径）；缩略图 URL 设在同一 `MediaItem` 上（`:183`），`musicAlbumPic` 来自 `mAlbumPicMap`（`MediaStore.Audio.Albums.album_art` 列的本地绝对路径）。该封面**不经 `ContentTree` 节点注册**，电视回拉 `thumbnail_url` 时 `HttpServer.serve()` 查不到对应节点，回退为以 URL 路径作文件路径（`myRootDir=new File("/")`，绝对路径直接 serve），故封面可正常回拉
-   - 图片 `activity/ImagePreviewFragment.java:383-417`（`image-item-<id>`）
-   - 前缀常量 `mediaserver/ContentTree.java:7-13`（video=1/audio=2/image=3）
-2. 播放：`mediacontrol/TVProjectionPlayer.java:395-433`（`setMultimediaURI`）→ `projection().setMedia(type,url,title,thumbnail)`（`:415`）；类型映射 "1"→video、"2"→audio、"3"→image（`:403-411`）。
-3. `MediaProjectionClientImpl.setMedia()`（`:243-252`）：首次新起线程 TCP 连电视（`:402`），10 秒超时（`:591-601`）；已连接则复用长连接。
-4. 发 **POST /setmedia**，电视凭 `content_url` 回拉手机 HTTP 服务播放。
-5. 电视经同一连接回发 `POST /event?state=...` 上报状态，手机回 200 OK（`MediaClientMessageProcessor.java:138-145,174-176`）。
-6. 图片预览会 `POST /preload` 预载下一张（`ImagePreviewFragment.java:408-417`）。
+- **控制端口**：IDC 登录成功后从 `ddhParams["mediaprojection"]` JSON 的 `projectionport` 字段取值，原 App 缺省 **13520**（`LprojBizBu`）；实测部分固件关闭 13520 而监听 **13521**（见[设备验证记录](../history/device-validation-2026-07.md)），TVLink 未获 ddh 端口时依次尝试 `13520 → 13521`。
+- **本地 HTTP 服务**：从端口 `8192` 起递增尝试绑定（`MediaServer`），原 App 取 `wlan0` IPv4。
+- **推送流程**：
+  1. 选媒后注册路径节点（`video-item-<id>`、`audio-item-<id>`、`image-item-<id>`），拼出 `http://<手机IP:port>/<path>`；音乐另附封面 `thumbnail_url`。
+  2. `MediaProjectionClientImpl.setMedia()` 复用或新建到电视控制端口的 TCP 长连接（超时 10s），发 `POST /setmedia`；电视随后回拉 `content_url`。
+  3. 电视可在同一控制连接上反向发送 `POST /event?state=...`，手机回 `200 OK`；部分固件不推送 `/event`，需客户端轮询 `GET /playback-info`（见[设备验证记录](../history/device-validation-2026-07.md)）。
 
-## 4. 私有控制协议：消息字段级格式
+## 3. 私有控制协议格式
 
-裸 TCP 长连接，HTTP/1.1 风格文本。手机=客户端，电视=服务端。
+裸 TCP 长连接，HTTP/1.1 文本帧（`RequestMessage` / `ResponseMessage` / `MediaMessageFactory`）。请求均带 `yunos-session-id`（进程级 UUID）：
 
-请求（`core/RequestMessage.java:25-29`、`core/MediaMessage.java:13-38`）：
-```
-<METHOD> <URI> HTTP/1.1\r\n
-<Header>: <value>\r\n ...
-Content-Length: N\r\n\r\n
-<body>
-```
-响应（`core/ResponseMessage.java:47-50`）：`HTTP/1.1 200 OK \r\n...`
-
-**投屏指令**（`core/MediaMessageFactory.java:117-136`）：
-```
+```http
 POST /setmedia HTTP/1.1
 yunos-mediatype: video|audio|image
-yunos-session-id: <UUID，进程启动生成，MediaProjectionClientImpl.java:37>
+yunos-session-id: <UUID>
 Content-Length: N
 
-{"content_url":"http://<手机IP:port>/video-item-12",
- "content_name":"标题",
- "thumbnail_url":"http://.../封面",   // 仅音乐传非空值（工厂对所有 setmedia 均发该头，仅音乐调用方传入）
- "exclusive":true,
- "start_position":0}
+{"content_url":"http://<手机IP:port>/video-item-12","content_name":"标题","thumbnail_url":"http://.../封面","exclusive":true,"start_position":0}
 ```
 
-**播放控制**（均带 `yunos-session-id`）：
+| 指令 | 报文 | 说明 |
+|---|---|---|
+| 播放 / 暂停 / 退出 | `POST /play`、`POST /pause`、`POST /stop` | |
+| 跳转进度 | `POST /seek?value=<ms>` | 反编译确认发送侧（`TVMusicPlayer`/`VideoTVProjectionPlayer`）与回传侧（`MediaClientMessageProcessor` → `TVProjectionPlayer.onPlaybackInfo` 除以 1000）均为**毫秒**，见[产品规格](../spec.md#7-未决问题) |
+| 音量 | `POST /volume?value=<N>` | |
+| 倍速 | `POST /rate?value=<N>` | **N 必须为整数**；传小数（如 `1.0`）会致实测 TV 固件挂死连接，见[设备验证记录](../history/device-validation-2026-07.md) |
+| 查询进度 | `GET /playback-info` | 返回 JSON `{"name","duration","position","volume","rate"}`（字符串值，时长与进度为毫秒） |
+| 服务信息 | `GET /server-info` | 返回 JSON `{features,protocol_vers,server_vers,server_code,display_name}` |
+| 预载 / 图片缩放 | `POST /preload`、`POST /zoom?scale=<f>&cx=<f>&cy=<f>` | 原 App 能力，TVLink 未实现 |
+| 电视状态推送 | `POST /event?state=<prepared|playing|paused|loading|stopped|completed|error|occupied>[&duration=<N>&position=<N>]` | 大小写不敏感匹配，手机须回 `HTTP/1.1 200 OK` |
 
-| 指令 | 报文 |
-|---|---|
-| 播放 | `POST /play` |
-| 暂停 | `POST /pause` |
-| 停止/退出 | `POST /stop` |
-| 跳转 | `POST /seek?value=<N>`（N 高置信为毫秒） |
-| 音量 | `POST /volume?value=<N>` |
-| 倍速 | `POST /rate?value=<N>`（**N 必须为整数**；传小数如 `1.0`/`1.5` TV 固件挂死连接；实证 2026-07-28） |
-| 查询进度 | `GET /playback-info` → JSON `{"name","duration","position","volume","rate"}`（字符串值） |
-| 服务信息 | `GET /server-info` → JSON `{features,protocol_vers,server_vers,server_code,display_name}` |
-| 预载 | `POST /preload`，body `{"content_url":...}` |
-| 图片缩放 | `POST /zoom?scale=<f>&cx=<f>&cy=<f>` |
+`MediaMessageFactory` 另定义有 `PUT /image` 与 `POST /reverse`，在原 App 内零调用点。
 
-**电视→手机状态事件**：
-```
-POST /event?state=<null|prepared|playing|paused|loading|stopped|completed|error|occupied>[&duration=<N>&position=<N>]
-```
-状态字符串取自 `MediaConstants.MediaReverseEventState` 枚举（`:56-85`），`MediaClientMessageProcessor` 经 `lookup()` 大小写不敏感映射；`null` 为枚举初始/未知态，线协议一般不出现。手机回 `HTTP/1.1 200 OK`，映射到 `IStateListener` 回调；`occupied`=电视被其他投屏占用。
+## 4. 手机本地 HTTP 供片细节
 
-工厂另有 `PUT /image`（直推 JPEG：`yunos-assetaction: cacheOnly|displayCached`、`yunos-assetkey`、body 为文件流）和 `POST /reverse`（101 Switching Protocols 反向通道）。**这两方法本 APP 内无调用方**，应是共享库供电视端用；本 APP 图片走 URL 拉流。**（不确定项）**
+- 端口从 `8192` 起探测绑定，支持 `Range` / `206 Partial Content` + `Accept-Ranges: bytes` 供电视拖动进度。
+- 拒绝 `..` 路径穿越；未注册路径返回 `404`。
+- 原 App 音乐封面未走 `ContentTree` 注册而直接回退 `/` 文件路径（存在任意文件读取风险）；TVLink 严格仅服务已注册的不可猜 UUID 路径且校验电视源 IP（见[产品规格](../spec.md#s10p1投屏)）。
 
-## 5. 手机本地 HTTP 服务细节
+## 5. 电视截屏（走 IDC 命令通道）
 
-- `mediaserver/HttpServer.java`：NanoHTTPD 单文件改造，ServerSocket 每连接一线程（`:56-67`）。
-- 端口 8192 起扫描绑定；URL 规则：`serve()`（`:73-99`）去前导 `/` → 查 `ContentTree` HashMap → 命中则换本地真实路径 → 调用真正的 `serveFile()`（约 `:565`）按文件返回；未命中节点时以 URL 路径作为文件路径回退（音乐缩略图即走此分支，`HttpServer` 以 `myRootDir=new File("/")` 为根，绝对路径直接 serve）。
-- 支持 **Range / 206 Partial Content**（`:650-696`）+ `Accept-Ranges: bytes`，电视可拖进度；MIME 按扩展名（`:707-710`）。
-- 拒绝 `..` 穿越（`:580-582`）；未注册路径 404。
-- 退出功能/WiFi 断开时 `stopHttpServer()`。
+截屏不走投屏 HTTP 通道，而走 IDC 直发 Cmd（基础帧头见[01 报告](01-device-discovery.md#2-idc-协议基础与握手)）：
 
-## 6. 截图功能（电视画面回传）
+- **请求**：`IdcPacket_Cmd_ScreenShot_Req`（packetId **20900**），body 为两段 `LPString`：
+  1. `LPString({"cmdReqID":N})`（`IdcPacket_CmdReqBase`）
+  2. `LPString({"resize_ratio":0,"resize_w":1280,"resize_h":720,"compress_quality":90})`
+- **应答**：`IdcPacket_Cmd_ScreenShot_Resp`（packetId **21000**），body 为三段：`LPString({"cmdReqID":N})` + `LPString({"dummy":0})` + `LPBytes(jpeg)`。
+- **版本门**：原 App 仅在本次 IDC `LoginResp` 首个 int `mVer >= 2100200800`（`ScreenShotCfg.SCREENSHOT_RCS_VER`）时开放截屏；该值与 IB 版本、Cast `server_vers`/`server_code` 属不同版本域，不可混比。
+- **连拍参数**：原 App 连拍间隔 `300ms`、上限 `18` 帧（TVLink 策略为 5 帧）；原 App 无录屏功能（无 `MediaProjectionManager`/`VirtualDisplay` 调用）。
 
-走 **IDC 命令通道**（二进制私有 packet，与遥控器同链路），非投屏 HTTP-like 通道：
+## 6. 关键反编译出处与未确认项
 
-1. `ui/screenshot/fragment/ScreenShotFragment.java:332-341`：发 `IdcPacket_Cmd_ScreenShot_Req`（packet id **20900**）。Cmd 类包 body 为**两段 LPString**：`LPString({"cmdReqID":N})`（`IdcPacket_CmdReqBase.param_encode`）+ `LPString({"resize_ratio":0,"resize_w":1280,"resize_h":720,"compress_quality":90})`（`resize_h` 实际取自 `LoginConstant.RESULT_WINDWANE_CLOSEW`，值为 720）。
-2. 电视截屏→缩放 1280x720→JPEG q90，回 `IdcPacket_Cmd_ScreenShot_Resp`（id **21000**），body = `LPString({"cmdReqID":N})` + `LPString({"dummy":0})` + `LPBytes(jpeg)`，字节在 `mImgData`。
-3. 保存 `DCIM/电视截屏/<时间戳>.jpg`（`ui/screenshot/util/PhotoSaveUtil.java:14,17,35`，`TV_SCREEN = "/电视截屏/"` 为确定中文目录名，无通配符），触发媒体扫描。
-4. 单击 1 张；长按连拍 300ms/帧，原版 `ScreenShotCfg.SCREENSHOT_MAX_NUM = 18`。原版页面只在本次已连接设备的 `mVer >= ScreenShotCfg.SCREENSHOT_RCS_VER = 2100200800` 时开放截图；该值来自IDC LoginResp的首个int，经`IdcDevInfoInner.setLoginResp`保存，不能用IB版本字符串或Android OS版本代替。
-
-2026-11-16重新核对用户提供的原APK：包名`com.yunos.tvhelper`、versionName `5.2.2`、versionCode `2100500202`（aapt badging）；SHA-256为`0f511b9ee0b2725185a4887c8bb9e4048791019ce6bd6640ef09ba61ab29708f`。jadx核对入口为`ScreenShotCfg`常量初始化、`ScreenShotFragment.initView / mIdcListener.onEstablished`比较，以及`IdcComm.notifyEstablished → IdcDevInfoInner.setLoginResp → IdcPacket_LoginResp.param_decode`。这里只记录协议事实，不收录反编译实现。原App的接纳门限不等于新固件实测支持证据；TVLink的5帧上限是自身资源政策。
-
-## 7. 录屏：不存在
-
-- 无 MediaProjectionManager/VirtualDisplay 业务调用；`record_*` 资源全属 TTS 语音录制；VideoPlayActivity 是本地播放页。
-
-## 8. 关键文件索引
-
-| 功能 | 文件：行 |
-|---|---|
-| 协议常量 | `localprojection/biz/core/MediaConstants.java:9-30` |
-| 全部指令构造 | `localprojection/biz/core/MediaMessageFactory.java:36-211` |
-| TCP 客户端 | `localprojection/biz/client/MediaProjectionClientImpl.java:402,243-341` |
-| 事件/响应解析 | `localprojection/biz/client/MediaClientMessageProcessor.java:101-182` |
-| 端口 13520+ddh | `localprojection/biz/LprojBizBu.java:16,73-87` |
-| 手机 HTTP 服务 | `ui/localprojection/mediaserver/HttpServer.java`、`MediaServer.java:20-34` |
-| URL→文件映射 | `ui/localprojection/mediaserver/ContentTree.java:7-13` |
-| 视频 URL | `ui/localprojection/video/VideoDataMgr.java:99-111` |
-| 音乐 URL+封面 | `ui/localprojection/music/MusicDataMgr.java:165-185`、`mediacontrol/MusicPlayerCenter.java:107` |
-| 图片投屏+预载 | `ui/localprojection/activity/ImagePreviewFragment.java:383-417` |
-| 播控封装 | `ui/localprojection/mediacontrol/TVProjectionPlayer.java:282-433` |
-| 截图请求 | `ui/screenshot/fragment/ScreenShotFragment.java:332-341` |
-| 截图 packet | `ali_tvidclib/packet/IdcPacket_Cmd_ScreenShot_Req/Resp.java`（id 20900/21000） |
-| 截图保存 | `ui/screenshot/util/PhotoSaveUtil.java:17,35` |
-
-## 不确定项（手机端事实均已确认，仅对端行为属推测）
-
-> 经源码核对：以下三项中**手机端的发送侧/连接侧事实均已从反编译源码确认**，本 APK 内不再是"不可确定"；仅"对端（电视/共享库）如何解释或用途"因 TV 端不在本 APK 内而仍属推测，保留如下。
-
-1. seek/duration/position 单位：**发送侧已确认为毫秒**。`TVMusicPlayer.java:409,420-434` 与 `VideoTVProjectionPlayer.java:179,186-199` 在 TV 模式下将毫秒值存入 `mMsce`（`SeekToRunnable.setMsce(i)`）后 `tvplayer_.seek(mMsce)` 发往电视；非 TV 模式直接 `MediaPlayer.seekTo(i)`（毫秒体系）。该值即 `POST /seek?value=<mMsce>` 的 value。→ 手机端发送单位确定；100% 确认电视端按毫秒解释需 TV 端源码。
-2. `PUT /image`、`POST /reverse` 调用方：**已确认本 APK 无调用点**（`MediaMessageFactory.java:93`、`:71` 仅定义，全库 grep 无调用）。用途（共享库死代码或电视端配套）属推测，无法从手机端源码证伪。
-3. 控制连接独立性：**已确认手机端为两条独立 TCP**——IDC 信令通道（`LprojBizBu.java:19-25` 的 `onEstablished` 来自 `IdcApiBu.idcComm()`）与 `setServerInfo(mDevAddr, 13520|projectionport)` 另建的控制 TCP（`LprojBizBu.java:73-87`）。"电视端投屏服务独立监听"为对端行为，手机端仅见 ddh `projectionport` 配置，可推理但需电视端确认。
-
-## 端口校准（TVLink 真机实证）
-
-> 2026-07-28 实测（TV 192.168.1.105，IB ver=3.29，重启后）：
-> - **13520：关闭**（`Connection refused`）
-> - **13521：开放**，`GET /server-info` 返回 `{"features":"127","display_name":"TV","server_code":"2100302020","protocol_vers":"1.0","server_vers":"3.2.0"}`
->
-> 原 App 源码注释的"默认 13520"与本 TV 实际不符。推测：13520 是旧固件/其他厂商端口，本 TV 固件将 cast 控制服务监听在 **13521**（与 IDC 探测端口同号，但独立 TCP）。TVLink 兜底策略：ddh/mDNS 未提供端口时依次尝试 13520 → 13521，不写死单一端口，兼容不同固件。
+- 投屏协议：`localprojection/biz/core/{MediaConstants,MediaMessageFactory}.java`、`localprojection/biz/client/{MediaProjectionClientImpl,MediaClientMessageProcessor}.java`、`localprojection/biz/LprojBizBu.java`
+- 媒体与播控：`ui/localprojection/mediaserver/{HttpServer,MediaServer,ContentTree}.java`、`ui/localprojection/mediacontrol/TVProjectionPlayer.java`、`ui/localprojection/{video/VideoDataMgr,music/MusicDataMgr,activity/ImagePreviewFragment}.java`
+- 截屏：`ui/screenshot/{fragment/ScreenShotFragment,util/PhotoSaveUtil}.java`、`ScreenShotCfg`、`ali_tvidclib/packet/IdcPacket_Cmd_ScreenShot_{Req,Resp}.java`
+- **未确认项**：`PUT /image` 与 `POST /reverse` 的电视端语义（原 App 无调用）；不同电视机型对 `/seek` 与 `/playback-info` 单位及 `SCREENSHOT_RCS_VER` 门限的行为仍需随真机实测复核。

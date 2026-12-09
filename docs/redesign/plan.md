@@ -169,7 +169,7 @@
 
 修改检查前单独确认。迁移期间保留现有断言及其失败条件。
 
-- R6 按各调用方的目标编译上下文迁移 `checkDomainContracts`，外部调用方使用实际 Android Host 与独立验收模块的编译 classpath。保留读取视图、应用装配、私有状态隔离和领域反向依赖隔离的正反约束，反例需以预期诊断失败。[现有编译用例](../architecture/change-feedback.md#运行反馈与成本)
+- R6 按各调用方的目标编译上下文迁移 `checkDomainContracts`，外部调用方使用实际 Android Host 与独立验收模块的编译 classpath。保留读取视图、应用装配、私有状态隔离和领域反向依赖隔离的正反约束，反例需以预期诊断失败。见 [AGENTS.md](../../AGENTS.md) 与 [build.gradle.kts](../../build.gradle.kts)。
 - 新增产品入口正例，验证可装配 `PlatformServices`、执行应用动作和读取快照。新增越界反例，验证 Host 直接构造 `SocketDiscovery`、Acceptance 直接构造 `NoticeQueue` 或外部调用方直接操作通道实现时编译失败。
 - 保留 S15 容量、错误优先和去重断言，并让产品验收从 `TvLinkApp` 观察提示、按 ID 确认。直接访问队列的用例归 `:application`，验收夹具使用产品入口和回环端口覆盖。
 - R6 更新 `checkArchitecture` 的依赖约束与 `checkTargetArchitecture` 的依赖白名单和源码扫描目录。将 `checkDomainContracts` 和确认后的 Android 验收任务接入全量 `check`，CI 运行全量 `check` 并移除桌面 job。
