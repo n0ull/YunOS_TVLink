@@ -84,6 +84,9 @@ internal class CastFeature(
     private var activeMedia: ActiveMedia? = null
     private var isActivating = false
     private var buildJob: Job? = null
+
+    @Volatile
+    private var playJob: Job? = null
     private var pollJob: Job? = null
     private var seekDeadlineJob: Job? = null
     private var preparation: Preparation? = null
@@ -191,6 +194,8 @@ internal class CastFeature(
         when (action) {
             CastAction.PLAY -> {
                 if (!checkMediaControlReady(selectionId)) return
+                playJob?.cancel()
+                playJob = null
                 val gen = liveGeneration
                 launchControl(gen, { it.play { isGenerationLive(gen) } }) { channel ->
                     playState = PLAYING_STATE
@@ -200,6 +205,8 @@ internal class CastFeature(
 
             CastAction.PAUSE -> {
                 if (!checkMediaControlReady(selectionId)) return
+                playJob?.cancel()
+                playJob = null
                 val gen = liveGeneration
                 launchControl(gen, { it.pause { isGenerationLive(gen) } }) {
                     playState = PAUSED_STATE
@@ -335,12 +342,7 @@ internal class CastFeature(
             notifyAfterTurn(PREPARE_FAILED_TEXT)
         } finally {
             control.turn {
-                if (preparation === prep) {
-                    preparation = null
-                    preparingBytes = null
-                    preparingTotalBytes = null
-                    publish()
-                }
+                if (clearPreparation(prep)) publish()
             }
         }
     }
@@ -429,17 +431,17 @@ internal class CastFeature(
                     isGenerationLive(gen) && !prep.isCancelled
                 }
             }.getOrDefault(CastController.Reply.UNCERTAIN)
-        val accepted =
-            control.turn {
-                isActivating = false
-                if (!isGenerationLive(gen)) {
-                    unregisterAndDeleteAsync(entry)
-                    false
-                } else {
-                    settleActivation(entry, reply, source.displayName)
-                }
+        control.turn {
+            isActivating = false
+            clearPreparation(prep)
+            if (!isGenerationLive(gen)) {
+                unregisterAndDeleteAsync(entry)
+                publish()
+            } else if (settleActivation(entry, reply, source.displayName)) {
+                playJob?.cancel()
+                playJob = scope.launch { playConfirmed(channel, gen, entry) }
             }
-        if (accepted) playConfirmed(channel, gen)
+        }
     }
 
     private suspend fun acquireActivationChannel(
@@ -448,9 +450,19 @@ internal class CastFeature(
     ): CastController? {
         val route = liveRoute
         if (route == null || !isPreparationLive(prep)) return null
-        if (control.turn { activeMedia != null }) {
-            control.turn { controller.also { controller = null } }?.disconnect()
-        }
+        val retired =
+            control.turn {
+                if (activeMedia != null) {
+                    playJob?.cancel()
+                    playJob = null
+                    pollJob?.cancel()
+                    pollJob = null
+                    controller.also { controller = null }
+                } else {
+                    null
+                }
+            }
+        retired?.disconnect()
         val channel = controller?.takeIf { it.isConnected && isGenerationLive(gen) } ?: buildChannel(route, gen)
         if (channel == null || !isPreparationLive(prep)) {
             if (isGenerationLive(gen)) notifyAfterTurn(CHANNEL_NOT_READY_TEXT)
@@ -549,23 +561,31 @@ internal class CastFeature(
         return accepted
     }
 
-    private fun playConfirmed(
+    private suspend fun playConfirmed(
         channel: CastController,
         gen: Int,
+        entry: ActiveMedia,
     ) {
-        if (!isGenerationLive(gen)) return
-        val reply =
-            runCatching { channel.play { isGenerationLive(gen) } }.getOrDefault(CastController.Reply.UNCERTAIN)
-        if (reply == CastController.Reply.UNCERTAIN) channel.disconnect()
-        control.turn {
-            if (!isGenerationLive(gen)) return@turn
-            if (reply == CastController.Reply.ACCEPTED && controller === channel) {
-                playState = PLAYING_STATE
-                startPolling(channel)
-            } else {
-                notify(PLAY_UNCONFIRMED_TEXT)
+        val myJob = currentCoroutineContext()[Job]
+        controlMutex.withLock {
+            if (!isGenerationLive(gen) || playJob !== myJob) return@withLock
+            val reply =
+                runCatching {
+                    channel.play { isGenerationLive(gen) && controller === channel && playJob === myJob }
+                }.getOrDefault(CastController.Reply.UNCERTAIN)
+            if (reply == CastController.Reply.UNCERTAIN) channel.disconnect()
+            control.turn {
+                if (playJob !== myJob) return@turn
+                playJob = null
+                if (!isGenerationLive(gen) || activeMedia !== entry) return@turn
+                if (reply == CastController.Reply.ACCEPTED && controller === channel) {
+                    playState = PLAYING_STATE
+                    startPolling(channel)
+                } else {
+                    notify(PLAY_UNCONFIRMED_TEXT)
+                }
+                publish()
             }
-            publish()
         }
     }
 
@@ -777,6 +797,8 @@ internal class CastFeature(
         }
         liveGeneration++
         val gen = liveGeneration
+        playJob?.cancel()
+        playJob = null
         pollJob?.cancel()
         pollJob = null
         seekDeadlineJob?.cancel()
@@ -850,6 +872,8 @@ internal class CastFeature(
     }
 
     private fun cancelJobsAndPreparation() {
+        playJob?.cancel()
+        playJob = null
         pollJob?.cancel()
         pollJob = null
         seekDeadlineJob?.cancel()
@@ -860,6 +884,14 @@ internal class CastFeature(
         preparation = null
         preparingBytes = null
         preparingTotalBytes = null
+    }
+
+    private fun clearPreparation(prep: Preparation): Boolean {
+        if (preparation !== prep) return false
+        preparation = null
+        preparingBytes = null
+        preparingTotalBytes = null
+        return true
     }
 
     private fun cancelCurrentPreparation() {

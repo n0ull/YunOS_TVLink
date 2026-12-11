@@ -77,6 +77,10 @@ internal class ScriptedCastServer : AutoCloseable {
     @Volatile
     var closeWithoutResponseTarget: String? = null
 
+    /** Optional gate held before answering `/play`, to pin the window after `/setmedia`. */
+    @Volatile
+    var playResponseGate: CountDownLatch? = null
+
     val eventAckLatch = CountDownLatch(1)
 
     @Volatile
@@ -225,6 +229,11 @@ internal class ScriptedCastServer : AutoCloseable {
             "/server-info" -> {
                 200 to """{"features":"127","protocol_vers":"1.0","server_vers":"3.2.0",""" +
                     """"server_code":"2100302020","display_name":"TV"}"""
+            }
+
+            "/play" -> {
+                playResponseGate?.await(10, TimeUnit.SECONDS)
+                200 to "{}"
             }
 
             else -> {

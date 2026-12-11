@@ -416,6 +416,38 @@ class CastFeatureTest {
         awaitCondition { remainingCacheCopies().count { it.name.endsWith(".cache") } == 1 }
     }
 
+    /**
+     * Regression for CI flake: once `/setmedia` settles, preparation is finished even if the
+     * initial `/play` round-trip is still in flight, so an immediate replacement must not be
+     * rejected as busy or emit a spurious play-unconfirmed notice for the superseded media.
+     */
+    @Test
+    fun replacementRightAfterSetMediaSucceedsWhileInitialPlayIsStillInFlight() {
+        val scripted = ScriptedCastServer()
+        val playGate = CountDownLatch(1)
+        scripted.playResponseGate = playGate
+        val picker = FakePicker()
+        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        val cast = newFeature(scripted, picker)
+
+        try {
+            control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+            awaitCondition { cast.view.title == "first.mp4" }
+            assertFalse(cast.view.canCancelPreparation, "preparation stayed open after setMedia settled")
+            assertEquals(null, cast.view.preparingBytes)
+
+            scripted.playResponseGate = null
+            picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
+            control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+            awaitCondition(timeoutMillis = 3_000) { cast.view.title == "second.mp4" }
+            awaitCondition { remainingCacheCopies().count { it.name.endsWith(".cache") } == 1 }
+            assertTrue(notices.none { it.contains("繁忙") }, notices.toString())
+            assertTrue(notices.none { it.contains("播放结果未确认") }, notices.toString())
+        } finally {
+            playGate.countDown()
+        }
+    }
+
     @Test
     fun closeSettlesAndDeletesCopies() {
         val scripted = ScriptedCastServer()
