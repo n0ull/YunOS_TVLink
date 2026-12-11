@@ -116,23 +116,30 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
 
 /**
  * Launches the system picker for the app's in-flight request at the host root and
- * delivers the result tagged with that request's id, so a stale result (picker opened
- * for a cancelled/superseded pick) is dropped instead of completing a later pick.
+ * delivers the result tagged with the request that actually owns the launch, so a
+ * stale result (picker opened for a cancelled/superseded pick) is dropped instead
+ * of completing a later pick.
+ *
+ * Launch ownership lives in the stable [AndroidMediaPicker]: this composition only
+ * claims a launch the owner has not granted yet. An Activity rebuild re-runs this
+ * effect but the claim fails for the already-launched request, so the same
+ * unfinished request is never launched twice; a logically cancelled request keeps
+ * the native occupancy until its late callback arrives, and only then may the
+ * queued next request claim the launch. The occupied-request effect key makes
+ * that freeing re-run this effect for the queued request.
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
 private fun MediaPickerLauncher(picker: AndroidMediaPicker) {
     val pendingPick by picker.pendingPick.collectAsState()
-    var launchedRequestId by remember { mutableStateOf(0L) }
-    var launchedKind by remember { mutableStateOf(MediaKind.VIDEO) }
+    val nativeOccupiedPick by picker.nativeOccupiedPick.collectAsState()
     val launcher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            picker.deliver(launchedRequestId, uri?.let { picker.sourceFor(it, launchedKind) })
+            picker.deliverNativeResult(uri)
         }
-    LaunchedEffect(pendingPick) {
+    LaunchedEffect(pendingPick, nativeOccupiedPick) {
         val pick = pendingPick ?: return@LaunchedEffect
-        launchedRequestId = pick.requestId
-        launchedKind = pick.kind
+        if (!picker.tryClaimLaunch(pick.requestId)) return@LaunchedEffect
         try {
             launcher.launch(pickerMime(pick.kind))
         } catch (_: Exception) {

@@ -19,6 +19,15 @@ import kotlinx.coroutines.flow.StateFlow
  * monotonic request id; [deliver] only completes the pick carrying that exact id, so a
  * result from a picker the user already cancelled (or that belonged to a previous
  * selection) can never be delivered to the next pick — it is dropped as stale.
+ *
+ * Native launch ownership also lives here, not in any composition: [tryClaimLaunch]
+ * grants the single system-picker launch for a request, and [nativeOccupiedPick]
+ * keeps that request's identity until the matching system callback arrives through
+ * [deliver]. An Activity rebuild therefore only re-registers the launcher and can
+ * never launch the same unfinished request twice. A logical [cancelPick] revokes
+ * delivery eligibility and releases the suspended caller, but it deliberately does
+ * not free the native occupancy: the late callback for the cancelled request is
+ * discarded by [deliver] and only then may the next request claim its launch.
  * Pure Kotlin (no Android types) so the identity rules are unit-testable on the JVM.
  */
 class PendingMediaPicks {
@@ -36,10 +45,19 @@ class PendingMediaPicks {
     private var nextRequestId = 0L
     private var pending: Pending? = null
 
+    // The one request whose system picker has been launched and not yet called back.
+    // It may outlive its logical pending entry after a cancel; only the matching
+    // [deliver] releases it, so a queued next request cannot launch over it.
+    private var nativeOccupied: PendingPick? = null
+
     private val pendingPickValue = MutableStateFlow<PendingPick?>(null)
+    private val nativeOccupiedValue = MutableStateFlow<PendingPick?>(null)
 
     /** The pick currently waiting on the system picker, or null when none is in flight. */
     val pendingPick: StateFlow<PendingPick?> = pendingPickValue
+
+    /** The launched request still owning the system picker, or null when it is free. */
+    val nativeOccupiedPick: StateFlow<PendingPick?> = nativeOccupiedValue
 
     suspend fun awaitPick(kind: MediaKind): MediaSource? {
         val entry =
@@ -65,27 +83,62 @@ class PendingMediaPicks {
         }
     }
 
-    /** Completes the pick carrying [requestId]; stale ids are dropped (returns false). */
+    /**
+     * Claims the single native launch for the pending pick carrying [requestId].
+     * Returns false when that request was already launched (for example after an
+     * Activity rebuild re-ran the host effect), when it is no longer the pending
+     * pick, or when an earlier cancelled request still owns the system picker.
+     */
+    fun tryClaimLaunch(requestId: Long): Boolean =
+        synchronized(lock) {
+            val current = pending
+            val isClaimable =
+                current != null &&
+                    current.pick.requestId == requestId &&
+                    nativeOccupied == null
+            if (isClaimable) {
+                nativeOccupied = current.pick
+                nativeOccupiedValue.value = current.pick
+            }
+            isClaimable
+        }
+
+    /**
+     * Settles a system-picker callback carrying [requestId]. Completes the pick
+     * only when that exact request is still pending; a callback for a launched but
+     * logically cancelled request frees the native occupancy and is dropped as
+     * stale (returns false) without ever completing a later pick.
+     */
     fun deliver(
         requestId: Long,
         source: MediaSource?,
     ): Boolean {
-        val entry =
-            synchronized(lock) {
-                val current = pending
-                if (current == null || current.pick.requestId != requestId) {
-                    null
-                } else {
-                    pending = null
-                    pendingPickValue.value = null
-                    current
-                }
-            } ?: return false
-        entry.deferred.complete(source)
-        return true
+        var entry: Pending? = null
+        var isCurrent = false
+        synchronized(lock) {
+            val current = pending
+            isCurrent = current != null && current.pick.requestId == requestId
+            val isOccupied = nativeOccupied?.requestId == requestId
+            if (!isCurrent && !isOccupied) return false
+            if (isOccupied) {
+                nativeOccupied = null
+                nativeOccupiedValue.value = null
+            }
+            if (isCurrent) {
+                pending = null
+                pendingPickValue.value = null
+                entry = current
+            }
+        }
+        entry?.deferred?.complete(source)
+        return isCurrent
     }
 
-    /** Drops the in-flight pick (its suspended caller returns null); no-op when idle. */
+    /**
+     * Logically drops the in-flight pick (its suspended caller returns null); no-op
+     * when idle. Native occupancy is intentionally kept: the stale system callback
+     * is the only thing that frees it, through [deliver].
+     */
     fun cancelPick() {
         val entry =
             synchronized(lock) {
@@ -114,16 +167,33 @@ class AndroidMediaPicker(
     /** The request currently waiting on the system picker, or null when none is in flight. */
     val pendingPick: StateFlow<PendingMediaPicks.PendingPick?> = picks.pendingPick
 
+    /** The launched request still owning the system picker, or null when it is free. */
+    val nativeOccupiedPick: StateFlow<PendingMediaPicks.PendingPick?> = picks.nativeOccupiedPick
+
     override suspend fun pick(kind: MediaKind): MediaSource? = picks.awaitPick(kind)
 
     /** Cancels the in-flight system pick; a late result for its request id is dropped. */
     override fun cancelPick() = picks.cancelPick()
+
+    /** Claims the single native launch for [requestId]; see [PendingMediaPicks.tryClaimLaunch]. Host-only. */
+    fun tryClaimLaunch(requestId: Long): Boolean = picks.tryClaimLaunch(requestId)
 
     /** Completes the pick carrying [requestId] (null source = user cancelled). Host-only. */
     fun deliver(
         requestId: Long,
         source: MediaSource?,
     ): Boolean = picks.deliver(requestId, source)
+
+    /**
+     * Settles the system callback for whichever request currently owns the native
+     * picker, identified by the stable owner rather than any composition state.
+     * Returns false (and drops the result) when no launch is outstanding.
+     */
+    fun deliverNativeResult(uri: Uri?): Boolean {
+        val launched = picks.nativeOccupiedPick.value ?: return false
+        val source = uri?.let { sourceFor(it, launched.kind) }
+        return picks.deliver(launched.requestId, source)
+    }
 
     /** Wraps a picked [uri] as a lazily-described streaming [MediaSource]. Host-only entry. */
     fun sourceFor(

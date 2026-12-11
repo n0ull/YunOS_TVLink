@@ -57,6 +57,90 @@ class AndroidMediaPickerTest {
         }
 
     @Test
+    fun anActivityRebuildNeverLaunchesTheSameRequestTwice() =
+        runBlocking {
+            val picks = PendingMediaPicks()
+            val first: Deferred<app.tvlink.app.MediaSource?> =
+                async(Dispatchers.Default) { picks.awaitPick(MediaKind.VIDEO) }
+            val firstPick = awaitPending(picks, 1)
+
+            // The host claims the single native launch under the stable owner…
+            assertTrue(picks.tryClaimLaunch(firstPick.requestId))
+            assertEquals(firstPick, picks.nativeOccupiedPick.value)
+            // …and an Activity rebuild only re-registers the launcher: claiming the
+            // same unfinished request again must not launch a second picker.
+            assertFalse(picks.tryClaimLaunch(firstPick.requestId))
+            assertFalse(picks.tryClaimLaunch(firstPick.requestId))
+            assertEquals(firstPick, picks.pendingPick.value)
+
+            val source = BytesMediaSource("clip.mp4", "video/mp4", byteArrayOf(4))
+            assertTrue(picks.deliver(firstPick.requestId, source))
+            assertSame(source, withTimeout(5_000) { first.await() })
+            assertNull(picks.nativeOccupiedPick.value)
+        }
+
+    @Test
+    fun aCancelledLaunchKeepsNativeOccupancyUntilItsLateCallbackFreesIt() =
+        runBlocking {
+            val picks = PendingMediaPicks()
+            val first: Deferred<app.tvlink.app.MediaSource?> =
+                async(Dispatchers.Default) { picks.awaitPick(MediaKind.VIDEO) }
+            val firstPick = awaitPending(picks, 1)
+            assertTrue(picks.tryClaimLaunch(firstPick.requestId))
+
+            // Logical cancel releases the suspended caller but not the picker: the
+            // system picker is still showing for request 1.
+            picks.cancelPick()
+            assertNull(withTimeout(5_000) { first.await() })
+            assertEquals(firstPick, picks.nativeOccupiedPick.value)
+            assertNull(picks.pendingPick.value)
+
+            // The next pick is queued logically, yet cannot claim a launch over the
+            // still-open picker, and re-claiming the cancelled request fails too.
+            val second: Deferred<app.tvlink.app.MediaSource?> =
+                async(Dispatchers.Default) { picks.awaitPick(MediaKind.AUDIO) }
+            val secondPick = awaitPending(picks, 2)
+            assertFalse(picks.tryClaimLaunch(firstPick.requestId))
+            assertFalse(picks.tryClaimLaunch(secondPick.requestId))
+            assertTrue(second.isActive)
+
+            // The late callback for request 1 frees occupancy and is discarded; it
+            // must never complete the queued second pick.
+            val stale = BytesMediaSource("stale.mp4", "video/mp4", byteArrayOf(5))
+            assertFalse(picks.deliver(firstPick.requestId, stale))
+            assertNull(picks.nativeOccupiedPick.value)
+            assertTrue(second.isActive)
+            assertEquals(secondPick, picks.pendingPick.value)
+
+            // Only now may the second request launch, exactly once.
+            assertTrue(picks.tryClaimLaunch(secondPick.requestId))
+            assertFalse(picks.tryClaimLaunch(secondPick.requestId))
+            val fresh = BytesMediaSource("song.mp3", "audio/mpeg", byteArrayOf(6))
+            assertTrue(picks.deliver(secondPick.requestId, fresh))
+            assertSame(fresh, withTimeout(5_000) { second.await() })
+        }
+
+    @Test
+    fun cancellingBeforeAnyLaunchLeavesTheNativePickerFree() =
+        runBlocking {
+            val picks = PendingMediaPicks()
+            val first: Deferred<app.tvlink.app.MediaSource?> =
+                async(Dispatchers.Default) { picks.awaitPick(MediaKind.VIDEO) }
+            awaitPending(picks, 1)
+            picks.cancelPick()
+            assertNull(withTimeout(5_000) { first.await() })
+
+            // Never launched, so nothing occupies the system picker: the next
+            // request claims its launch immediately.
+            val second: Deferred<app.tvlink.app.MediaSource?> =
+                async(Dispatchers.Default) { picks.awaitPick(MediaKind.IMAGE) }
+            val secondPick = awaitPending(picks, 2)
+            assertTrue(picks.tryClaimLaunch(secondPick.requestId))
+            assertTrue(picks.deliver(secondPick.requestId, null))
+            assertNull(withTimeout(5_000) { second.await() })
+        }
+
+    @Test
     fun aSecondConcurrentPickIsRefusedInsteadOfHijackingTheFirst() =
         runBlocking {
             val picks = PendingMediaPicks()
