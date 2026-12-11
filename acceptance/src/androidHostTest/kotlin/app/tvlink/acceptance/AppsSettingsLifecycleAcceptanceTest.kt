@@ -173,12 +173,11 @@ class AppsSettingsLifecycleAcceptanceTest {
                 app.openInstallDialog()
 
                 app.submitInstall("a.pkg", "http://127.0.0.10/a.apk", app.state.value.idc.selectionId)
-                advance(1_000)
-
-                val install =
+                awaitCondition {
                     app.state.value.apps.operations
                         .lastOrNull { it.kind == AppsOperationKind.INSTALL }
-                assertEquals(AppsStage.DOWNLOAD_STARTED, install?.stage)
+                        ?.stage == AppsStage.DOWNLOAD_STARTED
+                }
             }
         }
 
@@ -223,12 +222,13 @@ class AppsSettingsLifecycleAcceptanceTest {
 
                 app.openInstallDialog()
                 app.submitInstall("a.pkg", "http://127.0.0.10/a.apk", app.state.value.idc.selectionId)
-                advance(1_000)
-                val installed =
-                    app.state.value.apps.operations.filter {
-                        it.kind == AppsOperationKind.INSTALL && it.packageName == "a.pkg"
+                awaitCondition {
+                    app.state.value.apps.operations.any {
+                        it.kind == AppsOperationKind.INSTALL &&
+                            it.packageName == "a.pkg" &&
+                            it.stage == AppsStage.DOWNLOAD_STARTED
                     }
-                assertEquals(AppsStage.DOWNLOAD_STARTED, installed.singleOrNull()?.stage)
+                }
 
                 host.pushAppsStatus("a.pkg", 18)
                 awaitCondition {

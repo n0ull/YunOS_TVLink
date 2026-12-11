@@ -30,7 +30,9 @@ class RemoteAcceptanceTest {
 
                 app.keyDown(RemoteKey.UP)
                 app.keyUp(RemoteKey.UP)
-                advance(100)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.filterIsInstance<TvMessage.Key>().size == 2
+                }
 
                 val keys = host.received.filterIsInstance<TvMessage.Key>()
                 assertEquals(
@@ -52,7 +54,9 @@ class RemoteAcceptanceTest {
 
                 app.keyDown(RemoteKey.UP)
                 app.keyUp(RemoteKey.UP)
-                advance(100)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.filterIsInstance<TvMessage.Key>().size == 1
+                }
 
                 val keys = host.received.filterIsInstance<TvMessage.Key>()
                 assertEquals(listOf(TvMessage.Key(Channel.IDC, 19, null)), keys)
@@ -71,11 +75,11 @@ class RemoteAcceptanceTest {
                 app.keyUp(RemoteKey.OK)
                 app.keyDown(RemoteKey.UP)
                 app.keyUp(RemoteKey.UP)
-                advance(100)
-
-                val keys = host.received.filterIsInstance<TvMessage.Key>()
-                assertTrue(keys.contains(TvMessage.Key(Channel.IDC, 23, null)))
-                assertTrue(keys.contains(TvMessage.Key(Channel.IB, 103, true)))
+                awaitConditionWithoutAdvancingTime {
+                    val keys = host.received.filterIsInstance<TvMessage.Key>()
+                    keys.contains(TvMessage.Key(Channel.IDC, 23, null)) &&
+                        keys.contains(TvMessage.Key(Channel.IB, 103, true))
+                }
             }
         }
 
@@ -87,26 +91,47 @@ class RemoteAcceptanceTest {
                 val host = connect(app, env)
 
                 app.keyDown(RemoteKey.UP)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it == TvMessage.Key(Channel.IB, 103, true) } == 1
+                }
                 advance(499)
                 assertEquals(1, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
                 advance(1)
-                assertEquals(2, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it == TvMessage.Key(Channel.IB, 103, true) } == 2
+                }
                 advance(100)
-                assertEquals(3, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it == TvMessage.Key(Channel.IB, 103, true) } == 3
+                }
                 app.keyUp(RemoteKey.UP)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it == TvMessage.Key(Channel.IB, 103, false) }
+                }
                 advance(300)
                 assertEquals(3, host.received.count { it == TvMessage.Key(Channel.IB, 103, true) })
 
                 app.keyDown(RemoteKey.VOLUME_UP)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it == TvMessage.Key(Channel.IB, 115, true) } == 1
+                }
                 advance(499)
                 assertEquals(1, host.received.count { it == TvMessage.Key(Channel.IB, 115, true) })
                 advance(1)
-                assertEquals(2, host.received.count { it == TvMessage.Key(Channel.IB, 115, true) })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it == TvMessage.Key(Channel.IB, 115, true) } == 2
+                }
                 app.keyUp(RemoteKey.VOLUME_UP)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it == TvMessage.Key(Channel.IB, 115, false) }
+                }
                 advance(300)
                 assertEquals(2, host.received.count { it == TvMessage.Key(Channel.IB, 115, true) })
 
                 app.keyDown(RemoteKey.OK)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it == TvMessage.Key(Channel.IB, 28, true) } == 1
+                }
                 advance(600)
                 assertEquals(1, host.received.count { it == TvMessage.Key(Channel.IB, 28, true) })
                 app.keyUp(RemoteKey.OK)
@@ -127,8 +152,9 @@ class RemoteAcceptanceTest {
                 assertTrue(host.received.none { it is TvMessage.Key && it.code == 116 })
 
                 app.confirmPower()
-                advance(100)
-                assertTrue(host.received.any { it == TvMessage.Key(Channel.IB, 116, true) })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it == TvMessage.Key(Channel.IB, 116, true) }
+                }
             }
         }
 
@@ -141,15 +167,15 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env)
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
-                advance(10)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.TOUCHPAD }
 
                 app.touchpadMove(10, -5, app.state.value.remote.modeEpoch)
                 app.touchpadClick(app.state.value.remote.modeEpoch)
-                advance(100)
-
-                assertTrue(host.received.contains(TvMessage.MouseMove(10, -5)))
-                assertTrue(host.received.any { it is TvMessage.Key && it.code == 272 && it.pressed == true })
-                assertTrue(host.received.any { it is TvMessage.Key && it.code == 272 && it.pressed == false })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.contains(TvMessage.MouseMove(10, -5)) &&
+                        host.received.any { it is TvMessage.Key && it.code == 272 && it.pressed == true } &&
+                        host.received.any { it is TvMessage.Key && it.code == 272 && it.pressed == false }
+                }
             }
         }
 
@@ -168,9 +194,10 @@ class RemoteAcceptanceTest {
                 app.touchpadMove(10, 10, app.state.value.remote.modeEpoch)
                 app.keyDown(RemoteKey.UP)
                 app.keyUp(RemoteKey.UP)
-                advance(100)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it == TvMessage.Key(Channel.IDC, 19, null) }
+                }
                 assertTrue(host.received.none { it is TvMessage.MouseMove })
-                assertTrue(host.received.any { it == TvMessage.Key(Channel.IDC, 19, null) })
             }
         }
 
@@ -202,19 +229,28 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env)
                 app.setRemoteMode(RemoteMode.JOYSTICK)
-                advance(10)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.JOYSTICK }
 
                 app.joystick(
                     GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f),
                     modeEpoch = app.state.value.remote.modeEpoch,
                 )
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it is TvMessage.Joystick }
+                }
                 advance(50)
                 app.joystick(
                     GamepadAxes(leftX = 0f, leftY = 0f, rightX = 1f, rightY = 1f),
                     release = true,
                     modeEpoch = app.state.value.remote.modeEpoch,
                 )
-                advance(50)
+                awaitConditionWithoutAdvancingTime {
+                    host.received
+                        .filterIsInstance<TvMessage.Joystick>()
+                        .lastOrNull()
+                        ?.axes ==
+                        listOf(128, 128, 255, 255)
+                }
 
                 val last = host.received.filterIsInstance<TvMessage.Joystick>().last()
                 assertEquals(listOf(128, 128, 255, 255), last.axes)
@@ -234,7 +270,9 @@ class RemoteAcceptanceTest {
                     GamepadAxes(leftX = 0.09f, leftY = -0.09f, rightX = 0f, rightY = 0f),
                     modeEpoch = app.state.value.remote.modeEpoch,
                 )
-                advance(50)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it is TvMessage.Joystick }
+                }
 
                 val last = host.received.filterIsInstance<TvMessage.Joystick>().last()
                 assertEquals(listOf(128, 128, 128, 128), last.axes)
@@ -248,15 +286,20 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env)
                 app.setRemoteMode(RemoteMode.JOYSTICK)
-                advance(10)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.JOYSTICK }
                 app.joystick(
                     GamepadAxes(leftX = 1f, leftY = 1f, rightX = 1f, rightY = 1f),
                     modeEpoch = app.state.value.remote.modeEpoch,
                 )
-                advance(50)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.any { it is TvMessage.Joystick }
+                }
 
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
-                advance(200)
+                awaitCondition {
+                    app.state.value.remote.mode == RemoteMode.TOUCHPAD &&
+                        host.received.any { it == TvMessage.ChangeType(32) }
+                }
 
                 val messages = host.received
                 val changeIndex = messages.indexOfLast { it == TvMessage.ChangeType(32) }
@@ -272,13 +315,16 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env)
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
-                advance(10)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.TOUCHPAD }
 
                 repeat(10) { app.touchpadMove(1, 1, app.state.value.remote.modeEpoch) }
-                advance(1)
-                assertEquals(1, host.received.count { it is TvMessage.MouseMove })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it is TvMessage.MouseMove } == 1
+                }
                 advance(40)
-                assertEquals(2, host.received.count { it is TvMessage.MouseMove })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it is TvMessage.MouseMove } == 2
+                }
             }
         }
 
@@ -319,11 +365,11 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env)
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
-                advance(200)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.TOUCHPAD }
                 val staleEpoch = app.state.value.remote.modeEpoch
 
                 app.setRemoteMode(RemoteMode.KEYPAD)
-                advance(200)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.KEYPAD }
                 val movesBefore = host.received.count { it is TvMessage.MouseMove }
 
                 app.touchpadMove(9, 9, staleEpoch)
@@ -331,10 +377,11 @@ class RemoteAcceptanceTest {
                 assertEquals(movesBefore, host.received.count { it is TvMessage.MouseMove })
 
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
-                advance(200)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.TOUCHPAD }
                 app.touchpadMove(9, 9, app.state.value.remote.modeEpoch)
-                advance(100)
-                assertEquals(movesBefore + 1, host.received.count { it is TvMessage.MouseMove })
+                awaitConditionWithoutAdvancingTime {
+                    host.received.count { it is TvMessage.MouseMove } == movesBefore + 1
+                }
             }
         }
 
@@ -356,11 +403,11 @@ class RemoteAcceptanceTest {
                 advance(149)
                 assertEquals(1, host.modulePayloads(asrModule).size)
                 advance(1)
-                assertEquals(2, host.modulePayloads(asrModule).size)
+                awaitConditionWithoutAdvancingTime { host.modulePayloads(asrModule).size == 2 }
                 advance(149)
                 assertEquals(2, host.modulePayloads(asrModule).size)
                 advance(1)
-                assertEquals(3, host.modulePayloads(asrModule).size)
+                awaitConditionWithoutAdvancingTime { host.modulePayloads(asrModule).size == 3 }
 
                 val payloads = host.modulePayloads(asrModule).map { it.payload }
                 assertTrue(payloads[0].contains("record_start"))

@@ -114,20 +114,18 @@ class CastAndScreenshotAcceptanceTest {
 
                 host.dropConnections()
                 app.cast(CastAction.PAUSE)
-                advance(500)
-
-                assertEquals(connections + 1, host.received.count { it == TvMessage.CastConnectionAttempt })
-                assertTrue(host.received.contains(TvMessage.CastRequest("/pause")))
+                awaitCondition {
+                    host.received.count { it == TvMessage.CastConnectionAttempt } == connections + 1 &&
+                        host.received.contains(TvMessage.CastRequest("/pause"))
+                }
 
                 host.dropConnections()
                 app.cast(CastAction.PAUSE)
-                advance(500)
-
-                assertEquals(connections + 1, host.received.count { it == TvMessage.CastConnectionAttempt })
-                assertTrue(
+                awaitCondition {
                     app.state.value.notices
-                        .isNotEmpty(),
-                )
+                        .isNotEmpty()
+                }
+                assertEquals(connections + 1, host.received.count { it == TvMessage.CastConnectionAttempt })
             }
         }
 
@@ -148,17 +146,16 @@ class CastAndScreenshotAcceptanceTest {
                 // The TV records the next /play and swallows the answer by closing.
                 host.closeCastWithoutResponseTarget = "/play"
                 app.cast(CastAction.PLAY)
-                advance(2_000)
+                awaitCondition {
+                    app.state.value.notices
+                        .any { it.text.contains("未确认") }
+                }
 
                 // Exactly one such POST reached the TV: zero replay, with a notice shown.
                 assertEquals(playsBefore + 1, host.received.count { it == TvMessage.CastRequest("/play") })
                 assertEquals(
                     connectionsBefore,
                     host.received.count { it == TvMessage.CastConnectionAttempt },
-                )
-                assertTrue(
-                    app.state.value.notices
-                        .any { it.text.contains("未确认") },
                 )
 
                 // Only the next explicit operation rebuilds the channel and succeeds.
@@ -191,12 +188,11 @@ class CastAndScreenshotAcceptanceTest {
                 app.pickMedia(MediaKind.VIDEO)
                 awaitCondition { host.received.any { it is TvMessage.SetMedia } }
                 app.cast(CastAction.STOP)
-                advance(1_000)
-
                 // Stop is a real write on the live channel, not a pre-write rejection.
-                assertTrue(host.received.contains(TvMessage.CastRequest("/stop")), host.received.toString())
-                val remaining = Files.list(env.cacheDir.resolve("cast")).use { it.count() }
-                assertEquals(0, remaining)
+                awaitCondition {
+                    host.received.contains(TvMessage.CastRequest("/stop")) &&
+                        Files.list(env.cacheDir.resolve("cast")).use { it.count() } == 0L
+                }
 
                 // The same control channel stays usable: the next cast reuses it instead of
                 // being refused by a stale generation or forcing a reconnect.
