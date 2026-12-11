@@ -1,6 +1,6 @@
 # TVLink 架构
 
-本文描述重设计的目标架构。Android 客户端按[规格](spec.md)控制局域网上的一台电视，应用事件共用一个串行回合，每类状态有一个所有者。入口切换与旧实现退出见 [R6 发布门禁](redesign/plan.md#r6-发布门禁)。旧实现的协议与行为依据见[盘点](redesign/inventory.md)。
+本文描述 TVLink 的五模块架构。Android 客户端按[规格](spec.md)控制局域网上的一台电视，应用事件共用一个串行回合，每类状态有一个所有者。线协议与固件实测依据见 [docs/re](re/README.md) 与[真机实测记录](history/device-validation-2026-07.md)。
 
 ## 模块
 
@@ -44,25 +44,25 @@ Host 与 Acceptance 通过 `PlatformServices` 提供输入，通过 `createApp` 
 
 ## 隐藏知识的归属
 
-| 知识（inventory §3 簇） | 所有者 |
+| 知识主题 | 所有者 |
 |---|---|
-| IDC/IB 帧格式、固定端口、魔数、版本域、报文体（3.1、3.9） | Protocol |
-| IDC 失步拆连/跳帧、写 FIFO 配额、周期心跳、IB 批次与保活、单 Socket 握手时序（3.1） | Protocol |
-| VConn 寿命、`selectionId`、重连恢复策略、模块实例、当前选台路由（3.1、3.2） | DeviceLink |
-| mDNS 解析怪癖、子网窗口、扫描世代、候选合并（3.3） | DeviceLink |
-| Android 网络身份观测、组播锁、权限（3.3、3.8） | Host。SSID 可缺失。 |
-| 遥控模式映射、点击路由、回中过渡、`InputSession`（3.4） | Remote |
-| 震动绕过系统开关（3.4） | Host |
-| 投屏端口、整数速率、轮询、控制帧解析、HTTP 供片与缓存清理（3.5） | Cast |
-| 系统属性（3.6） | SystemProperties；报文编解码归 Protocol |
-| ASR 会话（3.6） | TextCommand |
-| RPM 流程、分页、安装结果、槽位、卸载令牌（3.7） | Apps |
-| 历史格式、原子写、一次性提议、关闭尾写、IDC 补写（3.7） | History |
-| 截屏版本门、请求关联、连拍、图片预算、保存（3.7） | Screenshot |
-| 返回键、提示标识与确认、seek 乐观更新、页面访问身份、主线程解码（3.8） | AppControl（回合/提示/seek）、Host（返回键/图片解码/页面） |
-| 固件与逆向事实（3.9） | 线协议事实归 Protocol，设备端点与扫描策略归 DeviceLink，投屏、应用和 ASR 归各自领域。原始证据留在 `docs/re`。 |
+| IDC/IB 帧格式、固定端口、魔数、版本域、报文体 | Protocol |
+| IDC 失步拆连/跳帧、写 FIFO 配额、周期心跳、IB 批次与保活、单 Socket 握手时序 | Protocol |
+| VConn 寿命、`selectionId`、重连恢复策略、模块实例、当前选台路由 | DeviceLink |
+| mDNS 解析怪癖、子网窗口、扫描世代、候选合并 | DeviceLink |
+| Android 网络身份观测、组播锁、权限 | Host。SSID 可缺失。 |
+| 遥控模式映射、点击路由、回中过渡、`InputSession` | Remote |
+| 震动绕过系统开关 | Host |
+| 投屏端口、整数速率、轮询、控制帧解析、HTTP 供片与缓存清理 | Cast |
+| 系统属性 | SystemProperties；报文编解码归 Protocol |
+| ASR 会话 | TextCommand |
+| RPM 流程、分页、安装结果、槽位、卸载令牌 | Apps |
+| 历史格式、原子写、一次性提议、关闭尾写、IDC 补写 | History |
+| 截屏版本门、请求关联、连拍、图片预算、保存 | Screenshot |
+| 返回键、提示标识与确认、seek 乐观更新、页面访问身份、主线程解码 | AppControl（回合/提示/seek）、Host（返回键/图片解码/页面） |
+| 固件与逆向事实 | 线协议事实归 Protocol，设备端点与扫描策略归 DeviceLink，投屏、应用和 ASR 归各自领域。原始证据留在 `docs/re`。 |
 
-每条隐藏知识归入其所在簇的模块；同一事实不在两个模块各存一份。
+每条隐藏知识归入其所属模块；同一事实不在两个模块各存一份。
 
 ## 设计倾向
 

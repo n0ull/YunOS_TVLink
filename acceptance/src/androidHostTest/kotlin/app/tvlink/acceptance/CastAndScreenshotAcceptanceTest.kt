@@ -436,8 +436,7 @@ class CastAndScreenshotAcceptanceTest {
                 assertEquals(CaptureAvailability.UNKNOWN, app.state.value.screenshot.availability)
                 host.queueScreenshot(jpeg(0x00FF00))
                 app.capture()
-                advance(1_000)
-                assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                awaitCondition { host.received.count { it is TvMessage.ScreenshotRequest } == 1 }
                 assertTrue(
                     app.state.value.notices
                         .any { it.text.contains("未知") },
@@ -455,11 +454,11 @@ class CastAndScreenshotAcceptanceTest {
                 host.queueScreenshot(frame)
                 app.openMore(MorePage.SCREENSHOT)
                 app.capture()
-                advance(1_000)
+                awaitCondition { app.state.value.screenshot.displayedId != null }
                 val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
 
                 app.saveScreenshot(displayedId)
-                advance(1_000)
+                awaitCondition { Files.list(env.picturesDir).use { it.count() } == 1L }
 
                 val saved = Files.list(env.picturesDir).use { it.toList() }.single()
                 assertContentEquals(frame, Files.readAllBytes(saved))
@@ -476,7 +475,7 @@ class CastAndScreenshotAcceptanceTest {
                 host.queueScreenshot(previewFrame)
                 app.openMore(MorePage.SCREENSHOT)
                 app.capture()
-                advance(1_000)
+                awaitCondition { app.state.value.screenshot.displayedId != null }
                 val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
                 assertEquals(displayedId, app.state.value.screenshot.latestId)
 
@@ -486,7 +485,10 @@ class CastAndScreenshotAcceptanceTest {
                 val latestFrame = jpeg(0x00FF00)
                 host.queueScreenshot(latestFrame)
                 app.capture()
-                advance(1_000)
+                awaitCondition {
+                    val latest = app.state.value.screenshot.latestId
+                    latest != null && latest != displayedId
+                }
 
                 assertEquals(displayedId, app.state.value.screenshot.displayedId)
                 val latestId = assertNotNull(app.state.value.screenshot.latestId)
@@ -495,7 +497,7 @@ class CastAndScreenshotAcceptanceTest {
                 assertContentEquals(latestFrame, assertNotNull(app.screenshotBytes(latestId)))
 
                 app.saveScreenshot(displayedId)
-                advance(1_000)
+                awaitCondition { Files.list(env.picturesDir).use { it.count() } == 1L }
 
                 val saved = Files.list(env.picturesDir).use { it.toList() }.single()
                 assertContentEquals(previewFrame, Files.readAllBytes(saved))

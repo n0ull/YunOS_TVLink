@@ -14,8 +14,6 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 | `docs/adr/0001`–`0006` | 原理说明（ADR） | 开发者 | 不可逆的架构与迁移决策（[0001](docs/adr/0001-io-threading-model.md)、[0002](docs/adr/0002-new-code-location.md)、[0003](docs/adr/0003-reusable-code.md)、[0004](docs/adr/0004-data-migration.md)、[0005](docs/adr/0005-kmp-and-ui-stack.md)、[0006](docs/adr/0006-acceptance-test-isolation.md)） |
 | [docs/re/README.md](docs/re/README.md)（含 `01`、`02`、`04`、`05`） | 参考 | 协议维护者 | 原版 APK（v5.2.2）的线协议报文、版本门限与反编译出处 |
 | [docs/history/device-validation-2026-07.md](docs/history/device-validation-2026-07.md) | 参考 | 协议维护者 | 有日期的真机实测结果、端口校准与固件差异 |
-| [docs/redesign/plan.md](docs/redesign/plan.md) | 操作指南 | 维护者 | 重设计切片状态与 R6 发布门禁（门禁 #4 完成后评估退场） |
-| [docs/redesign/inventory.md](docs/redesign/inventory.md) | 参考 | 维护者 | 重设计期隐藏知识索引（其 §3 隐藏知识簇被 `docs/architecture.md` 引用） |
 | [AGENTS.md](AGENTS.md) | Agent 上下文 | AI Agent | 模块布局、验证命令、脚本工具、编码与 UI 约束、常见陷阱 |
 
 ## 模块布局
