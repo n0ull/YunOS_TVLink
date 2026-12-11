@@ -7,6 +7,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -183,7 +184,9 @@ internal class CastFeature(
     fun cancelPreparation() {
         control.requireTurn()
         if (isClosed) return
+        val current = preparation ?: return
         cancelCurrentPreparation()
+        if (clearPreparation(current)) publish()
     }
 
     fun cast(
@@ -439,7 +442,9 @@ internal class CastFeature(
                 publish()
             } else if (settleActivation(entry, reply, source.displayName)) {
                 playJob?.cancel()
-                playJob = scope.launch { playConfirmed(channel, gen, entry) }
+                val job = scope.launch(start = CoroutineStart.LAZY) { playConfirmed(channel, gen, entry) }
+                playJob = job
+                job.start()
             }
         }
     }

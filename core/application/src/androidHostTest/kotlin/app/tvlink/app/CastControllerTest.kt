@@ -136,8 +136,10 @@ internal class ScriptedCastServer : AutoCloseable {
             val recorded = readRequest(reader)
             val keepGoing =
                 recorded != null &&
-                    dispatch(output, reader, recorded, isFirstOnConnection)
-                        .also { requests += recorded }
+                    run {
+                        requests += recorded
+                        dispatch(output, reader, recorded, isFirstOnConnection)
+                    }
             isFirstOnConnection = false
             if (!keepGoing) break
         }
