@@ -129,8 +129,18 @@ class FakeHost(
         dropConnection(Channel.IDC)
         dropConnection(Channel.IB)
         val cast =
-            synchronized(castSockets) { castSockets.toList() }
+            synchronized(castSessions) { castSessions.keys.toList() }
         cast.forEach { runCatching { it.close() } }
+    }
+
+    override fun dropCastConnections() {
+        val sessions = synchronized(castSessions) { castSessions.entries.toList() }
+        sessions.forEach { (socket, _) -> runCatching { socket.shutdownOutput() } }
+        sessions.forEach { (socket, closed) ->
+            if (!closed.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                runCatching { socket.close() }
+            }
+        }
     }
 
     fun dropConnection(channel: Channel) {
@@ -592,7 +602,7 @@ class FakeHost(
 
     override val castPort: Int = castServerSocket.localPort
     private val castServerRunning = AtomicBoolean(true)
-    private val castSockets = mutableSetOf<Socket>()
+    private val castSessions = mutableMapOf<Socket, CountDownLatch>()
 
     private val castServerThread =
         Thread({ serveCast() }, "acceptance-tv-cast-$ip").apply {
@@ -603,7 +613,7 @@ class FakeHost(
     fun closeCastServer() {
         if (castServerRunning.compareAndSet(true, false)) {
             runCatching { castServerSocket.close() }
-            synchronized(castSockets) { castSockets.toList() }.forEach { runCatching { it.close() } }
+            synchronized(castSessions) { castSessions.keys.toList() }.forEach { runCatching { it.close() } }
             castServerThread.interrupt()
         }
     }
@@ -619,15 +629,17 @@ class FakeHost(
                     return
                 }
             record(TvMessage.CastConnectionAttempt)
-            synchronized(castSockets) { castSockets += socket }
+            val closed = CountDownLatch(1)
+            synchronized(castSessions) { castSessions[socket] = closed }
             Thread({
                 try {
                     handleCastSession(socket)
                 } catch (_: Exception) {
                     // Client disconnect is an expected way for a cast session to end.
                 } finally {
-                    synchronized(castSockets) { castSockets.remove(socket) }
+                    synchronized(castSessions) { castSessions.remove(socket) }
                     runCatching { socket.close() }
+                    closed.countDown()
                 }
             }, "acceptance-tv-cast-io-$ip").apply {
                 isDaemon = true

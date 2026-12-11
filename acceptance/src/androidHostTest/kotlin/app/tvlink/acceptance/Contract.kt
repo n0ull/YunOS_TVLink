@@ -78,6 +78,9 @@ interface Host {
 
     fun dropConnections()
 
+    /** Closes only the scripted TV's cast control sockets and waits for the peer close. */
+    fun dropCastConnections() = dropConnections()
+
     fun queueScreenshot(jpeg: ByteArray)
 
     fun queueAppsPage(page: AppsPage)

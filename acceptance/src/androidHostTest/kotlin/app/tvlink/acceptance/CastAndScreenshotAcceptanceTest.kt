@@ -58,7 +58,9 @@ class CastAndScreenshotAcceptanceTest {
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
-                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                awaitCondition {
+                    app.state.value.cast.title == "clip.mp4" && host.received.any { it is TvMessage.SetMedia }
+                }
                 host.playbackPositionMs = 10_000
                 host.playbackDurationMs = 120_000
 
@@ -109,17 +111,21 @@ class CastAndScreenshotAcceptanceTest {
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
-                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                awaitCondition {
+                    app.state.value.cast.title == "clip.mp4" &&
+                        host.received.contains(TvMessage.CastRequest("/play"))
+                }
                 val connections = host.received.count { it == TvMessage.CastConnectionAttempt }
 
-                host.dropConnections()
+                host.dropCastConnections()
                 app.cast(CastAction.PAUSE)
                 awaitCondition {
                     host.received.count { it == TvMessage.CastConnectionAttempt } == connections + 1 &&
-                        host.received.contains(TvMessage.CastRequest("/pause"))
+                        host.received.contains(TvMessage.CastRequest("/pause")) &&
+                        app.state.value.cast.playState == "paused"
                 }
 
-                host.dropConnections()
+                host.dropCastConnections()
                 app.cast(CastAction.PAUSE)
                 awaitCondition {
                     app.state.value.notices
@@ -186,7 +192,9 @@ class CastAndScreenshotAcceptanceTest {
                 env.picker.next = MediaSource("clip.mp4", "video/mp4", ByteArray(1024) { it.toByte() })
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
-                awaitCondition { host.received.any { it is TvMessage.SetMedia } }
+                awaitCondition {
+                    app.state.value.cast.title == "clip.mp4" && host.received.any { it is TvMessage.SetMedia }
+                }
                 app.cast(CastAction.STOP)
                 // Stop is a real write on the live channel, not a pre-write rejection.
                 awaitCondition {
