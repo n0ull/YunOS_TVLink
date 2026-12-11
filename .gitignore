@@ -43,4 +43,3 @@ tools/
 # AI skills
 .agents/skills/
 /skills-lock.json
-workflow/

@@ -14,7 +14,7 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 | `docs/adr/0001`–`0006` | 原理说明（ADR） | 开发者 | 不可逆的架构与迁移决策（[0001](docs/adr/0001-io-threading-model.md)、[0002](docs/adr/0002-new-code-location.md)、[0003](docs/adr/0003-reusable-code.md)、[0004](docs/adr/0004-data-migration.md)、[0005](docs/adr/0005-kmp-and-ui-stack.md)、[0006](docs/adr/0006-acceptance-test-isolation.md)） |
 | [docs/re/README.md](docs/re/README.md)（含 `01`、`02`、`04`、`05`） | 参考 | 协议维护者 | 原版 APK（v5.2.2）的线协议报文、版本门限与反编译出处 |
 | [docs/history/device-validation-2026-07.md](docs/history/device-validation-2026-07.md) | 参考 | 协议维护者 | 有日期的真机实测结果、端口校准与固件差异 |
-| [AGENTS.md](AGENTS.md) | Agent 上下文 | AI Agent | 模块布局、验证命令、脚本工具、编码与 UI 约束、常见陷阱 |
+| [AGENTS.md](AGENTS.md) | Agent 上下文 | AI Agent | 模块布局、验证命令、脚本工具、变更分级、编码与 UI 约束、常见陷阱 |
 
 ## 模块布局
 
@@ -65,3 +65,12 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 - **测试纪律**：模块测试必须使用真实 `ControlLoop`，不把回合守卫换成恒通过 fake；不把可控替身通过当成真实回环传输通过；断言公开可观察行为，不冻结私有实现细节。
 - **UI 固定约束（`:androidApp`）**：连接后固定 3 Tab（遥控／投屏／更多；截屏／应用／设置收进更多）；青色 seed `#0E7490`，跟随系统深浅色，遥控 Tab 恒深；使用系统字体、不做动态取色；不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`，图标沿用 `AppIcons` 本地 Material Symbols Rounded 向量。
 - **协议证据陷阱**：`tools/` 是 `.gitignore` 忽略的本地研究目录，不是构建依赖；旧 Go/Python 工具注释曾存在 IB 魔数十六进制转写错误，协议事实一律以 [docs/re/README.md](docs/re/README.md) 与 [docs/history/device-validation-2026-07.md](docs/history/device-validation-2026-07.md) 为准。
+
+## 变更分级与工作纪律
+
+- **A 级（任务内、不改契约）**：直接执行，跑对应最小反馈命令验证。
+- **B 级（任务内破坏性变更）**：可执行，交付时写明变更契约、影响模块与验证方式。
+- **C 级（跨模块、改公共契约或新建文档地图外文件）**：先提方案（含影响范围、验证与迁移步骤），确认后再执行；遇到影响契约、数据、安全或不可逆操作的阻塞型未决问题时同样先确认。
+- **默认删除，不留仓内兼容**：新实现替代旧实现时，同次变更改全仓调用方并删除旧实现、测试、配置与死代码；仅外部调用方、历史数据或分阶段过渡在边界保留兼容并标 `COMPAT(<到期条件>): <原因>`。
+- **检查与范围守恒**：修根因而不靠删除、跳过或削弱测试/lint/架构检查过关；顺带发现的无关问题只在交付回复中指出，不混入本次修改。
+- **按需独立审查**：日常 A 级修改由当前代理自检；B/C 级或复杂改动按需新开独立上下文（审查子代理或 `codex_review`），仅基于任务目标、相关契约、实际 diff 与验证证据复核。
