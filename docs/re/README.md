@@ -1,24 +1,22 @@
 # 协议与逆向证据
 
-对象：`com.yunos.tvhelper.apk` v5.2.2（versionCode 2100500202，minSdk 21 / targetSdk 26）。原分析使用apktool解资源与jadx解Java，共约890个自有类；不包含第三方SDK布局的UI清单。
-TVLink据此实现原创的局域网客户端，不复制代码、素材或商标。反编译能说明原App发送/解析什么，不能单独证明电视固件支持什么。
+分析对象：`com.yunos.tvhelper` v5.2.2（`versionCode` 2100500202，`minSdk` 21 / `targetSdk` 26，原 APK SHA-256：`0f511b9ee0b2725185a4887c8bb9e4048791019ce6bd6640ef09ba61ab29708f`），由 apktool 解资源、jadx 反编译约 890 个自有 Java 类得到。TVLink 据此编写原创局域网客户端，不复制原 App 代码、素材或商标。
 
-| 修改主题 | 权威材料 |
+本目录仅保留与 TVLink 局域网范围相关的线协议事实；原 App 的云端业务（mtop/ACCS/Weex）、BLE 配网、魔投设置、体感与 IME 不在产品范围内（见[产品规格](../spec.md#5-非目标)）。
+
+## 索引
+
+| 修改主题 | 参考文档 |
 |---|---|
-| mDNS、IDC发现/登录、身份与心跳 | [01 发现与连接](01-device-discovery.md) |
-| IB、键码、路由、IME、输入 | [02 遥控](02-remote-control.md) |
-| MagicCast BLE、在线Dongle设置、ASR | [03 Dongle与语音](03-dongle-ble-asr.md) |
-| Cast控制、HTTP供片、截图 | [04 投屏与截图](04-local-projection-screenshot.md) |
-| RPM、VConn、Cmd及LAN鉴权 | [05 IDC业务](05-idc-modules.md) |
-| 原App mtop、签名、账号、推送 | [云端参考](reference/cloud-services.md) |
-| 原App Activity、布局与导航 | [UI参考](reference/original-ui.md) |
-
-主要链路是发现后使用IDC控制/模块通道、IB输入、Cast控制及本地HTTP供片；BLE仅用于配件配网。具体端口、帧和版本阈值只在所属报告维护。
-IDC直发Cmd与VConn业务并列，不能把所有局域网业务都当成VConn。原App云端链路依赖mtop、SecurityGuard、ACCS及远程页面；其存在不扩大TVLink范围。
+| mDNS、网段探测、IDC 帧格式、握手与心跳 | [01 设备发现与 IDC 基础协议](01-device-discovery.md) |
+| IB 帧格式、键码、触控板、摇杆、方向盘与 IDC 按键回退 | [02 遥控协议](02-remote-control.md) |
+| Cast 控制协议、本地 HTTP 供片与 IDC 截屏 | [04 本地投屏与截屏](04-local-projection-screenshot.md) |
+| RPM 应用管理、ASR 文本指令、IDC 直发 Cmd 与 LAN 鉴权 | [05 IDC 业务模块](05-idc-modules.md) |
+| 有日期的真机实测与固件差异 | [2026 年 7–8 月设备验证记录](../history/device-validation-2026-07.md) |
 
 ## 证据边界
 
-修改协议前读取对应报告，保留反编译出处、捕获日期、设备与固件；不能用新架构假设改写线上事实。
-“本地写完”“电视确认”“观察到画面”和“本地stub通过”分别记录。未知项留在所属主题，不升级为全固件兼容或不可用的结论。
-有日期的实测见[2026 年 7 月设备记录](../history/device-validation-2026-07.md)。
-兼容性判断使用具体握手与运行证据。现行 IDC 明文协商的适用范围见[客户端契约](../architecture/connection.md#当前连接切片与迁移范围)。
+- 反编译只能证明原 App 发送或解析什么，不能单独证明所有电视固件支持该能力。
+- 端口、帧格式与版本门限只在所属报告维护，其他文档直接链接。
+- 区分「本地写完」「电视确认」「观察到画面」与「本地 stub 通过」；未确认项留在所属文档，不升级为全固件结论。
+- TVLink 现行 IDC 仅使用 `ver=0` 明文登录，强制 `ver=1` 加密固件不受支持（见[01 报告](01-device-discovery.md)与[产品规格](../spec.md#5-非目标)）。

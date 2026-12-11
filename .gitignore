@@ -6,6 +6,7 @@ build/
 clients/*/bin/
 core/*/bin/
 features/*/bin/
+acceptance/bin/
 .kotlin/
 *.log
 

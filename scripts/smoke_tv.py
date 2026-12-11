@@ -1,4 +1,4 @@
-"""A bounded loopback peer for desktop smoke tests, using the repository's wire constants."""
+"""A bounded loopback peer for smoke tests, using the repository's wire constants."""
 
 import base64
 from collections import Counter
@@ -38,12 +38,18 @@ def string_constant(relative, pattern):
     return matches[0]
 
 
-IDC = constants("core/protocol/src/main/kotlin/app/tvlink/proto/idc/IdcPackets.kt")
-IB = constants("core/protocol/src/main/kotlin/app/tvlink/proto/ib/IbData.kt")
-RPM_SOURCE = "features/apps/src/main/kotlin/app/tvlink/apps/RpmCodec.kt"
+IDC = constants("core/protocol/src/commonMain/kotlin/app/tvlink/protocol/IdcCodec.kt")
+IB = constants("core/protocol/src/commonMain/kotlin/app/tvlink/protocol/IbCodec.kt")
+RPM_SOURCE = "core/application/src/androidMain/kotlin/app/tvlink/app/RpmCodec.kt"
 RPM = constants(RPM_SOURCE)
-MODULE_NAME = string_constant(RPM_SOURCE, r'val key = IdcModuleKey\("([^"\n]+)"\)')
+MODULE_NAME = string_constant(RPM_SOURCE, r'ModuleKey\(name = "([^"\n]+)"')
 WAKE_ACTION = string_constant(RPM_SOURCE, r'const val WAKE_ACTION = "([^"\n]+)"')
+SCREENSHOT_MIN_RCS_VERSION = int(
+    string_constant(
+        "core/application/src/androidMain/kotlin/app/tvlink/app/ScreenshotService.kt",
+        r"SCREENSHOT_MIN_RCS_VERSION\s*=\s*([\d_]+)",
+    ).replace("_", "")
+)
 
 
 def json_bytes(value):
@@ -218,7 +224,7 @@ class SmokeTv:
             body = self._read(peer, total - IDC.HEADER_LEN)
             if kind == IDC.ID_LOGIN_REQ:
                 info = {"dev_name": "TVLink smoke peer", "dev_model": "Local fixture", "dev_ddhparamkeys": []}
-                send(IDC.ID_LOGIN_RESP, struct.pack(">iii", IDC.SCREENSHOT_MIN_RCS_VERSION, KEY, 0) + lp(json_bytes(info)))
+                send(IDC.ID_LOGIN_RESP, struct.pack(">iii", SCREENSHOT_MIN_RCS_VERSION, KEY, 0) + lp(json_bytes(info)))
                 self._record("idc_login")
             elif kind == IDC.ID_HEARTBEAT:
                 send(kind, body)

@@ -1,58 +1,69 @@
-# TVLink 架构与契约
+# TVLink 架构
 
-按任务进入所属领域的契约和源码。各契约仅记录唯一的现行设计与验证入口。各 Gradle 逻辑模块通过 [settings.gradle.kts](../settings.gradle.kts) 映射到 `clients/`、`core/` 与 `features/`。 [正常产品入口](../README.md#当前产品基准) · [协议证据](re/README.md)
+本文描述 TVLink 的五模块架构。Android 客户端按[规格](spec.md)控制局域网上的一台电视，应用事件共用一个串行回合，每类状态有一个所有者。线协议与固件实测依据见 [docs/re](re/README.md) 与[真机实测记录](history/device-validation-2026-07.md)。
 
-## 设计目的与判断方式
+## 模块
 
-可靠地控制Android/Desktop同一局域网中的YunOS设备。一次常见修改应能在所属模块和少量明确依赖内理解责任、完成改动，并由可运行反馈指出违反的承诺。
-模块需要集中隐藏实际复杂性；缩短任务描述、限制阅读文件数不能代替模块深度。跨模块调整允许，但必须明确旧承诺、新承诺、拥有者、消费者和需要更新的反馈。
-若实现必须绕接口、复制状态或增加协调层，应修订接口或领域划分，必要时推翻已经投入的方案。
-
-用正常产品切片、实际差异和可运行反馈比较设计。形式化证明路线已终止，不再单独维护证明模型。
-
-## 职责与阅读入口
-
-普通修改从一行开始，沿实际调用阅读明确依赖。按变更选[运行反馈](architecture/change-feedback.md#运行反馈与成本)。
-
-| 变更内容 | 拥有者与契约 | 源码起点 |
+| 模块 | Gradle | 职责 · 公共接口 · 拥有的状态 · 允许依赖 |
 |---|---|---|
-| 应用装配、导航、共同提交 | AppViewModel 以 StateFlow 暴露 `AppView` 与带单调序号的全局提示 `AppNotice` 并管理服务生命周期；AppStore 发布不可变应用快照并维护启动恢复资格。 [应用协作](architecture/application.md) | [AppViewModel](../clients/shared/src/jvmCommonMain/kotlin/app/tvlink/ui/AppViewModel.kt) · [AppStore](../core/application/src/main/kotlin/app/tvlink/application/AppStore.kt) |
-| 选台、首连、重连、会话许可 | Connection 管理目标和 IDC／IB 的独立寿命。 [Connection](architecture/connection.md) | [DeviceSelection](../core/connection/src/main/kotlin/app/tvlink/device/DeviceSelection.kt) |
-| IDC／IB 报文与阻塞传输 | protocol 管理线格式和传输。 [RE](re/README.md) · [I/O 契约](adr/0001-io-threading-model.md) | [IdcConnection](../core/protocol/src/main/kotlin/app/tvlink/proto/idc/IdcConnection.kt) · [IbChannel](../core/protocol/src/main/kotlin/app/tvlink/proto/ib/IbChannel.kt) |
-| 遥控模式、连续输入、文字输入 | remote 持有模式控制、输入流与 IME，shared 保留提示翻译与 UI。 [Remote](architecture/remote.md) | [RcController](../features/remote/src/main/kotlin/app/tvlink/device/RcController.kt) · [InputSession](../features/remote/src/main/kotlin/app/tvlink/device/InputSession.kt) · [ImeController](../features/remote/src/main/kotlin/app/tvlink/device/ImeController.kt) |
-| 投屏控制、媒体替换和 HTTP 供片 | cast 持有 CastFeature、CastPicker、控制通道、HTTP 供片与媒体缓存引用计数；shared 仅保留页面收集与平台选媒桥接。 [Cast](architecture/cast.md) | [CastFeature](../features/cast/src/main/kotlin/app/tvlink/cast/CastFeature.kt) |
-| 原生选媒与缓存交接 | 平台适配器向 Cast 交付准备结果。 [平台媒体](architecture/media-access.md) | [Android 选媒](../clients/shared/src/androidMain/kotlin/app/tvlink/ui/widgets/PlatformPicker.android.kt) · [桌面选媒](../clients/shared/src/desktopMain/kotlin/app/tvlink/ui/widgets/PlatformPicker.desktop.kt) |
-| 截图期限、请求关联、保存交接 | Screenshot 管理请求、图片和读取额度。 [Screenshot](architecture/screenshot.md) | [Screenshot](../features/screenshot/src/main/kotlin/app/tvlink/screenshot/Screenshot.kt) |
-| 应用操作、RPM 就绪、分页和刷新 | Apps 管理请求和设备观察。 [Apps](architecture/apps.md) | [Apps](../features/apps/src/main/kotlin/app/tvlink/apps/Apps.kt) |
-| 属性查询、ASR、Dongle 设置 | 各 IDC 业务持有自己的请求和观察。 [IDC 业务](architecture/idc-business.md) | [idc-business](../features/idc-business/src/main/kotlin/app/tvlink/device/) |
-| 扫描、候选与解析 | discovery 持有扫描寿命、mDNS 解析与 Wi‑Fi 路由状态机，向选台入口交付解析后的候选。 [Discovery](architecture/discovery.md) | [Discovery](../features/discovery/src/main/kotlin/app/tvlink/discovery/Discovery.kt) |
-| 历史和启动恢复 | History 处理一次恢复提议、原子存储和尾写。 [History](architecture/history.md) | [History](../features/history/src/main/kotlin/app/tvlink/history/History.kt) |
-| BLE 配网 | Provisioning 管理配网序列，Android 桥持有原生扫描与 GATT。 [Provisioning](architecture/provisioning.md) | [Provisioning](../features/provisioning/src/main/kotlin/app/tvlink/dongle/Provisioning.kt) · [DongleBlePairer](../clients/shared/src/androidMain/kotlin/app/tvlink/dongle/DongleBlePairer.kt) |
-| 应用退出和资源交接 | AppStore 汇总关闭，实际资源由各拥有者结算。 [生命周期](architecture/lifecycle.md) | [AppStore.requestClose](../core/application/src/main/kotlin/app/tvlink/application/AppStore.kt) · [双端宿主](../README.md#当前产品基准) |
+| Protocol | `:protocol` | 拥有 IDC/IB 线协议编解码、IP 字面量校验与规范化，以及每条 Socket 的握手、读取、写 FIFO、心跳／保活与写出结算（`IdcCodec`、`IbCodec`、`IpLiterals`、`IdcTransport`、`IbTransport`）。无项目依赖。 |
+| DeviceLink | `:connection` | 通过 `Discovery` 提供发现，通过 `DeviceSelection` 提供选台和通道访问。拥有 `selectionId`、IDC/IB 当前会话与重连调度、IB 在途写入额度、模块实例、扫描世代、Wi-Fi 身份与有效路由。依赖 Protocol。 |
+| AppControl | `:application` | 通过 `createApp`、`PlatformServices` 和 `TvLinkApp` 装配应用并接收动作。拥有 `ControlLoop`、`AppSnapshot`（回合末单次发布）、导航、提示队列、启动恢复资格和关闭流程。依赖 DeviceLink、Protocol。 |
+| Remote | `:application` | 拥有按键、触控板、手柄、方向盘的模式意图、手势代际和连续输入（`RcController`、`InputSession`）。在应用回合内使用 DeviceLink 通道。 |
+| Cast | `:application` | 拥有投屏控制、选媒、HTTP 供片与缓存生命周期（`CastFeature`、`CastController`、`MediaHttpServer`）。使用 DeviceLink 提供的当前选台有效路由生成对应地址族的媒体 URL，按规范化地址校验来源。接收可分段读取、可关闭的媒体来源。 |
+| Screenshot | `:application` | 截屏请求、有界图片缓存（保留当前预览与最新帧）与保存（`ScreenshotService`）；拥有请求 ID、帧状态与图片预算；同上 |
+| Apps | `:application` | RPM 模块、列表、副作用与 RPM 编解码（`Apps`）；拥有模块就绪、列表、操作槽、卸载确认；同上 |
+| TextCommand | `:application` | 文本指令会话与 ASR 编解码（`AsrTextService`）；拥有 ASR 会话；在 AppControl 回合内使用 DeviceLink 访问（同一模块内） |
+| SystemProperties | `:application` | 系统属性查询（`SysPropService`）：只读校验、应答匹配与超时；报文类型沿用 Protocol 的 IDC 编解码；拥有属性请求；同上 |
+| History | `:application` | 唯一一条最近目标记录（`HistoryStore`）；拥有记录与写入结果；IDC 补写沿用同一选台标识，用户忘记历史后丢弃旧补写；同上 |
+| Host | `:androidApp` | Android 入口和 Compose 宿主（`MainActivity`、`TvLinkHost`）。管理权限、Activity 生命周期、组播锁和 Compose 瞬时状态，提供系统网络观测。依赖 AppControl。 |
+| Acceptance | `:acceptance` | 提供平台替身和回环电视，通过 AppControl 的产品接口验证外部行为。依赖 AppControl。 |
 
-壳拥有平台实现与宿主生命周期；共享UI使用动作、只读view及明确交接的输入/读取句柄。平台能力按实际消费者注入。
-协议模块负责具体编解码和阻塞传输，不拥有选台、页面或业务恢复政策；不增加通用Socket基类、Feature基类或Effect插件系统。
+## 依赖方向
 
-## 方案的核心约束
+```mermaid
+graph TD
+  host["Host :androidApp"] --> app["AppControl :application"]
+  app --> link["DeviceLink :connection"]
+  app --> protocol["Protocol :protocol"]
+  link --> protocol
+  acceptance["Acceptance :acceptance"] --> app
+```
 
-首版工程基线采用按域独立拥有状态与能力的分工：Cast 通过 `permitsTarget` 统一目标许可，各 IDC 业务通过 `IdcAccess` 隔离原生连接。
+模块沿箭头依赖。DeviceLink 经 AppControl 提供的 `ControlAccess` 投递事件，由 `ControlLoop` 串行处理。
 
-每个领域保有唯一权威业务状态。AppStore 串行提交需要在同一版呈现的跨模块事实，或必须共同接纳或撤销的应用资格。先提交不可变 AppView，再安排已接纳的外部工作。 [参与条件和参与表](architecture/application.md)
+Host 与 Acceptance 通过 `PlatformServices` 提供输入，通过 `createApp` 装配并使用 `TvLinkApp` 执行动作、观察快照。生产发现由 DeviceLink 装配。回环验收直接选回环地址，通过 `ConnectionPorts` 覆盖端口，保持所选地址与实际拨号地址一致。
 
-固定来源和最终许可足以保障正确性时，模块在自己的入口和寿命内推进业务。InputSession 持有键边沿、合并段和释放预留。应用提供页面、目标或关闭等约定的交接事实。
+## 不变式
 
-选台有独立selectionId；同IP重选也建立新身份。恢复连接不新建选台；attemptId、connectionId、operationId、模块实例和媒体引用各有寿命。
-发现信息不能替代实际连接事实；没有可靠证据时不强行建立全局DeviceId。运行期身份不持久化、不复用。
-所有选台入口并行首次尝试IDC/IB；能力独立开放，首连失败不自动重试。具体恢复和手动策略由Connection维护。
-业务操作固定发起时的来源，不在晚回/执行时重新取“当前电视”。最终许可与同步撤销共享短同步点，I/O在锁外；已获许可的字节不承诺回收。
+- 领域所有者在应用回合内变更业务状态。`AppSnapshot` 在每个回合结束时统一刷新一次，供界面读取。
+- 每个职责由其所属模块提供单一实现。平台能力优先通过接口注入，`expect`/`actual` 仅用于缺少公共接口的极小原语。
+- DeviceLink 校验选台与会话，管理 IB 写入额度并交付类型化写出结果。Protocol 负责报文体编码并给出实际写出结果。Remote 依据写出结算推进输入流、已发送的按键和轴状态。
+- DeviceLink 持有一份有效 Wi-Fi 身份，合并 Host 发来的重复观测，作废旧扫描并发布一次失效通知。AppControl 在回合内按规格断开、提示与重扫。
+- 重试、业务截止和写出时间戳共用注入的 `MonotonicClock`。关闭时各领域立即停止当前任务与连接，AppControl 在 5 秒共同截止内等待历史尾写完成并通过 `CloseReport` 汇报历史持久化结果。
 
-Android Wi-Fi 路由失效在同一应用回合撤销启动恢复资格并断开当前选台，同步撤销 `permitsTarget` 并退回设备页，不再在旧 `selectionId` 上保留半活选台或单独的原路由许可。 [应用协作](architecture/application.md#当前产品切片) · [Connection 目标许可](architecture/connection.md#独立资源的目标许可)
+## 隐藏知识的归属
 
-结果须区分入队、已写出、电视确认与来源明确的观察。真实回显能关联才完成请求；无ID歧义不能靠本地代际伪造解决。
-资源、普通队列和等待者有界；关闭中仍计额度。共同关闭使用一个绝对deadline，失败如实报告并隔离，不能把取消Job说成已释放。
-所有限额是各拥有者可修订的工程政策，不是电视协议事实。
+| 知识主题 | 所有者 |
+|---|---|
+| IDC/IB 帧格式、固定端口、魔数、版本域、报文体 | Protocol |
+| IDC 失步拆连/跳帧、写 FIFO 配额、周期心跳、IB 批次与保活、单 Socket 握手时序 | Protocol |
+| VConn 寿命、`selectionId`、重连恢复策略、模块实例、当前选台路由 | DeviceLink |
+| mDNS 解析怪癖、子网窗口、扫描世代、候选合并 | DeviceLink |
+| Android 网络身份观测、组播锁、权限 | Host。SSID 可缺失。 |
+| 遥控模式映射、点击路由、回中过渡、`InputSession` | Remote |
+| 震动绕过系统开关 | Host |
+| 投屏端口、整数速率、轮询、控制帧解析、HTTP 供片与缓存清理 | Cast |
+| 系统属性 | SystemProperties；报文编解码归 Protocol |
+| ASR 会话 | TextCommand |
+| RPM 流程、分页、安装结果、槽位、卸载令牌 | Apps |
+| 历史格式、原子写、一次性提议、关闭尾写、IDC 补写 | History |
+| 截屏版本门、请求关联、连拍、图片预算、保存 | Screenshot |
+| 返回键、提示标识与确认、seek 乐观更新、页面访问身份、主线程解码 | AppControl（回合/提示/seek）、Host（返回键/图片解码/页面） |
+| 固件与逆向事实 | 线协议事实归 Protocol，设备端点与扫描策略归 DeviceLink，投屏、应用和 ASR 归各自领域。原始证据留在 `docs/re`。 |
 
-## 迁移与审查
+每条隐藏知识归入其所属模块；同一事实不在两个模块各存一份。
 
-工作改变参与范围时，按动作写出需要共同提交的事实、对应消费者、迁移方式和可运行反馈。 [应用协作](architecture/application.md#参与条件)
-局部变更使用所属模块反馈，契约变更同时核对编译边界和实际消费者。 [编译依赖](architecture/change-feedback.md#所有权与实际编译图) · [独立审查](architecture/change-feedback.md#独立审查)
+## 设计倾向
+
+模块少而深，只为规格场景设计；不做插件机制、通用框架或预留扩展点，出现真实痛点再拆分。
