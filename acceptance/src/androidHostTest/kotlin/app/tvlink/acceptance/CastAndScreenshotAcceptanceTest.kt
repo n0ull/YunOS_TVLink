@@ -65,6 +65,9 @@ class CastAndScreenshotAcceptanceTest {
                 host.playbackDurationMs = 120_000
 
                 app.seekTo(60_000)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.contains(TvMessage.CastRequest("/seek?value=60000"))
+                }
                 advance(1_000)
 
                 assertEquals(60_000, app.state.value.cast.positionMs)
@@ -87,7 +90,10 @@ class CastAndScreenshotAcceptanceTest {
                 awaitCondition { host.received.any { it is TvMessage.SetMedia } }
                 host.playbackState = "completed"
                 host.playbackPositionMs = host.playbackDurationMs
-                advance(5_000)
+                awaitCondition {
+                    app.state.value.cast.playState == "completed" &&
+                        Files.list(env.cacheDir.resolve("cast")).use { it.count() } == 0L
+                }
                 val pollsAfterCompletion = host.received.count { it == TvMessage.CastRequest("/playback-info") }
 
                 advance(5_000)
@@ -381,7 +387,10 @@ class CastAndScreenshotAcceptanceTest {
                 app.openMore(MorePage.SCREENSHOT)
 
                 app.capture()
-                advance(1_000)
+                awaitCondition {
+                    host.received.count { it is TvMessage.ScreenshotRequest } == 1 &&
+                        app.state.value.screenshot.received == 1
+                }
 
                 assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
                 assertNotNull(app.state.value.screenshot.latestId)

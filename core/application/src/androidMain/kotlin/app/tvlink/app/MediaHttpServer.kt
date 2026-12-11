@@ -34,33 +34,86 @@ internal class MediaHttpServer(
     ) {
         private val sockets = mutableSetOf<Socket>()
         private var isSealed = false
+        private var inFlight = 0
+        private var onDrained: (() -> Unit)? = null
 
         fun acquire(client: Socket): CastCacheReader? {
-            synchronized(this) { if (isSealed) return null }
-            val reader = openReader() ?: return null
-            val admitted =
+            val entered =
                 synchronized(this) {
                     if (isSealed) {
                         false
                     } else {
-                        sockets += client
+                        inFlight++
                         true
                     }
                 }
+            if (!entered) return null
+            val reader =
+                try {
+                    openReader()
+                } catch (error: Throwable) {
+                    finishInFlight()
+                    throw error
+                }
+            val admitted =
+                reader != null &&
+                    synchronized(this) {
+                        if (isSealed) {
+                            false
+                        } else {
+                            sockets += client
+                            true
+                        }
+                    }
             if (!admitted) {
-                runCatching { reader.close() }
+                if (reader != null) runCatching { reader.close() }
+                finishInFlight()
                 return null
             }
             return reader
         }
 
-        fun release(client: Socket) = synchronized(this) { sockets -= client }
+        fun release(
+            client: Socket,
+            reader: CastCacheReader,
+        ) {
+            synchronized(this) { sockets -= client }
+            runCatching { reader.close() }
+            finishInFlight()
+        }
 
-        fun closeAll(): List<Socket> =
+        fun closeAll(onDrained: (() -> Unit)? = null): List<Socket> {
+            val socketsToClose: List<Socket>
+            val drainNow: (() -> Unit)?
             synchronized(this) {
                 isSealed = true
-                sockets.toList().also { sockets.clear() }
+                socketsToClose = sockets.toList().also { sockets.clear() }
+                if (onDrained != null) {
+                    val previous = this.onDrained
+                    this.onDrained =
+                        if (previous == null) {
+                            onDrained
+                        } else {
+                            {
+                                previous()
+                                onDrained()
+                            }
+                        }
+                }
+                drainNow = if (inFlight == 0) this.onDrained.also { this.onDrained = null } else null
             }
+            drainNow?.invoke()
+            return socketsToClose
+        }
+
+        private fun finishInFlight() {
+            val drainNow =
+                synchronized(this) {
+                    inFlight--
+                    if (isSealed && inFlight == 0) onDrained.also { onDrained = null } else null
+                }
+            drainNow?.invoke()
+        }
     }
 
     private class Listener(
@@ -129,9 +182,16 @@ internal class MediaHttpServer(
         previous?.closeAll()?.forEach { runCatching { it.close() } }
     }
 
-    fun unregister(id: String) {
-        val removed = synchronized(lock) { registry.remove(id) } ?: return
-        removed.closeAll().forEach { runCatching { it.close() } }
+    fun unregister(
+        id: String,
+        onDrained: (() -> Unit)? = null,
+    ) {
+        val removed = synchronized(lock) { registry.remove(id) }
+        if (removed == null) {
+            onDrained?.invoke()
+            return
+        }
+        removed.closeAll(onDrained).forEach { runCatching { it.close() } }
     }
 
     fun start(
@@ -280,8 +340,7 @@ internal class MediaHttpServer(
         try {
             serveEntry(client, entry, method == "HEAD", rangeHeader.value, mediaReader)
         } finally {
-            entry.release(client)
-            mediaReader.close()
+            entry.release(client, mediaReader)
         }
     }
 

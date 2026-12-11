@@ -461,7 +461,9 @@ class ConnectionAcceptanceTest {
 
                 app.keyDown(RemoteKey.UP)
                 app.keyUp(RemoteKey.UP)
-                advance(100)
+                awaitConditionWithoutAdvancingTime {
+                    host.received.filterIsInstance<TvMessage.Key>().size == 2
+                }
                 val keys = host.received.filterIsInstance<TvMessage.Key>()
                 assertEquals(
                     listOf(

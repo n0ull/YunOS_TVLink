@@ -7,8 +7,8 @@ import app.tvlink.app.RawCandidate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -29,19 +29,18 @@ class LanDiscoveryInput(
         onMdnsFailed: () -> Unit,
         onFinished: () -> Unit,
     ): DiscoveryHandle {
-        lateinit var job: Job
-        job =
+        val job =
             scope.launch {
                 if (!lan.mdnsResponds) onMdnsFailed()
                 for (host in lan.hosts.toList()) {
                     classify(host)?.let { source ->
-                        if (job.isActive) {
+                        if (isActive) {
                             onCandidate(candidateFor(host, source))
                         }
                     }
                 }
                 finishGate()?.await()
-                if (job.isActive) onFinished()
+                if (isActive) onFinished()
             }
         return DiscoveryHandle { job.cancel() }
     }

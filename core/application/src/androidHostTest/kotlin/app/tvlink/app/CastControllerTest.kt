@@ -238,6 +238,14 @@ internal class ScriptedCastServer : AutoCloseable {
                 200 to "{}"
             }
 
+            "/volume" -> {
+                recorded.target
+                    .substringAfter("value=", "")
+                    .toIntOrNull()
+                    ?.let { playbackVolume = it }
+                200 to "{}"
+            }
+
             else -> {
                 200 to "{}"
             }

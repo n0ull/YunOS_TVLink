@@ -146,8 +146,8 @@ internal class CastFeature(
         val oldController = controller
         controller = null
         if (oldController != null) scope.launch { oldController.disconnect() }
-        mediaServer.stop()
         retireActiveMedia()
+        mediaServer.stop()
         isActivating = false
         serverInfo = null
         volume = 0
@@ -301,8 +301,8 @@ internal class CastFeature(
         cancelJobsAndPreparation()
         val old = controller
         controller = null
-        mediaServer.shutdown()
         retireActiveMedia()
+        mediaServer.shutdown()
         isActivating = false
         old?.onEvent = null
         old?.onDisconnected = {}
@@ -468,12 +468,12 @@ internal class CastFeature(
                 }
             }
         retired?.disconnect()
-        val channel = controller?.takeIf { it.isConnected && isGenerationLive(gen) } ?: buildChannel(route, gen)
+        val channel = buildChannel(route, gen)
         if (channel == null || !isPreparationLive(prep)) {
             if (isGenerationLive(gen)) notifyAfterTurn(CHANNEL_NOT_READY_TEXT)
             return null
         }
-        if (!mediaServer.isRunning && !startMediaServer(route, gen)) {
+        if (!mediaServer.isRunning) {
             notifyAfterTurn(CHANNEL_NOT_READY_TEXT)
             return null
         }
@@ -602,7 +602,10 @@ internal class CastFeature(
     ): CastController? =
         connectMutex.withLock {
             if (!isGenerationLive(gen)) return@withLock null
-            controller?.takeIf { it.isConnected }?.let { return@withLock it }
+            controller?.takeIf { it.isConnected }?.let { existing ->
+                if (!mediaServer.isRunning) startMediaServer(route, gen)
+                return@withLock existing
+            }
             val candidate = dialFirstPort(route, gen) ?: return@withLock null
             val installed =
                 control.turn {
@@ -859,9 +862,13 @@ internal class CastFeature(
     }
 
     private fun unregisterAndDeleteAsync(entry: ActiveMedia) {
-        mediaServer.unregister(entry.id)
-        entry.coverId?.let { mediaServer.unregister(it) }
-        scope.launch { deleteCopies(entry.stored, entry.coverStored) }
+        mediaServer.unregister(entry.id) { scope.launch { deleteCopies(entry.stored, null) } }
+        val coverId = entry.coverId
+        if (coverId != null) {
+            mediaServer.unregister(coverId) { scope.launch { deleteCopies(null, entry.coverStored) } }
+        } else if (entry.coverStored != null) {
+            scope.launch { deleteCopies(null, entry.coverStored) }
+        }
     }
 
     private fun deleteCopies(

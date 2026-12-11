@@ -220,7 +220,11 @@ class CastFeatureTest {
     ) {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         while (!condition()) {
-            check(System.nanoTime() < deadline) { "condition not met within ${timeoutMillis}ms" }
+            check(System.nanoTime() < deadline) {
+                "condition not met within ${timeoutMillis}ms " +
+                    "(view=${feature?.view}, notices=$notices, " +
+                    "conns=${server?.connections?.get()}, reqs=${server?.requests?.map { it.target }})"
+            }
             Thread.sleep(10)
         }
     }
@@ -267,9 +271,10 @@ class CastFeatureTest {
 
         control.turn { cast.cancelPreparation() }
         awaitCondition { cast.view.preparingBytes == null && !cast.view.canCancelPreparation }
-        Thread.sleep(300)
+        awaitCondition {
+            remainingCacheCopies().none { it.name.endsWith(".cache") || it.name.endsWith(".tmp") }
+        }
         assertEquals(0, scripted.setMediaCount())
-        assertTrue(remainingCacheCopies().none { it.name.endsWith(".cache") }, remainingCacheCopies().toString())
 
         picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
