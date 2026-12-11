@@ -52,7 +52,7 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 
 ### 本地脚本与 Git 钩子
 
-- 首次克隆启用预提交钩子：`git config --local core.hooksPath .githooks`（Unix 另执行 `chmod +x .githooks/pre-commit`）。钩子要求暂存的 Kotlin 文件与工作副本一致，并按变更模块运行 `ktlintCheck`、`checkArchitecture`、`checkTargetArchitecture`。
+- 首次克隆启用 Git 钩子：`git config --local core.hooksPath .githooks`（Unix 另执行 `chmod +x .githooks/pre-commit .githooks/pre-push`）。`pre-commit` 要求暂存的 Kotlin 文件与工作副本一致，并按变更模块运行 `ktlintCheck`、`checkArchitecture`、`checkTargetArchitecture`；`pre-push` 对齐 CI 全量运行 `scripts/tests`、`./gradlew check :androidApp:assembleDebug`。
 - 单模块串行验证：`python -m scripts.verify <module> --offline --consumer acceptance:testAndroidHostTest`。依次执行 `ktlintFormat`、`:<module>:check` 与消费者任务，首次失败即停，完整日志写入 `build/verification/<module>/`；它不能替代最终全量 `check :androidApp:assembleDebug`。
 - 批量文本替换可用 `scripts.source_edit.replace_exact(path, before, after, expected_count=1)`（匹配数不符时拒绝写入，多文件非事务，修改后仍须检查 diff）。
 
