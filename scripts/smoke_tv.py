@@ -40,13 +40,13 @@ def string_constant(relative, pattern):
 
 IDC = constants("core/protocol/src/commonMain/kotlin/app/tvlink/protocol/IdcCodec.kt")
 IB = constants("core/protocol/src/commonMain/kotlin/app/tvlink/protocol/IbCodec.kt")
-RPM_SOURCE = "core/application/src/androidMain/kotlin/app/tvlink/app/RpmCodec.kt"
+RPM_SOURCE = "core/application/src/commonMain/kotlin/app/tvlink/app/RpmCodec.kt"
 RPM = constants(RPM_SOURCE)
 MODULE_NAME = string_constant(RPM_SOURCE, r'ModuleKey\(name = "([^"\n]+)"')
 WAKE_ACTION = string_constant(RPM_SOURCE, r'const val WAKE_ACTION = "([^"\n]+)"')
 SCREENSHOT_MIN_RCS_VERSION = int(
     string_constant(
-        "core/application/src/androidMain/kotlin/app/tvlink/app/ScreenshotService.kt",
+        "core/application/src/commonMain/kotlin/app/tvlink/app/ScreenshotService.kt",
         r"SCREENSHOT_MIN_RCS_VERSION\s*=\s*([\d_]+)",
     ).replace("_", "")
 )
