@@ -2,6 +2,7 @@ package app.tvlink.app
 
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
+import app.tvlink.protocol.IdcFrameReader
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -191,7 +192,7 @@ class Slice2ConnectionTest {
 
         private fun handleSession(socket: Socket) {
             if (!acceptsLogins) return
-            val reader = IdcCodec.FrameReader(socket.getInputStream())
+            val reader = IdcFrameReader(socket.getInputStream())
             reader.readFrame() ?: return
             socket.getOutputStream().write(loginFrame())
             socket.getOutputStream().flush()

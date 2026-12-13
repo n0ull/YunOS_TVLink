@@ -42,7 +42,45 @@ jobs:
         run: python -m unittest discover -s scripts/tests -v
 
       - name: Unit tests + ktlint + detekt + Android lint
-        run: ./gradlew check
+        id: check
+        run: ./gradlew check --console=plain --stacktrace
+
+      - name: Show test failures and Gradle test totals
+        if: ${{ !cancelled() && (steps.check.outcome == 'failure' || steps.check.outcome == 'success') }}
+        shell: python
+        run: |
+          import os
+          import textwrap
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          # Read individual test tasks only. KMP also generates aggregate reports.
+          reports = sorted(Path(".").glob("**/build/test-results/test*/TEST-*.xml"))
+          tests = skipped = 0
+          failures = []
+          for report in reports:
+              suite = ET.parse(report).getroot()
+              tests += int(suite.get("tests", 0))
+              skipped += int(suite.get("skipped", 0))
+              for case in suite.iter("testcase"):
+                  for problem in case:
+                      if problem.tag not in ("failure", "error"):
+                          continue
+                      name = f"{case.get('classname')} > {case.get('name')}"
+                      trace = problem.text or problem.get("message", "")
+                      detail = f"{report}\n{name} ({case.get('time')}s)\n{trace}"
+                      print(textwrap.indent(detail, "    "))
+                      failures.append(detail)
+
+          totals = f"Gradle tests reported: {tests}, failures/errors: {len(failures)}, skipped: {skipped}"
+          print(totals)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"### {totals}\n", file=summary)
+              for detail in failures[:10]:
+                  print(textwrap.indent(detail[:8000], "    "), file=summary)
+                  print(file=summary)
+              if failures:
+                  print("Full traces are in this step's log and the `test-report` artifact.", file=summary)
 
       - name: Upload test report
         if: always()
@@ -90,7 +128,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       - name: Build debug APK
-        run: ./gradlew :androidApp:assembleDebug
+        run: ./gradlew :androidApp:assembleDebug --console=plain --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v7

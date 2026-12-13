@@ -20,7 +20,7 @@ class SocketDiscovery(
 ) : DiscoveryInput {
     /** Test seam recording which hosts a scan would probe for the actual local subnet. */
     internal var probeHostsProvider: (Inet4Address, Int) -> List<String> =
-        { address, prefix -> LanAddress.probeHosts(address, prefix, MAX_PROBES) }
+        { address, prefix -> Subnet.probeHosts(address.address, prefix, MAX_PROBES) }
 
     /** Test seam substituting mDNS socket I/O so host tests never join UDP 224.0.0.251:5353. */
     internal var mdnsDiscoverer: (Inet4Address?, () -> Boolean, (Mdns.MdnsDevice) -> Unit) -> Unit =

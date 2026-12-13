@@ -34,6 +34,19 @@ graph TD
 
 Host 与 Acceptance 通过 `PlatformServices` 提供输入，通过 `createApp` 装配并使用 `TvLinkApp` 执行动作、观察快照。生产发现由 DeviceLink 装配。回环验收直接选回环地址，通过 `ConnectionPorts` 覆盖端口，保持所选地址与实际拨号地址一致。
 
+## 平台能力、共享逻辑和 UI
+
+Android 在 [createApp](../core/application/src/androidMain/kotlin/app/tvlink/app/AndroidApp.kt) 中注入平台实现。[AppControl](../core/application/src/commonMain/kotlin/app/tvlink/app/AppControl.kt) 及领域服务在共享层决定如何响应动作。宿主将操作提交给 `TvLinkApp`，订阅 `state` 并渲染快照。系统权限、临时界面状态和 Compose 生命周期由宿主管理。
+
+| 模块 | 共享层决定 | 平台层提供 |
+|---|---|---|
+| Protocol | 字节序、帧长与报文体、版本、批次准入规则及写出结果类型 | 阻塞流、握手、读线程、写队列、保活及实际结算 |
+| DeviceLink | mDNS 报文、子网范围、候选合并、Wi-Fi 身份、选台、会话与重试、有效路由 | 网卡与组播、探测、通道工厂、握手线程、同步原语 |
+| AppControl 与领域服务 | 导航、回合末快照、输入与媒体会话、HTTP 响应与读租约、请求匹配、历史策略与关闭顺序 | 回合锁、URI 解析、投屏 Socket、HTTP 监听与文件、历史格式的 JVM 适配 |
+| Host | 通过产品契约表达平台输入与输出 | 界面、网络观测、系统选媒、图片、震动与存储 |
+
+未来平台沿用各模块边界实现自己的适配和装配。底层网络能力不穿透到 UI，只有宿主提供的服务进入 `PlatformServices`。共享规则测试与实机验证的边界见 [ADR 0007](adr/0007-shared-domain-logic.md)。
+
 ## 不变式
 
 - 领域所有者在应用回合内变更业务状态。`AppSnapshot` 在每个回合结束时统一刷新一次，供界面读取。

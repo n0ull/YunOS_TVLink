@@ -33,13 +33,7 @@ val targetAllowedDependencies =
 val checkArchitecture = tasks.register("checkArchitecture") {
     group = "verification"
     description = "Checks the five-module graph and that commonMain stays platform-free."
-    val commonMainDirs =
-        listOf(
-            "core/protocol/src/commonMain/kotlin",
-            "core/connection/src/commonMain/kotlin",
-            "core/application/src/commonMain/kotlin",
-        )
-    val sources = files(commonMainDirs.map { fileTree(it) { include("**/*.kt") } })
+    val sources = fileTree("core") { include("*/src/commonMain/**/*.kt", "*/src/commonTest/**/*.kt") }
     inputs.files(sources)
     inputs.files(
         listOf(
@@ -53,12 +47,16 @@ val checkArchitecture = tasks.register("checkArchitecture") {
     )
     doLast {
         val violations = mutableListOf<String>()
-        val platformImport = Regex("^\\s*import\\s+(android|java)\\.")
+        // A single Android target can resolve JVM APIs even in common sources.
+        val platformPackage = Regex("""\b(android|java|javax|kotlin\.jvm|androidx\.compose|org\.jetbrains\.compose)\.""")
+        val jvmDefault = Regex("""\b(System|Math|Thread|Charsets)\.|\bsynchronized\s*\(""")
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
             for (line in source.readLines()) {
-                if (platformImport.containsMatchIn(line)) {
-                    violations.add("$path: commonMain must not import platform APIs: ${line.trim()}")
+                val code = line.trim().substringBefore("//")
+                if (code.startsWith("*") || code.startsWith("/*")) continue
+                if (platformPackage.containsMatchIn(code) || jvmDefault.containsMatchIn(code)) {
+                    violations.add("$path: shared code must not depend on platform APIs: ${line.trim()}")
                 }
             }
         }
@@ -93,10 +91,13 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
     val newSourceDirs =
         listOf(
             "core/protocol/src/commonMain/kotlin",
+            "core/protocol/src/commonTest/kotlin",
             "core/protocol/src/androidMain/kotlin",
             "core/connection/src/commonMain/kotlin",
+            "core/connection/src/commonTest/kotlin",
             "core/connection/src/androidMain/kotlin",
             "core/application/src/commonMain/kotlin",
+            "core/application/src/commonTest/kotlin",
             "core/application/src/androidMain/kotlin",
             "clients/android/src/main/java",
             "acceptance/src/androidHostTest/kotlin",
@@ -138,7 +139,7 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
             val isHostSource = path.startsWith("clients/android/src/main/java/app/tvlink/host/")
-            val isAppSource = path.startsWith("core/application/src/androidMain/kotlin/app/tvlink/app/")
+            val isAppSource = path.startsWith("core/application/src/")
             for (line in source.readLines()) {
                 if (forbiddenImport.containsMatchIn(line)) {
                     violations.add("$path: new code must not reference old code: ${line.trim()}")
@@ -407,10 +408,27 @@ val checkDomainContracts = tasks.register("checkDomainContracts") {
         compile("host-protocol-idc-transport", "import app.tvlink.protocol.IdcTransport\nfun bypass(t: IdcTransport) = t", hostClasspath, false, "unresolved reference 'IdcTransport'")
         compile("acceptance-protocol-idc-codec", "import app.tvlink.protocol.IdcCodec\nfun bypass(c: IdcCodec) = c", acceptanceClasspath, false, "unresolved reference 'IdcCodec'")
         compile("host-protocol-ib-transport", "import app.tvlink.protocol.IbTransport\nfun bypass(t: IbTransport) = t", hostClasspath, false, "unresolved reference 'IbTransport'")
+        // Shared channel capabilities must remain invisible to both product consumers.
+        for ((consumer, classpath) in mapOf("host" to hostClasspath, "acceptance" to acceptanceClasspath)) {
+            compile(
+                "$consumer-idc-channel",
+                "import app.tvlink.protocol.IdcChannel\nfun bypass(c: IdcChannel) = c",
+                classpath,
+                false,
+                "unresolved reference 'IdcChannel'",
+            )
+            compile(
+                "$consumer-ib-writer",
+                "import app.tvlink.link.IbWriterHandle\nfun bypass(h: IbWriterHandle) = h",
+                classpath,
+                false,
+                "unresolved reference 'IbWriterHandle'",
+            )
+        }
         // Negatives: module internals are not product surface (hidden or removed both uphold the contract).
         compile("host-notice-queue", "import app.tvlink.app.NoticeQueue\nfun bypass() = NoticeQueue()", hostClasspath, false, "cannot access 'class NoticeQueue", "unresolved reference 'NoticeQueue'")
         compile("host-control-loop", "import app.tvlink.app.ControlLoop\nfun bypass(l: ControlLoop) = l", hostClasspath, false, "cannot access 'class ControlLoop", "unresolved reference 'ControlLoop'")
-        compile("acceptance-cast-controller", "import app.tvlink.app.CastController\nfun bypass(c: CastController) = c", acceptanceClasspath, false, "cannot access 'class CastController", "unresolved reference 'CastController'")
+        compile("acceptance-cast-controller", "import app.tvlink.app.CastController\nfun bypass(c: CastController) = c", acceptanceClasspath, false, "cannot access 'interface CastController", "unresolved reference 'CastController'")
         compile("host-cast-feature", "import app.tvlink.app.CastFeature\nfun bypass(c: CastFeature) = c", hostClasspath, false, "cannot access 'class CastFeature", "unresolved reference 'CastFeature'")
         compile("acceptance-media-http-server", "import app.tvlink.app.MediaHttpServer\nfun bypass(s: MediaHttpServer) = s", acceptanceClasspath, false, "cannot access 'class MediaHttpServer", "unresolved reference 'MediaHttpServer'")
         compile("acceptance-screenshot-service", "import app.tvlink.app.ScreenshotService\nfun bypass(s: ScreenshotService) = s", acceptanceClasspath, false, "cannot access 'class ScreenshotService", "unresolved reference 'ScreenshotService'")

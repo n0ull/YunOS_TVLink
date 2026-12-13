@@ -7,7 +7,7 @@ import app.tvlink.link.IdcInboundFilter
 import app.tvlink.link.IdcInboundObserver
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
-import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.IdcWriteResult
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -36,7 +36,7 @@ import kotlinx.coroutines.test.runTest
 @Suppress("LargeClass") // 截屏服务的全量单测共用同一套内部替身与驱动夹具。
 class ScreenshotServiceTest {
     private class FakeHandle : IdcFrameWriterHandle {
-        val outcome = CompletableDeferred<IdcTransport.WriteResult>()
+        val outcome = CompletableDeferred<IdcWriteResult>()
         override val result = outcome
         override val selectionId: Long = SELECTION_ID
         override val idcSessionId: Long = IDC_SESSION_ID
@@ -52,12 +52,12 @@ class ScreenshotServiceTest {
         }
 
         fun completeWritten() {
-            outcome.complete(IdcTransport.WriteResult.Written(0))
+            outcome.complete(IdcWriteResult.Written(0))
         }
     }
 
     private class FakeWriter {
-        var autoOutcome: IdcTransport.WriteResult? = IdcTransport.WriteResult.Written(0)
+        var autoOutcome: IdcWriteResult? = IdcWriteResult.Written(0)
         val packetIds = mutableListOf<Int>()
         val calls = mutableListOf<Pair<Long, Long>>()
         val bodies = mutableListOf<ByteArray>()
@@ -283,7 +283,7 @@ class ScreenshotServiceTest {
             assertEquals(1, fixture.service.view.received)
 
             fixture.writer.handles.single().outcome.complete(
-                IdcTransport.WriteResult.NotWritten("QueueFull"),
+                IdcWriteResult.NotWritten("QueueFull"),
             )
             runCurrent()
             assertEquals(1, fixture.service.view.received)
@@ -294,7 +294,7 @@ class ScreenshotServiceTest {
     fun failedWriteCleansThePendingFrameAndLateReplyIsDiscarded() =
         runTest {
             val fixture = Fixture(this)
-            fixture.writer.autoOutcome = IdcTransport.WriteResult.NotWritten("QueueFull")
+            fixture.writer.autoOutcome = IdcWriteResult.NotWritten("QueueFull")
             fixture.connected()
 
             fixture.control.turn { fixture.service.capture(burst = false, selectionId = SELECTION_ID) }

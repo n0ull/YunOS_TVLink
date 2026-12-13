@@ -3,7 +3,7 @@ package app.tvlink.app
 import app.tvlink.link.IbWriteAdmission
 import app.tvlink.link.IbWriterHandle
 import app.tvlink.protocol.IbCommand
-import app.tvlink.protocol.IbTransport
+import app.tvlink.protocol.IbWriteResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -27,8 +27,8 @@ class InputSessionTest {
     private class FakeHandle(
         override val sessionId: Long = SESSION_ID,
     ) : IbWriterHandle {
-        val outcome = CompletableDeferred<IbTransport.WriteResult>()
-        override val result: Deferred<IbTransport.WriteResult> get() = outcome
+        val outcome = CompletableDeferred<IbWriteResult>()
+        override val result: Deferred<IbWriteResult> get() = outcome
         var revoked = false
         var released = false
 
@@ -44,7 +44,7 @@ class InputSessionTest {
             frames: Int = 1,
             atMillis: Long,
         ) {
-            outcome.complete(IbTransport.WriteResult.Written(frames, atMillis))
+            outcome.complete(IbWriteResult.Written(frames, atMillis))
         }
     }
 
@@ -305,7 +305,7 @@ class InputSessionTest {
                 session.release(GamepadAxes(leftX = 0f, leftY = 0f, rightX = 0f, rightY = 0f))
             }
             writer.handles[1].outcome.complete(
-                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
 
@@ -329,7 +329,7 @@ class InputSessionTest {
 
             control.turn { session.submit(ContinuousSample.Pointer(1, 1)) }
             writer.handles[0].outcome.complete(
-                IbTransport.WriteResult.NotWritten("Revoked", IbTransport.WriteResult.NoWrite.UNUSABLE),
+                IbWriteResult.NotWritten("Revoked", IbWriteResult.NoWrite.UNUSABLE),
             )
             runCurrent()
 
@@ -352,7 +352,7 @@ class InputSessionTest {
             val session = newSession(control, writer, settlements)
 
             control.turn { session.click() }
-            writer.handles[0].outcome.complete(IbTransport.WriteResult.Failed(1, "Revoked"))
+            writer.handles[0].outcome.complete(IbWriteResult.Failed(1, "Revoked"))
             runCurrent()
 
             assertEquals(

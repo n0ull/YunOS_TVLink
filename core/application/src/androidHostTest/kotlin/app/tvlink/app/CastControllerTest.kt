@@ -269,7 +269,7 @@ internal class ScriptedCastServer : AutoCloseable {
 
 class CastControllerTest {
     private fun connectedController(server: ScriptedCastServer): CastController {
-        val controller = CastController("127.0.0.1", server.port)
+        val controller = SocketCastController("127.0.0.1", server.port)
         check(controller.connect(3_000)) { "controller did not connect" }
         return controller
     }

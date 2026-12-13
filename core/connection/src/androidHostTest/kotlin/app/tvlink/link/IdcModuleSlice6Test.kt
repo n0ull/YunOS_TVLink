@@ -2,7 +2,8 @@ package app.tvlink.link
 
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
-import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.IdcFrameReader
+import app.tvlink.protocol.IdcWriteResult
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -19,7 +20,7 @@ class IdcModuleSlice6Test {
     private val immediateControl = SerialControlAccess()
 
     private fun idcOnlySelection(tv: LoopbackTv) =
-        DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+        createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
 
     private class RecordingObserver : IdcInboundObserver {
         private val recorded = mutableListOf<IdcInboundEvent>()
@@ -145,7 +146,7 @@ class IdcModuleSlice6Test {
                         ),
                     )
                 val outcome = runBlocking { withTimeout(5_000) { admission.handle.result.await() } }
-                assertEquals(IdcTransport.WriteResult.NotWritten("PayloadTooLarge"), outcome)
+                assertEquals(IdcWriteResult.NotWritten("PayloadTooLarge"), outcome)
                 assertTrue(tv.frames().isEmpty(), "oversized payload reached the wire: ${tv.frames()}")
             } finally {
                 subscription.close()
@@ -230,8 +231,12 @@ class IdcModuleSlice6Test {
                 awaitCondition {
                     observer.events().filterIsInstance<IdcInboundEvent.ModuleOnline>().size == 64
                 }
+                assertEquals(LanePhase.CONNECTED, selection.state.phase)
                 tv.sendModuleAvailability(65, "mod.65", online = true)
-                awaitCondition { selection.state.phase != LanePhase.CONNECTED }
+                awaitCondition({ "state=${selection.state}, events=${observer.events()}" }) {
+                    selection.state.phase != LanePhase.CONNECTED
+                }
+                assertTrue(observer.online(65).isEmpty(), "overflowing module must never go online")
             } finally {
                 subscription.close()
                 selection.close()
@@ -279,13 +284,16 @@ class IdcModuleSlice6Test {
             runBlocking {
                 withTimeout(5_000) { handle.result.await() }
             }
-        assertTrue(outcome is IdcTransport.WriteResult.Written, "write was not written: $outcome")
+        assertTrue(outcome is IdcWriteResult.Written, "write was not written: $outcome")
     }
 
-    private fun awaitCondition(condition: () -> Boolean) {
+    private fun awaitCondition(
+        details: () -> String = { "" },
+        condition: () -> Boolean,
+    ) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (!condition()) {
-            check(System.nanoTime() < deadline) { "condition was not met in time" }
+            check(System.nanoTime() < deadline) { "condition was not met in time: ${details()}" }
             Thread.sleep(10)
         }
     }
@@ -347,8 +355,10 @@ class IdcModuleSlice6Test {
         ) {
             val socket = checkNotNull(currentSocket) { "no client session" }
             synchronized(outputLock) {
-                socket.getOutputStream().write(IdcCodec.encodeFrame(packetId, 777, body))
-                socket.getOutputStream().flush()
+                // The client can reject this frame and close the session as soon as write returns.
+                val output = socket.getOutputStream()
+                output.write(IdcCodec.encodeFrame(packetId, 777, body))
+                output.flush()
             }
         }
 
@@ -373,19 +383,20 @@ class IdcModuleSlice6Test {
         }
 
         private fun handleSession(socket: Socket) {
-            val reader = IdcCodec.FrameReader(socket.getInputStream())
+            val reader = IdcFrameReader(socket.getInputStream())
             reader.readFrame() ?: return
             loginLatch.countDown()
-            socket.getOutputStream().write(loginFrame())
-            socket.getOutputStream().flush()
+            val output = socket.getOutputStream()
+            output.write(loginFrame())
+            output.flush()
             while (true) {
                 val frame = reader.readFrame() ?: break
                 if (frame.packetId == IdcConst.ID_HEARTBEAT) {
                     synchronized(outputLock) {
                         val echo =
                             IdcCodec.encodeFrame(IdcConst.ID_HEARTBEAT, frame.key, frame.body)
-                        socket.getOutputStream().write(echo)
-                        socket.getOutputStream().flush()
+                        output.write(echo)
+                        output.flush()
                     }
                 } else {
                     synchronized(receivedFrames) { receivedFrames += frame }

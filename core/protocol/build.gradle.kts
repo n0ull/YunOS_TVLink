@@ -21,17 +21,18 @@ kotlin {
     }
 
     sourceSets {
-        getByName("androidMain").apply {
-            dependsOn(getByName("commonMain"))
+        getByName("commonMain").apply {
             dependencies {
                 api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
             }
         }
-        getByName("androidHostTest").apply {
+        getByName("androidMain").dependsOn(getByName("commonMain"))
+        getByName("commonTest").apply {
             dependencies {
                 implementation(kotlin("test"))
             }
         }
+        getByName("androidHostTest").dependsOn(getByName("commonTest"))
     }
 }

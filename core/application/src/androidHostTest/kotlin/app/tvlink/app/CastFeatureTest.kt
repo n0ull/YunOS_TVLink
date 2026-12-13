@@ -8,6 +8,7 @@ import java.io.IOException
 import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.nio.file.Files
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -153,13 +154,15 @@ class CastFeatureTest {
         val realScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = realScope
         server = scriptedServer
-        val dir = Files.createTempDirectory("cast-feature-test").toFile()
+        val dir = cacheDir ?: Files.createTempDirectory("cast-feature-test").toFile()
         cacheDir = dir
         val created =
             CastFeature(
                 scope = realScope,
                 clock = SystemMonotonicClock,
                 control = control,
+                mediaServer = MediaHttpServer(),
+                newController = ::SocketCastController,
                 picker = picker,
                 cache = cache ?: FileCastCache(dir),
                 ports = ConnectionPorts(castPort = scriptedServer.port),
@@ -454,6 +457,62 @@ class CastFeatureTest {
     }
 
     @Test
+    fun appCancellationDoesNotLoseCleanupWhenTheLastReaderClosesLater() {
+        val scripted = ScriptedCastServer()
+        val dir = Files.createTempDirectory("cast-feature-test").toFile()
+        cacheDir = dir
+        val files = FileCastCache(dir)
+        val closing = CountDownLatch(1)
+        val release = CompletableFuture<Unit>()
+        val events = CopyOnWriteArrayList<String>()
+        val cache =
+            object : CastCache by files {
+                override fun open(entryId: String): CastCacheReader? {
+                    val reader = files.open(entryId) ?: return null
+                    return object : CastCacheReader by reader {
+                        override fun close() {
+                            closing.countDown()
+                            // A real file close can outlive the HTTP worker pool's interrupt.
+                            release.join()
+                            reader.close()
+                            events += "closed"
+                        }
+                    }
+                }
+
+                override fun delete(entryId: String): Boolean {
+                    events += "delete"
+                    return files.delete(entryId)
+                }
+            }
+        val picker = FakePicker()
+        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+        val cast = createFeature(scripted, picker, cache)
+        selectRoute(cast)
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { cast.view.title == "clip.mp4" }
+        val body = scripted.requests.single { it.target == "/setmedia" }.body
+        val uri = java.net.URI(checkNotNull(Regex(""""content_url":"([^"]+)"""").find(body)).groupValues[1])
+
+        try {
+            java.net.Socket(uri.host, uri.port).use { client ->
+                val output = client.getOutputStream()
+                output.write("GET ${uri.path} HTTP/1.1\r\nHost: x\r\n\r\n".encodeToByteArray())
+                output.flush()
+                assertTrue(closing.await(5, TimeUnit.SECONDS), "no reader reached close, events=$events")
+                control.turn { cast.close() }
+                checkNotNull(scope).cancel()
+                assertTrue(events.isEmpty(), "deleted before reader drained: $events")
+                assertTrue(remainingCacheCopies().any { it.name.endsWith(".cache") })
+            }
+        } finally {
+            release.complete(Unit)
+        }
+        awaitCondition { remainingCacheCopies().none { it.name.endsWith(".cache") } }
+        assertEquals(listOf("closed", "delete"), events.toList())
+    }
+
+    @Test
     fun closeSettlesAndDeletesCopies() {
         val scripted = ScriptedCastServer()
         val picker = FakePicker()
@@ -635,6 +694,7 @@ class CastFeatureTest {
             }
         stopThread.join(2_000)
         assertFalse(stopThread.isAlive, "the control turn blocked on cache.open")
+        assertTrue(dir.listFiles().orEmpty().any { it.name.endsWith(".cache") }, "cache deleted during open")
 
         release.countDown()
         val response =

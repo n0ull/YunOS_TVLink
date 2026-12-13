@@ -304,7 +304,13 @@ class RemoteAcceptanceTest {
                 val messages = host.received
                 val changeIndex = messages.indexOfLast { it == TvMessage.ChangeType(32) }
                 val neutralIndex = messages.indexOfLast { it == TvMessage.Joystick(listOf(128, 128, 128, 128)) }
-                assertTrue(neutralIndex in 0 until changeIndex, "neutral must be written before CHANGETYPE")
+                val snapshot = app.state.value
+                assertTrue(
+                    neutralIndex in 0 until changeIndex,
+                    "neutral must be written before CHANGETYPE\n" +
+                        "neutralIndex=$neutralIndex, changeIndex=$changeIndex, received=$messages\n" +
+                        "remote=${snapshot.remote}, ib=${snapshot.ib}, notices=${snapshot.notices}",
+                )
             }
         }
 

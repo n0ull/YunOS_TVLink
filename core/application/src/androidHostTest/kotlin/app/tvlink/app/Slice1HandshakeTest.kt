@@ -6,6 +6,7 @@ package app.tvlink.app
 
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
+import app.tvlink.protocol.IdcFrameReader
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
@@ -330,7 +331,7 @@ class Slice1HandshakeTest {
                 val socket = serverSocket.accept()
                 accepted.countDown()
                 socket.use { client ->
-                    val reader = IdcCodec.FrameReader(client.getInputStream())
+                    val reader = IdcFrameReader(client.getInputStream())
                     val login = reader.readFrame() ?: return
                     loginFrame.set(login)
                     if (responseDelayMs > 0) Thread.sleep(responseDelayMs)

@@ -13,13 +13,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 
-/** Outcome of the HELLO exchange: the raw version text, its integer code and the signed sid. */
-data class IbSessionInfo(
-    val versionText: String,
-    val versionCode: Int?,
-    val sessionId: Int,
-)
-
 /**
  * Blocking IB socket owned by whoever holds this transport.
  *
@@ -36,35 +29,11 @@ class IbTransport(
     private val port: Int,
     private val onStopped: () -> Unit = {},
     private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
-) : AutoCloseable {
-    sealed interface WriteResult {
-        data class Written(
-            val completedFrames: Int,
-            val completedAtMillis: Long,
-        ) : WriteResult
-
-        /** Zero frames were written; [noWrite] says whether the channel itself is still healthy. */
-        enum class NoWrite {
-            QUEUE_FULL,
-            INVALID_BATCH,
-            UNUSABLE,
-        }
-
-        data class NotWritten(
-            val reason: String,
-            val noWrite: NoWrite,
-        ) : WriteResult
-
-        data class Failed(
-            val completedFrames: Int,
-            val reason: String,
-        ) : WriteResult
-    }
-
+) : IbChannel {
     private class WriteTask(
-        val frames: List<Pair<Int, ByteArray>>,
+        val frames: List<IbCodec.Frame>,
         private val permission: () -> Boolean,
-        private val result: CompletableDeferred<WriteResult>,
+        private val result: CompletableDeferred<IbWriteResult>,
         private val onSettled: () -> Unit,
         private val sendFrame: (type: Int, body: ByteArray, permission: () -> Boolean) -> Boolean,
         private val onPartialFailure: () -> Unit,
@@ -74,33 +43,33 @@ class IbTransport(
         private var completedFrames = 0
 
         override fun run() {
-            var outcome: WriteResult = WriteResult.Failed(0, "Stopped")
+            var outcome: IbWriteResult = IbWriteResult.Failed(0, "Stopped")
             try {
                 outcome = writeFrames()
             } catch (error: Exception) {
-                outcome = WriteResult.Failed(completedFrames, error.javaClass.simpleName)
+                outcome = IbWriteResult.Failed(completedFrames, error.javaClass.simpleName)
                 onPartialFailure()
             } finally {
                 finish(outcome)
             }
         }
 
-        private fun writeFrames(): WriteResult {
+        private fun writeFrames(): IbWriteResult {
             for ((type, bytes) in frames) {
                 val isFrameWritten = sendFrame(type, bytes) { result.isActive && permission() }
                 if (!isFrameWritten) {
                     if (completedFrames == 0) {
-                        return WriteResult.NotWritten("Revoked", WriteResult.NoWrite.UNUSABLE)
+                        return IbWriteResult.NotWritten("Revoked", IbWriteResult.NoWrite.UNUSABLE)
                     }
                     onPartialFailure()
-                    return WriteResult.Failed(completedFrames, "Revoked")
+                    return IbWriteResult.Failed(completedFrames, "Revoked")
                 }
                 completedFrames++
             }
-            return WriteResult.Written(completedFrames, completedAtMillis())
+            return IbWriteResult.Written(completedFrames, completedAtMillis())
         }
 
-        fun finish(outcome: WriteResult) {
+        fun finish(outcome: IbWriteResult) {
             if (!settled.compareAndSet(false, true)) return
             onSettled()
             result.complete(outcome)
@@ -116,7 +85,7 @@ class IbTransport(
 
     private var socket: Socket? = null
     private var output: OutputStream? = null
-    private var frameReader: IbCodec.FrameReader? = null
+    private var frameReader: IbFrameReader? = null
     private var helloId = 0
     private var sendExecutor: ThreadPoolExecutor? = null
     private var readerThread: Thread? = null
@@ -124,21 +93,21 @@ class IbTransport(
     private var pendingWrites = 0
 
     @Volatile
-    var isOpen: Boolean = false
+    override var isOpen: Boolean = false
         private set
 
     @Volatile
     var versionCode: Int? = null
         private set
 
-    fun connect(
+    override fun connect(
         timeoutMs: Int,
-        permission: () -> Boolean = { true },
+        permission: () -> Boolean,
     ): IbSessionInfo? =
         try {
             val deadline = HandshakeDeadline(timeoutMs)
             val ownedSocket = openSocket(deadline, permission) ?: return failConnect()
-            val reader = IbCodec.FrameReader(deadline.input(ownedSocket))
+            val reader = IbFrameReader(deadline.input(ownedSocket))
             val hello = readHello(reader) ?: return failConnect()
             if (!deadline.hasTime() || !permission()) return failConnect()
             if (!announceDefaultMode()) return failConnect()
@@ -195,7 +164,7 @@ class IbTransport(
     }
 
     /** Runs the HELLO exchange and records the signed sid and parsed version code. */
-    private fun readHello(reader: IbCodec.FrameReader): IbHello? {
+    private fun readHello(reader: IbFrameReader): IbHello? {
         if (!sendFrameDirect(IbConst.REQ_HELLO, ByteArray(0))) return null
         val helloFrame = reader.readFrame() ?: return null
         val isHelloResponse = helloFrame.type == (IbConst.RSP_MASK or IbConst.REQ_HELLO)
@@ -220,7 +189,7 @@ class IbTransport(
         permission: () -> Boolean,
     ): Boolean {
         ownedSocket.soTimeout = 0
-        val reader = IbCodec.FrameReader(ownedSocket.getInputStream())
+        val reader = IbFrameReader(ownedSocket.getInputStream())
         return synchronized(lifecycleLock) {
             if (isTerminated.get() || !permission() || !deadline.hasTime()) {
                 false
@@ -241,31 +210,25 @@ class IbTransport(
         }
     }
 
-    fun writeBatch(
+    override fun writeBatch(
         commands: List<IbCommand>,
-        permission: () -> Boolean = { true },
-    ): Deferred<WriteResult> {
-        val snapshot = commands.toList()
-        val frames = snapshot.map { command -> command.type to command.body.toByteArray(Charsets.UTF_8) }
-        val isBatchSizeValid = frames.size in 1..MAX_BATCH_FRAMES
-        val areTypesAllowed = frames.all { (type, _) -> type in BATCH_TYPES }
-        val areFrameBodiesBounded = frames.all { (_, body) -> body.size <= MAX_FRAME_BODY_BYTES }
-        val isBatchSizeBounded = frames.sumOf { (_, body) -> body.size } <= MAX_BATCH_BYTES
-        val isBatchValid = isBatchSizeValid && areTypesAllowed && areFrameBodiesBounded && isBatchSizeBounded
-        if (!isBatchValid) {
-            return CompletableDeferred(WriteResult.NotWritten("InvalidBatch", WriteResult.NoWrite.INVALID_BATCH))
+        permission: () -> Boolean,
+    ): Deferred<IbWriteResult> {
+        val frames = IbCodec.encodeBatch(commands)
+        if (frames == null) {
+            return CompletableDeferred(IbWriteResult.NotWritten("InvalidBatch", IbWriteResult.NoWrite.INVALID_BATCH))
         }
 
-        val result = CompletableDeferred<WriteResult>()
+        val result = CompletableDeferred<IbWriteResult>()
         synchronized(lifecycleLock) {
             val executor = sendExecutor
             val isUsableSession = !isTerminated.get() && isOpen && executor != null
             if (!isUsableSession) {
-                result.complete(WriteResult.NotWritten("Unavailable", WriteResult.NoWrite.UNUSABLE))
+                result.complete(IbWriteResult.NotWritten("Unavailable", IbWriteResult.NoWrite.UNUSABLE))
                 return result
             }
             if (pendingWrites >= WRITE_QUEUE_CAPACITY) {
-                result.complete(WriteResult.NotWritten("QueueFull", WriteResult.NoWrite.QUEUE_FULL))
+                result.complete(IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL))
                 return result
             }
             pendingWrites++
@@ -284,7 +247,7 @@ class IbTransport(
             try {
                 executor.execute(task)
             } catch (_: RejectedExecutionException) {
-                task.finish(WriteResult.NotWritten("Closed", WriteResult.NoWrite.UNUSABLE))
+                task.finish(IbWriteResult.NotWritten("Closed", IbWriteResult.NoWrite.UNUSABLE))
             }
         }
         return result
@@ -334,7 +297,7 @@ class IbTransport(
         }
         runCatching { ownedSocket?.close() }
         executor?.shutdownNow()?.filterIsInstance<WriteTask>()?.forEach { queued ->
-            queued.finish(WriteResult.NotWritten("Closed", WriteResult.NoWrite.UNUSABLE))
+            queued.finish(IbWriteResult.NotWritten("Closed", IbWriteResult.NoWrite.UNUSABLE))
         }
         keepalive?.interrupt()
     }
@@ -437,7 +400,8 @@ class IbTransport(
                     val output = socket.getOutputStream()
                     output.write(IbCodec.encodeHello(Random().nextInt()))
                     output.flush()
-                    val (type, body) = IbCodec.readFrame(deadline.input(socket)) ?: return null
+                    val reader = IbFrameReader(deadline.input(socket), IbCodec.MAX_PROBE_BODY_SIZE)
+                    val (type, body) = reader.readFrame() ?: return null
                     val isHelloResponse = type == (IbConst.RSP_MASK or IbConst.REQ_HELLO)
                     if (!isHelloResponse || !isActive()) return null
                     val hello = IbCodec.parseHello(body)
@@ -448,18 +412,7 @@ class IbTransport(
             }
 
         const val WRITE_QUEUE_CAPACITY = 8
-        const val MAX_BATCH_FRAMES = 32
-        const val MAX_FRAME_BODY_BYTES = 4096
-        const val MAX_BATCH_BYTES = 65_536
         const val FIRST_KEEPALIVE_DELAY_MS = 10_000L
         const val KEEPALIVE_INTERVAL_MS = 15_000L
-
-        /** The only frame types a batch may carry; multitouch (272) is deliberately absent. */
-        val BATCH_TYPES =
-            setOf(
-                IbConst.PROTO_MOUSE,
-                IbConst.PROTO_JOYSTICK,
-                IbConst.REQ_CHANGETYPE,
-            )
     }
 }

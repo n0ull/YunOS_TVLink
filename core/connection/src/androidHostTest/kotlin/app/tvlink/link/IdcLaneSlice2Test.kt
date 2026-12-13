@@ -2,9 +2,11 @@ package app.tvlink.link
 
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
+import app.tvlink.protocol.IdcFrameReader
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -22,7 +24,8 @@ class IdcLaneSlice2Test {
         SwitchableTv(Mode.CLOSE_IMMEDIATELY).use { tv ->
             val clock = VirtualLinkClock()
             val retryScope = CoroutineScope(SupervisorJob())
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()), clock, retryScope)
+            val selection =
+                createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()), clock, retryScope)
             try {
                 serialControl.turn {
                     selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { }
@@ -47,7 +50,7 @@ class IdcLaneSlice2Test {
     @Test
     fun retryChecksTheSelectionIdBeforeDialing() {
         SwitchableTv(Mode.CLOSE_IMMEDIATELY).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val selection = createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             try {
                 serialControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { } }
                 awaitCondition { selection.state.phase == LanePhase.UNAVAILABLE }
@@ -74,7 +77,7 @@ class IdcLaneSlice2Test {
     @Test
     fun retryWhileConnectingIsBusyAndDisconnectMakesItStale() {
         SwitchableTv(Mode.DELAYED_LOGIN).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val selection = createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             try {
                 serialControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { } }
                 val selectionId = selection.state.selectionId
@@ -94,7 +97,7 @@ class IdcLaneSlice2Test {
     @Test
     fun establishedSessionDropWaitsForRetryAndManualRetryReconnects() {
         SwitchableTv(Mode.LOGIN).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val selection = createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             try {
                 serialControl.turn { selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl) { } }
                 awaitCondition { selection.state.phase == LanePhase.CONNECTED }
@@ -118,36 +121,36 @@ class IdcLaneSlice2Test {
     @Test
     fun rapidReselectionSupersedesEarlierAttempts() {
         DelayedLoginTv().use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val selection = createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             val published = mutableListOf<DeviceSelection.State>()
             try {
                 val onChange: (DeviceSelection.State) -> Unit = { state ->
                     synchronized(published) { published += state }
                 }
-                serialControl.turn {
-                    selection.select(
-                        DeviceSelection.Target(ip = "127.0.0.1"),
-                        serialControl,
-                        onChange,
-                    )
+                val details = {
+                    val updates = synchronized(published) { published.toList() }
+                    "logins=${tv.logins.get()}, settled=${tv.settledCount.get()}, " +
+                        "state=${selection.state}, updates=$updates"
                 }
-                awaitCondition { tv.acceptedCount.get() >= 1 }
-                serialControl.turn {
-                    selection.select(
-                        DeviceSelection.Target(ip = "127.0.0.1"),
-                        serialControl,
-                        onChange,
-                    )
-                }
-                val latest =
+
+                fun select() =
                     serialControl.turn {
                         selection.select(DeviceSelection.Target(ip = "127.0.0.1"), serialControl, onChange)
                     }
 
-                awaitCondition {
+                // Supersede two actual pending handshakes before allowing any TV to reply.
+                select()
+                awaitCondition(details) { tv.logins.get() == 1 }
+                select()
+                awaitCondition(details) { tv.logins.get() == 2 }
+                val latest = select()
+                awaitCondition(details) { tv.logins.get() == 3 }
+                tv.releaseLogins.countDown()
+
+                awaitCondition(details) {
                     synchronized(published) {
                         published.any { it.selectionId == latest.selectionId && it.phase == LanePhase.CONNECTED }
-                    } && tv.settledCount.get() >= tv.acceptedCount.get() - 1
+                    } && tv.settledCount.get() == 2
                 }
                 assertEquals(LanePhase.CONNECTED, selection.state.phase)
                 assertEquals(latest.selectionId, selection.state.selectionId)
@@ -162,10 +165,13 @@ class IdcLaneSlice2Test {
         }
     }
 
-    private fun awaitCondition(condition: () -> Boolean) {
+    private fun awaitCondition(
+        details: () -> String = { "" },
+        condition: () -> Boolean,
+    ) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (!condition()) {
-            check(System.nanoTime() < deadline) { "condition was not met within 5s" }
+            check(System.nanoTime() < deadline) { "condition was not met within 5s: ${details()}" }
             Thread.sleep(10)
         }
     }
@@ -216,11 +222,13 @@ class IdcLaneSlice2Test {
 
         private fun handleSession(socket: Socket) {
             if (mode == Mode.CLOSE_IMMEDIATELY) return
-            val reader = IdcCodec.FrameReader(socket.getInputStream())
+            val reader = IdcFrameReader(socket.getInputStream())
             reader.readFrame() ?: return
-            if (mode == Mode.DELAYED_LOGIN) Thread.sleep(1500)
-            socket.getOutputStream().write(loginFrame())
-            socket.getOutputStream().flush()
+            if (mode == Mode.LOGIN) {
+                val output = socket.getOutputStream()
+                output.write(loginFrame())
+                output.flush()
+            }
             while (reader.readFrame() != null) {
                 // Discard session frames until the client goes away.
             }
@@ -252,7 +260,8 @@ class IdcLaneSlice2Test {
         private val serverSocket = ServerSocket(0)
         val port: Int = serverSocket.localPort
 
-        val acceptedCount = AtomicInteger()
+        val logins = AtomicInteger()
+        val releaseLogins = CountDownLatch(1)
         val settledCount = AtomicInteger()
 
         private val thread =
@@ -269,7 +278,6 @@ class IdcLaneSlice2Test {
                     } catch (_: Exception) {
                         return
                     }
-                acceptedCount.incrementAndGet()
                 Thread({ handle(socket) }, "slice2-delayed-session").apply {
                     isDaemon = true
                     start()
@@ -279,19 +287,21 @@ class IdcLaneSlice2Test {
 
         private fun handle(socket: Socket) {
             try {
-                val reader = IdcCodec.FrameReader(socket.getInputStream())
+                val reader = IdcFrameReader(socket.getInputStream())
                 reader.readFrame() ?: return
-                Thread.sleep(150)
-                socket.getOutputStream().write(loginFrame())
-                socket.getOutputStream().flush()
+                logins.incrementAndGet()
+                releaseLogins.await()
+                val output = socket.getOutputStream()
+                output.write(loginFrame())
+                output.flush()
                 while (reader.readFrame() != null) {
                     // Discard session frames until the client goes away.
                 }
             } catch (_: Exception) {
                 // Client disconnect mid-test is an expected way for this loop to end.
             } finally {
-                settledCount.incrementAndGet()
                 runCatching { socket.close() }
+                settledCount.incrementAndGet()
             }
         }
 
@@ -310,6 +320,7 @@ class IdcLaneSlice2Test {
         }
 
         override fun close() {
+            releaseLogins.countDown()
             runCatching { serverSocket.close() }
             thread.interrupt()
         }

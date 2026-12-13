@@ -44,6 +44,8 @@ internal class VirtualLinkClock(
         }
     }
 
+    fun hasWaiterAt(deadline: Long): Boolean = synchronized(lock) { waiters.any { it.wakeAt == deadline } }
+
     fun advance(millis: Long) {
         require(millis >= 0L)
         val due =

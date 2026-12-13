@@ -21,26 +21,21 @@ kotlin {
     }
 
     sourceSets {
-        // The public product contract stays pure Kotlin so it compiles as commonMain
-        // metadata; only the coroutines types its signatures expose ride along as api.
         getByName("commonMain").apply {
             dependencies {
                 api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-            }
-        }
-        getByName("androidMain").apply {
-            dependsOn(getByName("commonMain"))
-            dependencies {
                 implementation(project(":connection"))
                 implementation(project(":protocol"))
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
             }
         }
-        getByName("androidHostTest").apply {
+        getByName("androidMain").dependsOn(getByName("commonMain"))
+        getByName("commonTest").apply {
             dependencies {
                 implementation(kotlin("test"))
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
             }
         }
+        getByName("androidHostTest").dependsOn(getByName("commonTest"))
     }
 }
