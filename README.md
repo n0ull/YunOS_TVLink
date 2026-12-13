@@ -1,46 +1,48 @@
 # TVLink
 
+用 Android 手机或平板遥控 **YunOS 电视或盒子**，也可以把手机里的照片、视频和音乐投到电视上播放。手机和电视通过家里的局域网直接连接，无需注册账号。
+
+支持 Android 6.0 及以上版本。想试用可以直接[下载调试版并连接电视](#下载与使用)。
+
+## 能做什么
+
+- **遥控电视**　选节目、回到主页、调节音量。按住方向键或音量键可以连续操作。部分电视还支持触控板、游戏手柄和方向盘模式。
+- **播放手机里的文件**　选一张照片、一段视频或一首歌，在手机上控制播放进度和音量。单个文件最大 1 GiB，暂不支持手机屏幕镜像。
+- **保存电视画面**　截一张图或连拍 5 张，点「保存」把正在预览的那张存到手机相册。
+- **发送文字指令**　部分电视的语音助手能接收「打开优酷」这样的文字指令。手机不录音，也不能直接在电视的输入框里打字。
+- **管理电视应用**　查看、打开或卸载应用，也可以填写包名和 APK 下载地址，让电视下载安装。这需要电视内置相应的应用商店服务。
+
+**为什么能遥控，却不能投屏或截屏？** 电视可能只开放了部分功能。在「更多」→「设置」里可以查看连接状态。若只有遥控通道（IB）连上了，试试单独重连电视控制通道（IDC）。即使两条都连上，能用哪些功能仍取决于电视。
+
+## 下载与使用
+
+1. 登录 GitHub，打开[构建记录](https://github.com/n0ull/YunOS_TVLink/actions/workflows/build.yml?query=branch%3Amain)，选择最近一次成功的构建。在 **Artifacts** 中下载 `androidApp-debug.apk`，解压后把 APK 安装到手机上。
+2. 将手机和电视连到同一个家庭网络。电视可以插网线，手机连同一路由器的 Wi-Fi。
+3. 打开 TVLink，点「搜索设备」并选择电视。搜不到时，在「手动输入 IP」中填入电视的 IP 地址，点「连接」。
+4. 连上后直接用「遥控」。播放手机里的文件请切换到「投屏」，截屏、应用管理和设置都在「更多」里。
+
+下次打开 TVLink 会尝试连接上一次使用的电视。如果不想再自动连接，进入「更多」→「设置」→「忘记此设备」。
+
+## 开发与构建
+
 [![Build & Test](https://github.com/n0ull/YunOS_TVLink/actions/workflows/build.yml/badge.svg)](https://github.com/n0ull/YunOS_TVLink/actions/workflows/build.yml)
 
-TVLink 是面向 YunOS 电视／盒子的 Android 局域网遥控客户端，支持 Android 6.0（API 23）及以上，无需云端账号或服务。项目基于 `com.yunos.tvhelper` v5.2.2 的协议逆向分析原创实现，不包含原 App 的代码、素材或商标。
-
-## 功能
-
-- **设备发现与连接**：mDNS 与子网并行扫描、手动 IPv4/IPv6 连接、最近设备历史恢复、IDC/IB 独立通道状态与自动重连。
-- **遥控**：按键（方向/音量支持长按连发、电源二次确认）、触控板、Xbox 布局手柄、方向盘，以及面向电视 ASR 模块的文本指令转发（不做本地录音或语音识别）。
-- **本地投屏**：通过系统选媒（SAF）投屏图片、视频与音频，内置局域网 HTTP 供片，支持播放控制、进度与音量调节。
-- **电视截屏**：单帧与 5 帧连拍、预览与手动保存到 `Pictures/TVLink`。
-- **应用管理与系统信息**：电视应用列表、打开、卸载（二次确认）、APK URL 推装与只读系统属性查询。
-
-功能实际可用性取决于电视端开启的通道、固件版本与内置模块，见[实机验证记录](docs/history/device-validation-2026-07.md)。不包含桌面端、体感遥控、IME 电视输入、BLE 配网与任何云端业务，完整边界见[产品规格](docs/spec.md#5-非目标)。
-
-## 构建与运行
-
-环境要求：**JDK 17**、**Android SDK Platform 37.2**、**Android Build Tools 37.0.0**，并在仓库根目录 `local.properties` 中配置 `sdk.dir`。Windows 使用 `gradlew.bat`，Unix 使用 `./gradlew`。
+准备 **JDK 17**、**Android SDK Platform 37.2** 和 **Android Build Tools 37.0.0**，在仓库根目录的 `local.properties` 中配置 `sdk.dir`。Windows 下将 `./gradlew` 换成 `gradlew.bat`。
 
 ```bash
-# 运行全部测试、ktlint、detekt、Android lint 与架构检查
-./gradlew check
-
-# 构建 Android Debug APK（输出：clients/android/build/outputs/apk/debug/androidApp-debug.apk）
+# 构建调试版 APK
 ./gradlew :androidApp:assembleDebug
+
+# 运行测试和代码检查
+./gradlew check
 ```
 
-## 使用
+APK 输出到 `clients/android/build/outputs/apk/debug/androidApp-debug.apk`。分模块检查、Python 工具测试和 Git 钩子见[工程约定](AGENTS.md#构建检查与工具)。
 
-1. 将手机与电视接入同一局域网。
-2. 首次启动在设备页点击「搜索设备」，或展开「手动输入 IP」直接连接；之后冷启动会自动尝试恢复最近一次成功连接的设备。
-3. 连接后在底部标签切换「遥控」「投屏」「更多」（截屏、应用管理、设置）；可在设置页分别重试 IDC/IB 通道、断开当前设备或忘记历史。
-4. 投屏由手机本地 HTTP 服务向电视供片；截屏预览后点击「保存」写入本机相册。
+想了解一次按键怎样送到电视，读[架构说明](docs/architecture.md)。改界面或功能时，按[页面查找验收场景](docs/spec.md#1-导航与操作)。排查机型差异时，查[协议与真机证据](docs/re/README.md)。
 
-## 文档
+## 项目说明与许可
 
-- 产品场景、外部接口与数据格式：[产品规格](docs/spec.md)
-- 模块职责、依赖方向与不变式：[架构说明](docs/architecture.md)
-- 关键架构决策记录：`docs/adr/`（如 [I/O 线程模型](docs/adr/0001-io-threading-model.md)、[KMP 与 UI 技术栈](docs/adr/0005-kmp-and-ui-stack.md)）
-- 线协议逆向依据与真机记录：[协议逆向索引](docs/re/README.md) · [2026 年 7–8 月设备验证记录](docs/history/device-validation-2026-07.md)
-- 完整文档地图、按变更验证命令与内部开发约束：[AGENTS.md](AGENTS.md)
-
-## 许可
+TVLink 通过逆向分析原版应用与电视之间的通信协议独立实现，不包含原应用的代码、素材或商标。
 
 本项目仅用于协议学习与个人设备局域网互操作，与原 App 厂商无关联。未作开源许可，未经授权不得用于商业分发。

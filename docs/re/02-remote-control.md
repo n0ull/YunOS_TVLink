@@ -1,23 +1,23 @@
 # 02 遥控协议
 
-来源：`com.yunos.tvhelper` v5.2.2 反编译（`jadx_out/sources/`）。本页维护 IB（InputBoost）协议、键码、触控板／方向盘／摇杆与 IDC 按键回退事实；IDC 基础帧格式见[01 报告](01-device-discovery.md#2-idc-协议基础与握手)，ASR 见[05 报告](05-idc-modules.md#2-asr语音文本转发vconn)。
+方向键能用，音量键却没反应时，先核对遥控通道的版本，再看电视控制通道能否接手。下文以[原版应用](README.md#反编译来源)为依据。另见 [IDC 帧格式](01-device-discovery.md#2-idc-协议基础与握手)和[文本指令](05-idc-modules.md#2-asr语音文本转发vconn)。
 
 > 原 App 另含体感（`PROTO_G_SENSOR=257` / `PROTO_GYRO_SENSOR=260`）与 IDC 远程输入法 Rinput（`10600`–`10900`），两者已移出 TVLink 产品范围（见[产品规格](../spec.md#5-非目标)），本页不再展开。
 
 ## 1. 双通道与按键路由
 
-遥控指令有两条通道，由 `IbRc.sendKeyEventIf()` 按规则二选一：
+原版应用在 `IbRc.sendKeyEventIf` 中决定按键走哪条连接。判断时先看[键值表](#3-键值映射表)里有没有对应的 Android 键码，再看 IB 是否能发送这个键。
 
-| 通道 | 端口 | 用途 |
+| 按键 | IB 可用时 | IB 不可用时 |
 |---|---|---|
-| **IB (InputBoost)** | TCP **3988** | 主通道：按键、鼠标、摇杆 |
-| **IDC 主控通道** | TCP **13510** | 按键回退通道（`OpCmd_Key`，packetId **10500**） |
+| 没有 Android 键码，如手柄键、魔键 | 走 IB | 无法发送 |
+| 有 Android 键码，不要求特定 IB 版本 | 走 IB | 回退 IDC |
+| 有 Android 键码，要求检查 IB 版本 | 3.13 及以上走 IB，低于 3.13 回退 IDC | 回退 IDC |
 
-按键路由规则（`IbRc.sendKeyEventIf`）：
+原版用 `mAndroidVal == 0` 表示没有 Android 键码，`mNeedCheckIbVer` 标记需要检查版本的按键，版本号 3.13 对应整数 `313`。TVLink 在版本未知时的处理见 [S7](../spec.md#s7-遥控按键与长按)。
 
-- **IB 分支**：`mAndroidVal == 0`（手柄键、魔键，仅走 IB）**或**（IB 可用 且（`!mNeedCheckIbVer` 或 `ibVersion >= 313`））→ 发 IB `PROTO_MOUSE`。
-- **IDC 回退分支**：`mAndroidVal != 0` 且（IB 不可用 **或**（需版本校验 且 `ibVersion < 313`））→ 发 IDC `IdcRawPacket_OpCmd_Key(10500)`，体为 `int keyCode(Android 码) + int op(0=click, 1=down, 2=up)`（原 App 仅用 `click=0`）。
-- 两者均不可用则丢弃。
+- **IB（InputBoost，TCP 3988）** 用 `PROTO_MOUSE` 发按键，也承载鼠标和摇杆输入。
+- **IDC（TCP 13510）** 用 `OpCmd_Key`（10500）回退。报文体依次为两个整数，Android 键码和操作类型（0 单击、1 按下、2 松开）。原版只用单击。如果回退时 IDC 也不可用，原版丢弃该键。
 
 ## 2. IB 通道协议（InputBoost）
 
@@ -31,7 +31,7 @@
 3. 随后依次发送 `REQ_MODULEINFO (8)`（空 body）与 `REQ_CHANGETYPE (280)`（body `[%d]`：`DEFAULT=32`、`JOYSTICK=1`、`MOTIONPAD=0`）。
 4. **保活**：hello 后 `10s` 发首包，此后每 `15s` 发 `REQ_KEEPALIVE (0)`，回包 `0x10000000`。
 5. 电视端主动推送 `PROTO_CURRENTAPP (274)`，body 为 `{"cur_app":"..."}`（实测以 `\0` 结尾）。
-6. 原 App 重连策略：首连失败不自动重连；已建立后断线 1s 起步、每 5s 重试（TVLink 统一收口为 5s→15s×2，见[产品规格](../spec.md#s5p0掉线与重连)）。
+6. 原 App 首连失败不自动重连，已建立后断线从 1 秒起步、每 5 秒重试。TVLink 对 IDC 和 IB 使用同一套有次数上限的[重连规则](../spec.md#s5-掉线与重连)。
 
 ### 2.2 二进制帧格式（`IbPacket`）
 
@@ -46,7 +46,7 @@
 [20..]   byte[size] body
 ```
 
-**接收侧关键实测结论**：真机下行所有帧恒为 `reserve=0, checkSum=0`，**接收侧不得校验 checksum**，帧界仅校验 `magicNum` 与 `size` 范围（详见[设备验证记录](../history/device-validation-2026-07.md)）。
+在 [8 月 18 日实测的 IB 3.29 设备](../history/device-validation-2026-07.md)上，观察到的下行帧均为 `reserve=0, checkSum=0`。TVLink 接收时依据 `magicNum` 和 `size` 范围确定帧界，不按上行 checksum 规则拒绝这些下行帧。
 
 ### 2.3 指令消息
 
@@ -77,11 +77,11 @@
 | 手柄 LT / LB / RT / RB | `310` / `308` / `311` / `309` | `0` | 仅 IB |
 | 手柄 SELECT / START | `296` / `312` | `0` | 仅 IB |
 
-手柄键码在原 App 中引用了 `SecExceptionCode` 混淆常量（非标准 Linux input-event 码），已核对真实整型值并与真机实测一致：A=`306`、B=`305`（非 304）、X=`307`、Y=`304`、LT=`310`（非 307）、LB=`308`、RT=`311`、RB=`309`、SELECT=`296`、START=`312`。
+原版应用用 `SecExceptionCode` 混淆常量表示手柄键码。表中的整数已与真机核对，不能套用标准 Linux input-event 键码。
 
 ## 4. 触控板、方向盘与摇杆
 
-- **原 App 触控板（`TouchpadView`）**：本质为手势→方向键翻译器（滑动超 80dp 触发方向键，`>=10000px/s` 连发 2 次；单击发 ENTER）。TVLink 不采用该手势翻译，改为真实鼠标板 + 方向键面板（见[产品规格](../spec.md#s8p0触控板手柄方向盘)）。
+- 原 App 的 `TouchpadView` 把手势翻译成方向键，滑动超 80dp 触发，`>=10000px/s` 时连发 2 次，单击发 ENTER。TVLink 发送鼠标相对位移并另提供方向键，见 [S8](../spec.md#s8-触控板手柄方向盘)。
 - **方向盘（`SteeringwheelView`）**：原 App 唯一真实鼠标模式——拖动发 `sendMouseMoveIf(-dx, -dy)`（方向取反，无归一化），单击发左键 down/up。
 - **摇杆（`JoystickView` / `RcStickView`）**：
   - UI 归一化范围 `[-100, +100]`，`RcStickView` 死区阈值 `10`（变化 `>=10` 或回中触发）。

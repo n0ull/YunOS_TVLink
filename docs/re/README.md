@@ -1,22 +1,26 @@
 # 协议与逆向证据
 
-分析对象：`com.yunos.tvhelper` v5.2.2（`versionCode` 2100500202，`minSdk` 21 / `targetSdk` 26，原 APK SHA-256：`0f511b9ee0b2725185a4887c8bb9e4048791019ce6bd6640ef09ba61ab29708f`），由 apktool 解资源、jadx 反编译约 890 个自有 Java 类得到。TVLink 据此编写原创局域网客户端，不复制原 App 代码、素材或商标。
+## 从现象找协议
 
-本目录仅保留与 TVLink 局域网范围相关的线协议事实；原 App 的云端业务（mtop/ACCS/Weex）、BLE 配网、魔投设置、体感与 IME 不在产品范围内（见[产品规格](../spec.md#5-非目标)）。
-
-## 索引
-
-| 修改主题 | 参考文档 |
+| 想查的问题 | 先看哪里 |
 |---|---|
-| mDNS、网段探测、IDC 帧格式、握手与心跳 | [01 设备发现与 IDC 基础协议](01-device-discovery.md) |
-| IB 帧格式、键码、触控板、摇杆、方向盘与 IDC 按键回退 | [02 遥控协议](02-remote-control.md) |
-| Cast 控制协议、本地 HTTP 供片与 IDC 截屏 | [04 本地投屏与截屏](04-local-projection-screenshot.md) |
-| RPM 应用管理、ASR 文本指令、IDC 直发 Cmd 与 LAN 鉴权 | [05 IDC 业务模块](05-idc-modules.md) |
-| 有日期的真机实测与固件差异 | [2026 年 7–8 月设备验证记录](../history/device-validation-2026-07.md) |
+| 搜不到电视，手动输入 IP 却能连上？ | [01 设备发现、端口探测和 IDC 握手](01-device-discovery.md) |
+| 方向键有反应，音量键没反应？ | [02 遥控通道、按键回退和键码](02-remote-control.md) |
+| 电视接收了播放命令，为什么还要访问手机？ | [04 投屏控制与媒体读取](04-local-projection-screenshot.md) |
+| 拿到了投屏服务的版本，能据此判断截屏能力吗？ | [截屏看 IDC 登录版本](04-local-projection-screenshot.md#5-电视截屏走-idc-命令通道) |
+| 能查系统属性，却不能管理应用或发送文本指令？ | [05 直发命令与应用管理、语音助手模块](05-idc-modules.md) |
 
-## 证据边界
+## 一条证据能说明什么？
 
-- 反编译只能证明原 App 发送或解析什么，不能单独证明所有电视固件支持该能力。
-- 端口、帧格式与版本门限只在所属报告维护，其他文档直接链接。
-- 区分「本地写完」「电视确认」「观察到画面」与「本地 stub 通过」；未确认项留在所属文档，不升级为全固件结论。
-- TVLink 现行 IDC 仅使用 `ver=0` 明文登录，强制 `ver=1` 加密固件不受支持（见[01 报告](01-device-discovery.md)与[产品规格](../spec.md#5-非目标)）。
+以投屏端口为例。原版应用缺省使用 `13520`，但[真机记录](../history/device-validation-2026-07.md)里有一台电视只在 `13521` 响应。两条证据都成立。TVLink 如何选择端口，见[投屏连接流程](04-local-projection-screenshot.md#2-连接建立与媒体推送流程)。
+
+- **原版应用的行为**看下面的反编译来源和各专题的报文、版本字段。它能说明客户端会发什么、能解析什么。
+- **某台电视的表现**看带日期的实测。记录时区分手机写完、电视应答、画面实际变化。回环测试只能说明模拟条件下的结果。
+- **TVLink 承诺的行为**查[产品规格](../spec.md)。例如原协议涉及多种登录方式，TVLink 目前只支持 IDC 明文登录（`ver=0`），适用范围见[非目标](../spec.md#5-非目标)。
+
+## 反编译来源
+
+各专题引用的源码路径相对于 `jadx_out/sources/`。使用 apktool 解包资源，使用 jadx 反编译约 890 个应用自有的 Java 类。
+
+- 原版应用为 `com.yunos.tvhelper` v5.2.2，`versionCode` 为 2100500202，`minSdk` 为 21，`targetSdk` 为 26。
+- 原 APK 的 SHA-256 为 `0f511b9ee0b2725185a4887c8bb9e4048791019ce6bd6640ef09ba61ab29708f`。

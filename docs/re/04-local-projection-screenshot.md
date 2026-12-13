@@ -1,6 +1,6 @@
 # 04 本地投屏与截屏
 
-来源：`com.yunos.tvhelper` v5.2.2 反编译（`jadx_out/sources/`）。本页维护 YunOS 私有投屏控制协议、本地 HTTP 供片规则与 IDC 截屏报文事实；真机端口校准与实测记录见[设备验证记录](../history/device-validation-2026-07.md)。
+投屏时，电视通过网址向手机取文件。截屏时，电视通过 IDC 把图片发回手机。两者使用不同的连接和版本号。下文按[原版应用](README.md#反编译来源)的行为说明，另列 TVLink 的选择和[真机实测结果](../history/device-validation-2026-07.md)。
 
 ## 1. 投屏协议判定：YunOS 私有协议（非 DLNA/UPnP）
 
@@ -11,8 +11,7 @@
 
 ## 2. 连接建立与媒体推送流程
 
-- **控制端口**：IDC 登录成功后从 `ddhParams["mediaprojection"]` JSON 的 `projectionport` 字段取值，原 App 缺省 **13520**（`LprojBizBu`）；实测部分固件关闭 13520 而监听 **13521**（见[设备验证记录](../history/device-validation-2026-07.md)），TVLink 未获 ddh 端口时依次尝试 `13520 → 13521`。
-- **本地 HTTP 服务**：从端口 `8192` 起递增尝试绑定（`MediaServer`），原 App 取 `wlan0` IPv4。
+- **控制端口**取自 IDC 登录响应 `ddhParams["mediaprojection"]` JSON 的 `projectionport` 字段。原 App 缺省为 **13520**（`LprojBizBu`）。[部分实测固件](../history/device-validation-2026-07.md)仅监听 **13521**。TVLink 在登录响应未提供端口时沿用所选设备的端口线索，仍无有效端口时才依次尝试 `13520 → 13521`。
 - **推送流程**：
   1. 选媒后注册路径节点（`video-item-<id>`、`audio-item-<id>`、`image-item-<id>`），拼出 `http://<手机IP:port>/<path>`；音乐另附封面 `thumbnail_url`。
   2. `MediaProjectionClientImpl.setMedia()` 复用或新建到电视控制端口的 TCP 长连接（超时 10s），发 `POST /setmedia`；电视随后回拉 `content_url`。
@@ -34,21 +33,27 @@ Content-Length: N
 | 指令 | 报文 | 说明 |
 |---|---|---|
 | 播放 / 暂停 / 退出 | `POST /play`、`POST /pause`、`POST /stop` | |
-| 跳转进度 | `POST /seek?value=<ms>` | 反编译确认发送侧（`TVMusicPlayer`/`VideoTVProjectionPlayer`）与回传侧（`MediaClientMessageProcessor` → `TVProjectionPlayer.onPlaybackInfo` 除以 1000）均为**毫秒**，见[产品规格](../spec.md#7-未决问题) |
+| 跳转进度 | `POST /seek?value=<ms>` | 发送毫秒值，见[进度单位](#进度单位) |
 | 音量 | `POST /volume?value=<N>` | |
 | 倍速 | `POST /rate?value=<N>` | **N 必须为整数**；传小数（如 `1.0`）会致实测 TV 固件挂死连接，见[设备验证记录](../history/device-validation-2026-07.md) |
 | 查询进度 | `GET /playback-info` | 返回 JSON `{"name","duration","position","volume","rate"}`（字符串值，时长与进度为毫秒） |
 | 服务信息 | `GET /server-info` | 返回 JSON `{features,protocol_vers,server_vers,server_code,display_name}` |
 | 预载 / 图片缩放 | `POST /preload`、`POST /zoom?scale=<f>&cx=<f>&cy=<f>` | 原 App 能力，TVLink 未实现 |
-| 电视状态推送 | `POST /event?state=<prepared|playing|paused|loading|stopped|completed|error|occupied>[&duration=<N>&position=<N>]` | 大小写不敏感匹配，手机须回 `HTTP/1.1 200 OK` |
+| 电视状态推送 | `POST /event?state=<state>[&duration=<N>&position=<N>]` | 状态值为 `prepared`、`playing`、`paused`、`loading`、`stopped`、`completed`、`error` 或 `occupied`。匹配时忽略大小写，手机须回 `HTTP/1.1 200 OK` |
 
 `MediaMessageFactory` 另定义有 `PUT /image` 与 `POST /reverse`，在原 App 内零调用点。
 
+### 进度单位
+
+原 APK 的 `TVMusicPlayer` 和 `VideoTVProjectionPlayer` 将毫秒值传给 `MediaMessageFactory.createMediaSeekActionMessage(int)`。回传时，`MediaClientMessageProcessor` 原样读取 `duration`、`position`，`TVProjectionPlayer.onPlaybackInfo` 除以 1000 后格式化为秒文本，上层播放器再乘以 1000 还原为毫秒。
+
+因此 TVLink 按毫秒发送和解释进度，确认窗口见 [S10](../spec.md#s10-投屏)。[7 月 21 日的设备记录](../history/device-validation-2026-07.md)证实轮询能更新进度。不同机型对跳转值的实际响应仍需分别实测。
+
 ## 4. 手机本地 HTTP 供片细节
 
-- 端口从 `8192` 起探测绑定，支持 `Range` / `206 Partial Content` + `Accept-Ranges: bytes` 供电视拖动进度。
+- 原版应用的 `MediaServer` 取 `wlan0` 的 IPv4 地址，从端口 `8192` 起递增尝试绑定。支持 `Range` / `206 Partial Content` + `Accept-Ranges: bytes` 供电视拖动进度。
 - 拒绝 `..` 路径穿越；未注册路径返回 `404`。
-- 原 App 音乐封面未走 `ContentTree` 注册而直接回退 `/` 文件路径（存在任意文件读取风险）；TVLink 严格仅服务已注册的不可猜 UUID 路径且校验电视源 IP（见[产品规格](../spec.md#s10p1投屏)）。
+- 原版应用的音乐封面跳过 `ContentTree` 注册，直接使用文件路径。TVLink 为封面和主媒体分别注册带随机 UUID 的路径，两者遵守相同的[文件访问限制](../spec.md#31-电视如何读取投屏文件)。
 
 ## 5. 电视截屏（走 IDC 命令通道）
 

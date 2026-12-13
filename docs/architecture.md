@@ -1,82 +1,85 @@
-# TVLink 架构
+# TVLink 是怎样控制电视的
 
-本文描述 TVLink 的五模块架构。Android 客户端按[规格](spec.md)控制局域网上的一台电视，应用事件共用一个串行回合，每类状态有一个所有者。线协议与固件实测依据见 [docs/re](re/README.md) 与[真机实测记录](history/device-validation-2026-07.md)。
+从一个容易误判的现象说起。手机能给电视调音量，打开应用管理却提示不支持。此时遥控可能完全正常。电视把按键、应用管理和媒体播放交给了不同的服务，连通其中一个，只能证明这条路可用。
 
-## 模块
+改界面时，先看[界面和共享逻辑的分工](#界面和共享逻辑怎样分工)。排查连接问题，可以从一次搜索开始，沿着下面的操作读到电视端。
 
-| 模块 | Gradle | 职责 · 公共接口 · 拥有的状态 · 允许依赖 |
+## 搜得到电视，为什么还要分别连接两条通道？
+
+[发现设备](../core/connection/src/commonMain/kotlin/app/tvlink/link/Discovery.kt)要回答的是「这次搜索找到了哪些地址」。有的电视不回应局域网里的 mDNS 查询，直接探测同一网段却能找到它。两种搜索同时进行，结果合并成设备卡片。卡片属于某一次搜索，重新搜索后再点旧卡片也不能连错设备。
+
+用户选中电视后，[DeviceSelection](../core/connection/src/commonMain/kotlin/app/tvlink/link/DeviceSelection.kt) 同时建立两条连接。手动输入 IP 和启动时恢复上次设备也从这里开始。
+
+| 通道 | 能做什么 | 连上后还要看什么 |
 |---|---|---|
-| Protocol | `:protocol` | 拥有 IDC/IB 线协议编解码、IP 字面量校验与规范化，以及每条 Socket 的握手、读取、写 FIFO、心跳／保活与写出结算（`IdcCodec`、`IbCodec`、`IpLiterals`、`IdcTransport`、`IbTransport`）。无项目依赖。 |
-| DeviceLink | `:connection` | 通过 `Discovery` 提供发现，通过 `DeviceSelection` 提供选台和通道访问。拥有 `selectionId`、IDC/IB 当前会话与重连调度、IB 在途写入额度、模块实例、扫描世代、Wi-Fi 身份与有效路由。依赖 Protocol。 |
-| AppControl | `:application` | 通过 `createApp`、`PlatformServices` 和 `TvLinkApp` 装配应用并接收动作。拥有 `ControlLoop`、`AppSnapshot`（回合末单次发布）、导航、提示队列、启动恢复资格和关闭流程。依赖 DeviceLink、Protocol。 |
-| Remote | `:application` | 拥有按键、触控板、手柄、方向盘的模式意图、手势代际和连续输入（`RcController`、`InputSession`）。在应用回合内使用 DeviceLink 通道。 |
-| Cast | `:application` | 拥有投屏控制、选媒、HTTP 供片与缓存生命周期（`CastFeature`、`CastController`、`MediaHttpServer`）。使用 DeviceLink 提供的当前选台有效路由生成对应地址族的媒体 URL，按规范化地址校验来源。接收可分段读取、可关闭的媒体来源。 |
-| Screenshot | `:application` | 截屏请求、有界图片缓存（保留当前预览与最新帧）与保存（`ScreenshotService`）；拥有请求 ID、帧状态与图片预算；同上 |
-| Apps | `:application` | RPM 模块、列表、副作用与 RPM 编解码（`Apps`）；拥有模块就绪、列表、操作槽、卸载确认；同上 |
-| TextCommand | `:application` | 文本指令会话与 ASR 编解码（`AsrTextService`）；拥有 ASR 会话；在 AppControl 回合内使用 DeviceLink 访问（同一模块内） |
-| SystemProperties | `:application` | 系统属性查询（`SysPropService`）：只读校验、应答匹配与超时；报文类型沿用 Protocol 的 IDC 编解码；拥有属性请求；同上 |
-| History | `:application` | 唯一一条最近目标记录（`HistoryStore`）；拥有记录与写入结果；IDC 补写沿用同一选台标识，用户忘记历史后丢弃旧补写；同上 |
-| Host | `:androidApp` | Android 入口和 Compose 宿主（`MainActivity`、`TvLinkHost`）。管理权限、Activity 生命周期、组播锁和 Compose 瞬时状态，提供系统网络观测。依赖 AppControl。 |
-| Acceptance | `:acceptance` | 提供平台替身和回环电视，通过 AppControl 的产品接口验证外部行为。依赖 AppControl。 |
+| IB（遥控） | 发送按键、鼠标和摇杆输入 | 电视支持的按键随 IB 版本而异 |
+| IDC（电视控制） | 发送部分按键、请求截屏、查询系统属性，取得投屏所需的连接信息 | 应用管理和文本指令还要等电视提供对应模块 |
 
-## 依赖方向
+任一通道连通就能进入遥控页。两条通道分别重连，避免一条断开时打断另一条。比如[实测的一台电视](history/device-validation-2026-07.md)能回复系统属性查询，却没有应用商店模块。反复重连 IDC 不能让它提供这个模块。
+
+### 旧结果为什么不能只按 IP 识别？
+
+同一个地址可能在不同 Wi-Fi 下指向两台电视。同一台电视重连后，上一次连接的回复也可能刚刚到达。
+
+- **换网络**时，Android 上报系统网络标识，无需读取 Wi-Fi 名称。连接层过滤重复和过期的通知，作废旧搜索。应用层决定何时断开、提示和重新搜索，见 [S6](spec.md#s6-wi-fi-变化)。
+- **换电视**时，每次选择都有自己的标识（`selectionId`）。例如旧电视上的卸载确认不能用在新电视上。
+- **同一台电视重连**时，通道会话也会更换。处理回复时还要核对会话，必要时再匹配具体请求。否则旧查询的回复可能覆盖新结果。
+
+## 按一次音量键，谁决定怎么发？
+
+1. 界面把按键交给 [TvLinkApp](../core/application/src/commonMain/kotlin/app/tvlink/app/Contract.kt)。共享的[遥控逻辑](../core/application/src/commonMain/kotlin/app/tvlink/app/RcController.kt)根据当前通道和电视版本选择 IB 或 IDC。界面无需识别键码。
+2. 连接层检查目标和会话是否仍有效，并限制尚未写完的 IB 输入量。协议层负责编码，按连接排队写出，再把结果交回遥控逻辑。这样长按、松手和摇杆回中可以按实际写出情况衔接。
+3. 写出成功只说明手机发出了命令。电视是否执行还要看具体功能能提供什么反馈。例如安装应用时，电视回复「下载已开始」仍不足以显示「已安装」。
+
+这也解释了为什么超时不能一律重发。第一次调高音量可能已经生效，再发一次就会多调一格。具体回退规则见 [S7](spec.md#s7-遥控按键与长按)，报文和键码见[遥控协议](re/02-remote-control.md)。
+
+实际的 Socket 读写在后台进行。每条连接有独立的读取线程，常规写入按先后顺序执行。握手和 IB 保活的例外见 [ADR 0001](adr/0001-io-threading-model.md)。
+
+## 投屏时，视频是怎么到电视上的？
+
+投屏有两个相反的方向。**手机告诉电视去哪里播放，电视再向手机取文件。** 因此，电视收到了播放命令，画面仍有可能出不来。
+
+- **手机 → 电视。** 用户选好媒体后，手机准备缓存副本。[投屏逻辑](../core/application/src/commonMain/kotlin/app/tvlink/app/CastFeature.kt)根据当前 IDC 连接实际使用的网络地址生成媒体网址，通过电视的媒体控制端口发送。手机有多个网络接口时，随意选一个本机地址可能让电视连不回来。
+- **电视 → 手机。** 电视向手机的 HTTP 服务请求整个文件或其中一段。服务只接受当前电视的地址和本次注册的随机路径。停止投屏时先拒绝新请求并关闭连接，等正在读取的文件全部关闭后再删除缓存。
+
+排查黑屏时，先区分控制命令有无应答、电视有没有请求文件、画面是否真正出现。前两项可对照[投屏协议](re/04-local-projection-screenshot.md)，最后一项需要在电视上确认。
+
+## 界面和共享逻辑怎样分工？
+
+Android 负责接收手势、调用系统能力和显示结果。[AppControl](../core/application/src/commonMain/kotlin/app/tvlink/app/AppControl.kt) 把用户动作和后台结果串行处理。一次处理叫一个**回合**。各功能在回合内更新自己的状态，结束时统一生成界面快照（`AppSnapshot`），有变化才发布。
+
+例如切换电视时，设备名、可用操作和待确认请求要一起更新。否则界面可能刚显示新电视的名字，还留着旧电视的卸载按钮。
+
+| 遇到的问题 | 界面负责 | 共享逻辑负责 |
+|---|---|---|
+| 拖动进度条，电视还没跟上 | 跟随手指显示位置 | 松手后显示目标进度，等电视确认，超时回到实际进度 |
+| 连拍中点保存，新图刚好到达 | 传入屏幕上那张图的标识，处理权限并写入相册 | 固定用户选中的帧，管理截屏请求和图片占用 |
+| 提示还没消失，又来了新错误 | 显示提示，按原提示的标识确认 | 决定排队顺序，防止旧确认移除新错误 |
+| 用户已经选了电视，启动时的历史才读完 | 展示当前设备和已保存设备 | 决定是否还能自动连接，防止旧记录覆盖用户选择 |
+
+改 UI 时从 [TvLinkHost](../clients/android/src/main/java/app/tvlink/host/TvLinkHost.kt) 和[页面操作表](spec.md#1-导航与操作)开始。手势和临时显示可以留在控件里。其他页面也要遵守的决定，例如选哪台电视、哪些请求仍有效，应由共享逻辑处理。
+
+### 断开、忘记和退出有什么区别？
+
+断开只结束当前连接。忘记设备会改变下次启动的行为，即便这次连接稍后才返回设备详情，也不能把它重新存回去。[HistoryStore](../core/application/src/commonMain/kotlin/app/tvlink/app/HistoryStore.kt) 管理这条记录，平台存储负责原子替换文件。
+
+退出立即停止连接和在途任务，但最后一次「忘记」可能还在写入。所有收尾工作共用[一个关闭期限](spec.md#s16-关闭与返回)，结果通过 `CloseReport` 返回。重试、请求超时和关闭期限使用同一单调时钟，避免系统时间调整干扰计时。
+
+## 换一个平台，需要实现哪些部分？
+
+目前只有 Android 目标。三个核心库把共享规则放在 `commonMain`，由使用能力的模块定义接口，在平台侧装配实现。依赖关系如下，箭头指向被依赖的模块。
 
 ```mermaid
 graph TD
-  host["Host :androidApp"] --> app["AppControl :application"]
-  app --> link["DeviceLink :connection"]
-  app --> protocol["Protocol :protocol"]
+  host[":androidApp"] --> app[":application"]
+  acceptance[":acceptance"] --> app
+  app --> link[":connection"]
+  app --> protocol[":protocol"]
   link --> protocol
-  acceptance["Acceptance :acceptance"] --> app
 ```
 
-模块沿箭头依赖。DeviceLink 经 AppControl 提供的 `ControlAccess` 投递事件，由 `ControlLoop` 串行处理。
+- **宿主**提供界面和系统服务。Android 的 [TvLinkHostViewModel](../clients/android/src/main/java/app/tvlink/host/TvLinkHostViewModel.kt) 持有应用实例，通过 `PlatformServices` 传入网络观测、选媒、存储、图片处理和震动等能力。
+- **应用库**在平台入口 [createApp](../core/application/src/androidMain/kotlin/app/tvlink/app/AndroidApp.kt) 接好串行回合、发现与连接、投屏控制、HTTP 服务和地址解析。业务规则由共享代码执行。
+- **连接库与协议库**分别接入平台的网卡、组播、探测与握手调度，以及底层流读写、连接握手与保活。宿主无需直接操作这些对象。
 
-Host 与 Acceptance 通过 `PlatformServices` 提供输入，通过 `createApp` 装配并使用 `TvLinkApp` 执行动作、观察快照。生产发现由 DeviceLink 装配。回环验收直接选回环地址，通过 `ConnectionPorts` 覆盖端口，保持所选地址与实际拨号地址一致。
-
-## 平台能力、共享逻辑和 UI
-
-Android 在 [createApp](../core/application/src/androidMain/kotlin/app/tvlink/app/AndroidApp.kt) 中注入平台实现。[AppControl](../core/application/src/commonMain/kotlin/app/tvlink/app/AppControl.kt) 及领域服务在共享层决定如何响应动作。宿主将操作提交给 `TvLinkApp`，订阅 `state` 并渲染快照。系统权限、临时界面状态和 Compose 生命周期由宿主管理。
-
-| 模块 | 共享层决定 | 平台层提供 |
-|---|---|---|
-| Protocol | 字节序、帧长与报文体、版本、批次准入规则及写出结果类型 | 阻塞流、握手、读线程、写队列、保活及实际结算 |
-| DeviceLink | mDNS 报文、子网范围、候选合并、Wi-Fi 身份、选台、会话与重试、有效路由 | 网卡与组播、探测、通道工厂、握手线程、同步原语 |
-| AppControl 与领域服务 | 导航、回合末快照、输入与媒体会话、HTTP 响应与读租约、请求匹配、历史策略与关闭顺序 | 回合锁、URI 解析、投屏 Socket、HTTP 监听与文件、历史格式的 JVM 适配 |
-| Host | 通过产品契约表达平台输入与输出 | 界面、网络观测、系统选媒、图片、震动与存储 |
-
-未来平台沿用各模块边界实现自己的适配和装配。底层网络能力不穿透到 UI，只有宿主提供的服务进入 `PlatformServices`。共享规则测试与实机验证的边界见 [ADR 0007](adr/0007-shared-domain-logic.md)。
-
-## 不变式
-
-- 领域所有者在应用回合内变更业务状态。`AppSnapshot` 在每个回合结束时统一刷新一次，供界面读取。
-- 每个职责由其所属模块提供单一实现。平台能力优先通过接口注入，`expect`/`actual` 仅用于缺少公共接口的极小原语。
-- DeviceLink 校验选台与会话，管理 IB 写入额度并交付类型化写出结果。Protocol 负责报文体编码并给出实际写出结果。Remote 依据写出结算推进输入流、已发送的按键和轴状态。
-- DeviceLink 持有一份有效 Wi-Fi 身份，合并 Host 发来的重复观测，作废旧扫描并发布一次失效通知。AppControl 在回合内按规格断开、提示与重扫。
-- 重试、业务截止和写出时间戳共用注入的 `MonotonicClock`。关闭时各领域立即停止当前任务与连接，AppControl 在 5 秒共同截止内等待历史尾写完成并通过 `CloseReport` 汇报历史持久化结果。
-
-## 隐藏知识的归属
-
-| 知识主题 | 所有者 |
-|---|---|
-| IDC/IB 帧格式、固定端口、魔数、版本域、报文体 | Protocol |
-| IDC 失步拆连/跳帧、写 FIFO 配额、周期心跳、IB 批次与保活、单 Socket 握手时序 | Protocol |
-| VConn 寿命、`selectionId`、重连恢复策略、模块实例、当前选台路由 | DeviceLink |
-| mDNS 解析怪癖、子网窗口、扫描世代、候选合并 | DeviceLink |
-| Android 网络身份观测、组播锁、权限 | Host。SSID 可缺失。 |
-| 遥控模式映射、点击路由、回中过渡、`InputSession` | Remote |
-| 震动绕过系统开关 | Host |
-| 投屏端口、整数速率、轮询、控制帧解析、HTTP 供片与缓存清理 | Cast |
-| 系统属性 | SystemProperties；报文编解码归 Protocol |
-| ASR 会话 | TextCommand |
-| RPM 流程、分页、安装结果、槽位、卸载令牌 | Apps |
-| 历史格式、原子写、一次性提议、关闭尾写、IDC 补写 | History |
-| 截屏版本门、请求关联、连拍、图片预算、保存 | Screenshot |
-| 返回键、提示标识与确认、seek 乐观更新、页面访问身份、主线程解码 | AppControl（回合/提示/seek）、Host（返回键/图片解码/页面） |
-| 固件与逆向事实 | 线协议事实归 Protocol，设备端点与扫描策略归 DeviceLink，投屏、应用和 ASR 归各自领域。原始证据留在 `docs/re`。 |
-
-每条隐藏知识归入其所属模块；同一事实不在两个模块各存一份。
-
-## 设计倾向
-
-模块少而深，只为规格场景设计；不做插件机制、通用框架或预留扩展点，出现真实痛点再拆分。
+新平台还需要验证真实的锁、文件、网络和系统交互。[产品验收](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/)与 Android 界面使用同一个产品入口，以平台替身和回环电视检查行为。通过这些测试只能证明受测环境中的路径成立。平台分工的由来见 [ADR 0007](adr/0007-shared-domain-logic.md)，其他取舍见[决策索引](../AGENTS.md#决策索引)。

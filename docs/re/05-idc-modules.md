@@ -1,6 +1,6 @@
 # 05 IDC 业务模块与 Cmd 直发包
 
-来源：`com.yunos.tvhelper` v5.2.2 反编译（`jadx_out/sources/`）。本页维护建立在 IDC 连接之上的 VConn 业务模块（RPM 应用管理、ASR 文本指令）、IDC 直发 `Cmd` 报文及 LAN 鉴权事实。IDC 帧格式与登录握手见[01 报告](01-device-discovery.md#2-idc-协议基础与握手)，截屏 Cmd 见[04 报告](04-local-projection-screenshot.md#5-电视截屏走-idc-命令通道)。
+[IDC 登录](01-device-discovery.md#2-idc-协议基础与握手)成功后，[原版应用](README.md#反编译来源)可以直接发送系统属性查询和[截屏命令](04-local-projection-screenshot.md#5-电视截屏走-idc-命令通道)。应用管理（RPM）和文本指令（ASR）还要等电视广播对应模块，再通过 IDC 上的虚拟连接（VConn）收发消息。因此属性查询成功不能证明电视支持应用管理。
 
 > 原 App 另含云端相关的 `remoteaccount`、`immersive`、魔投设置（`com.ali.ott.dongle.setting`）与 BLE 配网，均不在 TVLink 范围内（见[产品规格](../spec.md#5-非目标)），本页不再展开。
 
@@ -11,9 +11,11 @@ IDC 模块线上名为 **`com.yunos.idc.appstore`**（`IdcConstant`、`RpmObserv
 ### 启用流程（`RpmObserver` / `IdcRemoteModule`）
 
 1. **唤醒**：发送 `Cmd_LaunchSth (20400)` 启动服务 `yunos.appstore.startprocessservice`（`launch_type=1`）。
-2. **等待上线**：监听电视广播 `ModuleAvailability (20000)`，体含 `m_name`、`m_ver`、`m_extprop`、`m_id`、`isOnline`。`IDC.parseModuleKeyFromFullName` 解析 `m_name` 时，仅当为含 `name` 与 `category` 键的 JSON 对象时分别取值，否则按原字符串处理；**不按裸字符串中的冒号拆分**，`IdcModuleKey` 相等性同时包含 `name` 与 `category`。
+2. **等待上线**：监听电视广播 `ModuleAvailability (20000)`，体含 `m_name`、`m_ver`、`m_extprop`、`m_id`、`isOnline`。
 3. **建立 VConn**：模块上线后发送 `VConnSyn`（`{"mid":m_id}`）。
-4. **就绪门**：发送 `GetSystemInfo (40)`，收到 `SystemInfo (41)` 才视为就绪（`mSystemInfo != null`）。
+4. **确认就绪**：发送 `GetSystemInfo (40)`，收到 `SystemInfo (41)` 后才可操作。
+
+**怎样识别同一个模块？** 名称和类别共同决定模块身份。只有 `m_name` 是同时包含 `name` 和 `category` 的 JSON 对象时，才分别读取这两个值。其他情况保留完整字符串。例如 `com.yunos.tv.asr:etao` 中的冒号是名称的一部分。依据见 `IDC.parseModuleKeyFromFullName` 和 `IdcModuleKey`。
 
 ### VConn 帧格式与命令表
 

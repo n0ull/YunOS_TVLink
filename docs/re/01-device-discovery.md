@@ -1,10 +1,10 @@
 # 01 设备发现与 IDC 基础协议
 
-来源：`com.yunos.tvhelper` v5.2.2 反编译（`jadx_out/sources/`）。本页是 IDC 帧格式、端口、登录握手与心跳的唯一协议参考。
+搜不到电视时，先区分「没收到设备线索」和「有地址，但探测失败」。原版应用从两条路径找地址，最终都要向电视发起 IDC 探测。TVLink 还可以通过 IB 找到设备，见 [S1](../spec.md#s1-发现设备)。
 
 ## 1. 发现机制（双通道并行，无 SSDP/UPnP/NsdManager）
 
-`DevmgrBizBu.search()` 同时启动两条发现路径，仅在 Wi-Fi 下工作。全局检索 `com/yunos` 确认不存在 `M-SEARCH`、`ssdp`、`239.255.*` 或 `NsdManager`。
+[原版应用](README.md#反编译来源)的 `DevmgrBizBu.search()` 只在 Wi-Fi 下运行。检索反编译目录 `jadx_out/sources/com/yunos`，未发现 `M-SEARCH`、`ssdp`、`239.255.*` 或 `NsdManager`。
 
 ### 通道 A：mDNS 组播发现
 
