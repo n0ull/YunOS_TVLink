@@ -6,6 +6,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -202,18 +204,15 @@ class MediaHttpServerTest {
             )
             val input = socket.getInputStream()
             // Reading through the headers proves the handler was admitted and is pumping.
-            var headerTail = ""
-            while (!headerTail.endsWith("\r\n\r\n")) {
+            val headers = StringBuilder()
+            while (!headers.endsWith("\r\n\r\n")) {
                 val next = input.read()
                 check(next >= 0) { "response headers never arrived" }
-                headerTail = (headerTail + next.toChar()).takeLast(4)
+                headers.append(next.toChar())
             }
+            assertTrue(headers.startsWith("HTTP/1.1 200"), headers.toString())
 
             created.unregister(mediaId)
-
-            val rejected =
-                rawRequest(created.port, "GET /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            assertTrue(rejected.startsWith("HTTP/1.1 404"), rejected)
 
             var drained = 0L
             val buffer = ByteArray(64 * 1024)
@@ -226,6 +225,57 @@ class MediaHttpServerTest {
         } finally {
             socket.close()
         }
+
+        // Let the old connection reach EOF before opening a new one on the same listener.
+        val rejected = rawRequest(created.port, "GET /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        assertTrue(rejected.startsWith("HTTP/1.1 404"), rejected)
+    }
+
+    @Test
+    fun unregisterRejectsNewReadsWhileTheOldReaderIsStillInUse() {
+        val created = MediaHttpServer()
+        server = created
+        assertTrue(created.start("127.0.0.1", "127.0.0.1"))
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        val id =
+            created.register("video", "video/mp4", 1, onDrained = { drained.countDown() }) {
+                object : CastCacheReader {
+                    override val size = 1L
+
+                    override fun readAt(
+                        position: Long,
+                        buffer: ByteArray,
+                        offset: Int,
+                        length: Int,
+                    ): Int {
+                        reading.countDown()
+                        release.await(15, TimeUnit.SECONDS)
+                        return -1
+                    }
+
+                    override fun close() = Unit
+                }
+            }
+        val request = "GET /$id HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        try {
+            Socket("127.0.0.1", created.port).use { socket ->
+                socket.soTimeout = 5_000
+                socket.getOutputStream().write(request.toByteArray(Charsets.ISO_8859_1))
+                assertTrue(reading.await(5, TimeUnit.SECONDS), "first GET never reached the cache reader")
+                created.unregister(id)
+                val response = socket.getInputStream().readBytes().toString(Charsets.ISO_8859_1)
+                assertTrue(response.startsWith("HTTP/1.1 200"), response)
+            }
+            // The TCP connection is closed, but the cache read still owns its lease.
+            val rejected = rawRequest(created.port, request)
+            assertTrue(rejected.startsWith("HTTP/1.1 404"), rejected)
+            assertEquals(1L, drained.count, "media was released during an active read")
+        } finally {
+            release.countDown()
+        }
+        assertTrue(drained.await(5, TimeUnit.SECONDS), "last reader did not release the media")
     }
 
     @Test
