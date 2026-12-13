@@ -11,40 +11,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * The actual endpoints of an accepted session socket. [localHost]/[remoteHost] are the
- * canonical, zone-stripped text form for source comparison and for URLs handed to the TV;
- * [localBindHost]/[remoteDialHost] keep an IPv6 `%zone` so a later dial/bind on that
- * interface works for link-local peers. [isIpv6] describes the remote (TV) address
- * family, which the local address shares on a LAN link.
- */
-data class SessionEndpoints(
-    val localHost: String,
-    val remoteHost: String,
-    val isIpv6: Boolean,
-    val localBindHost: String = localHost,
-    val remoteDialHost: String = remoteHost,
-)
-
-data class IdcDeviceInfo(
-    val ip: String,
-    val name: String = "",
-    val model: String = "",
-    val uuid: String = "",
-    val os: String = "",
-    val osVer: String = "",
-    val udpPort: Int = 0,
-    val ddhParams: Map<String, ByteArray> = emptyMap(),
-    val rcsVersion: Int? = null,
-    val connKey: Int = 0,
-    val projectionPort: Int? = null,
-)
-
-/**
  * Blocking IDC socket owned by whoever holds this transport.
  *
  * The handshake runs with a socket timeout so it cannot block forever; once logged in the
  * timeout is cleared because an idle steady-state link is normal, not a failure. After login
- * the transport owns a single writer thread (FIFO, ordinary quota 64 plus management quota 2
+ * the transport owns a single writer thread (FIFO, ordinary quota 64 plus management quota 1
  * so heartbeats are not starved by a business burst) and a reader thread. Every write is
  * stamped with the session connKey at write time, and [enqueue]'s permission is only evaluated
  * when the packet is actually written, so a revocation that lands while the packet waits in
@@ -62,7 +33,7 @@ class IdcTransport internal constructor(
     private val onStopped: () -> Unit,
     private val monotonicMillis: () -> Long,
     private val heartbeatIntervalMillis: Long,
-) : AutoCloseable {
+) : IdcChannel {
     constructor(
         host: String,
         port: Int,
@@ -71,49 +42,15 @@ class IdcTransport internal constructor(
         monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
     ) : this(host, port, onFrame, onStopped, monotonicMillis, HEARTBEAT_INTERVAL_MS)
 
-    /**
-     * Settlement of one write, in three states: [Written] is certain to have reached the
-     * wire, [NotWritten] is certain never to have been written (revoked before the write,
-     * queue full, oversized here, or the session already closed), and [Uncertain] covers a
-     * write that failed or timed out while it may already be on the wire. An [Uncertain]
-     * outcome must never be replayed automatically.
-     */
-    sealed interface WriteResult {
-        data class Written(
-            val completedAtMillis: Long,
-        ) : WriteResult
-
-        data class NotWritten(
-            val reason: String,
-        ) : WriteResult
-
-        data class Uncertain(
-            val reason: String,
-        ) : WriteResult
-    }
-
-    /**
-     * SYN state of one module instance, owned by DeviceLink and consulted by the single
-     * writer thread at execution time. [isWritten] flips only after this transport has
-     * actually written the instance's VConnSyn, so a task revoked before writing leaves it
-     * false for the next queued task to compensate, while a task whose SYN write already
-     * started can never cause a second SYN.
-     */
-    class ModuleSynState {
-        @Volatile
-        var isWritten: Boolean = false
-            internal set
-    }
-
     private class WriteTask(
-        val result: CompletableDeferred<WriteResult>,
+        val result: CompletableDeferred<IdcWriteResult>,
         private val releaseSlot: () -> Unit,
-        private val write: () -> WriteResult,
+        private val write: () -> IdcWriteResult,
     ) : Runnable {
         private val settled = AtomicBoolean()
 
         override fun run() {
-            var outcome: WriteResult = WriteResult.Uncertain("Stopped")
+            var outcome: IdcWriteResult = IdcWriteResult.Uncertain("Stopped")
             try {
                 outcome = write()
             } finally {
@@ -124,7 +61,7 @@ class IdcTransport internal constructor(
 
         fun discard() {
             settle()
-            result.complete(WriteResult.NotWritten("Closed"))
+            result.complete(IdcWriteResult.NotWritten("Closed"))
         }
 
         private fun settle() {
@@ -155,7 +92,7 @@ class IdcTransport internal constructor(
     private var heartbeatThread: Thread? = null
 
     @Volatile
-    var isOpen: Boolean = false
+    override var isOpen: Boolean = false
         private set
 
     @Volatile
@@ -166,14 +103,14 @@ class IdcTransport internal constructor(
      * has no live session. Captured from the admitted socket at login, never from the
      * configured dial string, so a loopback alias in tests reports the real address.
      */
-    fun sessionEndpoints(): SessionEndpoints? = if (isOpen) acceptedEndpoints else null
+    override fun sessionEndpoints(): SessionEndpoints? = if (isOpen) acceptedEndpoints else null
 
-    fun connectAndLogin(
+    override fun connectAndLogin(
         timeoutMs: Int,
         loginType: IdcLoginType,
-        startSession: Boolean = true,
-        startReader: Boolean = true,
-        permission: () -> Boolean = { true },
+        startSession: Boolean,
+        startReader: Boolean,
+        permission: () -> Boolean,
     ): IdcDeviceInfo? {
         val deadline = HandshakeDeadline(timeoutMs)
         val established = Socket()
@@ -235,7 +172,7 @@ class IdcTransport internal constructor(
     }
 
     /** Starts the reader thread for a session connected with `startReader = false`. */
-    fun startReader() {
+    override fun startReader() {
         synchronized(lifecycleLock) {
             val established = socket ?: return
             if (!isOpen || readerThread != null) return
@@ -252,18 +189,18 @@ class IdcTransport internal constructor(
      * reserved quota instead of the ordinary one. [permission] is checked at write time.
      * VConn packet ids are refused here: they must go through [enqueueModuleData].
      */
-    fun enqueue(
+    override fun enqueue(
         packetId: Int,
         body: ByteArray,
-        management: Boolean = false,
-        permission: () -> Boolean = { true },
-    ): CompletableDeferred<WriteResult> {
+        management: Boolean,
+        permission: () -> Boolean,
+    ): CompletableDeferred<IdcWriteResult> {
         if (IdcCodec.isVConnPacket(packetId)) {
-            return CompletableDeferred(WriteResult.NotWritten("VConnModuleOnly"))
+            return CompletableDeferred(IdcWriteResult.NotWritten("VConnModuleOnly"))
         }
         val payload = body.copyOf()
         return enqueueTask(management) {
-            if (permission()) writeFrame(packetId, payload) else WriteResult.NotWritten("Revoked")
+            if (permission()) writeFrame(packetId, payload) else IdcWriteResult.NotWritten("Revoked")
         }
     }
 
@@ -274,34 +211,34 @@ class IdcTransport internal constructor(
      * instance still sends the SYN when its own turn comes. When permission holds and the SYN
      * has not been written yet, the SYN is written first and [synState] flips only after that
      * write lands; a revocation landing after the SYN but before the data leaves the payload
-     * [WriteResult.NotWritten] while the SYN stays consumed, so no later task repeats it.
+     * [IdcWriteResult.NotWritten] while the SYN stays consumed, so no later task repeats it.
      */
-    fun enqueueModuleData(
+    override fun enqueueModuleData(
         moduleId: Int,
         payload: ByteArray,
-        permission: () -> Boolean = { true },
+        permission: () -> Boolean,
         synState: ModuleSynState,
-    ): CompletableDeferred<WriteResult> {
+    ): CompletableDeferred<IdcWriteResult> {
         val payloadCopy = payload.copyOf()
         val synBody = IdcCodec.encodeVConnSynBody(moduleId)
         val dataBody = IdcCodec.encodeVConnDataBody(moduleId, payloadCopy)
         return enqueueTask(management = false) {
             if (!permission()) {
-                WriteResult.NotWritten("Revoked")
+                IdcWriteResult.NotWritten("Revoked")
             } else {
-                var outcome: WriteResult = WriteResult.Written(monotonicMillis())
+                var outcome: IdcWriteResult = IdcWriteResult.Written(monotonicMillis())
                 if (!synState.isWritten) {
                     outcome = writeFrame(IdcConst.ID_VCONN_SYN, synBody)
-                    if (outcome is WriteResult.Written) {
+                    if (outcome is IdcWriteResult.Written) {
                         synState.isWritten = true
                     }
                 }
-                if (outcome is WriteResult.Written) {
+                if (outcome is IdcWriteResult.Written) {
                     outcome =
                         if (permission()) {
                             writeFrame(IdcConst.ID_VCONN_DATA, dataBody)
                         } else {
-                            WriteResult.NotWritten("Revoked")
+                            IdcWriteResult.NotWritten("Revoked")
                         }
                 }
                 outcome
@@ -312,19 +249,19 @@ class IdcTransport internal constructor(
     /** Queues one FIFO task on the writer thread; quota and lifecycle refusals settle as NotWritten. */
     private fun enqueueTask(
         management: Boolean,
-        write: () -> WriteResult,
-    ): CompletableDeferred<WriteResult> {
-        val result = CompletableDeferred<WriteResult>()
+        write: () -> IdcWriteResult,
+    ): CompletableDeferred<IdcWriteResult> {
+        val result = CompletableDeferred<IdcWriteResult>()
         val slots = if (management) managementWrites else ordinaryWrites
         val sendExecutor =
             synchronized(lifecycleLock) {
                 if (isOpen) writer else null
             } ?: run {
-                result.complete(WriteResult.NotWritten("ClosedOrNotEstablished"))
+                result.complete(IdcWriteResult.NotWritten("ClosedOrNotEstablished"))
                 return result
             }
         if (!slots.tryAcquire()) {
-            result.complete(WriteResult.NotWritten("QueueFull"))
+            result.complete(IdcWriteResult.NotWritten("QueueFull"))
             return result
         }
         val task =
@@ -333,7 +270,7 @@ class IdcTransport internal constructor(
                 { slots.release() },
                 {
                     if (result.isCancelled) {
-                        WriteResult.NotWritten("Revoked")
+                        IdcWriteResult.NotWritten("Revoked")
                     } else {
                         write()
                     }
@@ -382,21 +319,22 @@ class IdcTransport internal constructor(
     private fun writeFrame(
         packetId: Int,
         body: ByteArray,
-    ): WriteResult {
+    ): IdcWriteResult {
         val currentSocket =
             synchronized(lifecycleLock) { if (isOpen) socket else null }
-                ?: return WriteResult.NotWritten("Closed")
+                ?: return IdcWriteResult.NotWritten("Closed")
         return try {
             val frame = IdcCodec.encodeFrame(packetId, connKey, body)
             synchronized(sendLock) {
-                currentSocket.getOutputStream().write(frame)
-                currentSocket.getOutputStream().flush()
+                val output = currentSocket.getOutputStream()
+                output.write(frame)
+                output.flush()
             }
-            WriteResult.Written(monotonicMillis())
+            IdcWriteResult.Written(monotonicMillis())
         } catch (error: Exception) {
             // The frame may already be partly on the wire; the caller must not replay it.
             close()
-            WriteResult.Uncertain(error.javaClass.simpleName)
+            IdcWriteResult.Uncertain(error.javaClass.simpleName)
         }
     }
 
@@ -428,7 +366,7 @@ class IdcTransport internal constructor(
 
     private fun runReaderLoop(established: Socket) {
         try {
-            val reader = IdcCodec.FrameReader(established.getInputStream())
+            val reader = IdcFrameReader(established.getInputStream())
             while (isOpen) {
                 // A null frame means EOF or a lost frame boundary: the session is gone.
                 val frame = reader.readFrame() ?: break
@@ -465,7 +403,7 @@ class IdcTransport internal constructor(
         established: Socket,
         deadline: HandshakeDeadline,
     ): IdcDeviceInfo? {
-        val reader = IdcCodec.FrameReader(deadline.input(established))
+        val reader = IdcFrameReader(deadline.input(established))
         var response: LoginResponse? = null
         while (response == null && deadline.hasTime()) {
             // Frame boundary already proven by the reader; a body that fails to decode leaves
@@ -482,22 +420,7 @@ class IdcTransport internal constructor(
                     }
             }
         }
-        val loginResponse = response ?: return null
-        return IdcDeviceInfo(
-            ip = host,
-            name = loginResponse.devName,
-            model = loginResponse.devModel,
-            uuid = loginResponse.devUuid,
-            os = loginResponse.devOs,
-            osVer = loginResponse.devOsVer,
-            udpPort = loginResponse.udpPort,
-            ddhParams = loginResponse.ddhParams,
-            // A login ver of 0 reports no rcs version; a positive value is the reported
-            // version even when it falls below the screenshot gate.
-            rcsVersion = loginResponse.ver.takeIf { it > 0 },
-            connKey = loginResponse.connKey,
-            projectionPort = IdcCodec.decodeProjectionPort(loginResponse.ddhParams),
-        )
+        return response?.toDeviceInfo(host)
     }
 
     private fun remainingMillis(deadlineNanos: Long): Long = (deadlineNanos - System.nanoTime()) / 1_000_000L

@@ -14,6 +14,7 @@ import kotlin.test.assertTrue
 
 class MediaHttpServerTest {
     private var server: MediaHttpServer? = null
+    private lateinit var mediaId: String
 
     @AfterTest
     fun stopServer() {
@@ -55,7 +56,7 @@ class MediaHttpServerTest {
         val created = MediaHttpServer(writeTimeoutMillis = 500)
         server = created
         check(created.start(localHost, allowedClientIp)) { "server did not bind" }
-        created.register("video-test", "video/mp4", bytes.size.toLong()) { BytesReader(bytes) }
+        mediaId = created.register("video", "video/mp4", bytes.size.toLong(), onDrained = {}) { BytesReader(bytes) }
         return created
     }
 
@@ -89,7 +90,7 @@ class MediaHttpServerTest {
         assertTrue(scopedEndpoint.contains('%'), scopedEndpoint)
 
         check(created.start(scopedEndpoint, "::1")) { "scoped server did not bind" }
-        created.register("video-test", "video/mp4", bytes.size.toLong()) { BytesReader(bytes) }
+        mediaId = created.register("video", "video/mp4", bytes.size.toLong(), onDrained = {}) { BytesReader(bytes) }
 
         // The TV-facing URL is canonical: no phone-local interface name ever leaks into it.
         assertTrue(created.baseUrl.startsWith("http://[::1]:"), created.baseUrl)
@@ -97,7 +98,7 @@ class MediaHttpServerTest {
         val response =
             rawRequest(
                 created.port,
-                "GET /video-test HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n",
+                "GET /$mediaId HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n",
                 host = "::1",
             )
         assertTrue(response.startsWith("HTTP/1.1 200"), response)
@@ -128,7 +129,7 @@ class MediaHttpServerTest {
                 Socket().apply {
                     connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), created.port))
                     soTimeout = 5_000
-                    getOutputStream().write("GET /video-test HTTP/1.1\r\n".toByteArray(Charsets.ISO_8859_1))
+                    getOutputStream().write("GET /$mediaId HTTP/1.1\r\n".toByteArray(Charsets.ISO_8859_1))
                     getOutputStream().flush()
                 }
             }
@@ -139,9 +140,9 @@ class MediaHttpServerTest {
                 assertTrue(isClosedByPeer(partial))
             }
             check(created.start("127.0.0.1", "127.0.0.1")) { "server did not restart after stop" }
-            created.register("video-test", "video/mp4", bytes.size.toLong()) { BytesReader(bytes) }
+            mediaId = created.register("video", "video/mp4", bytes.size.toLong(), onDrained = {}) { BytesReader(bytes) }
             val response =
-                rawRequest(created.port, "GET /video-test HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                rawRequest(created.port, "GET /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             assertTrue(response.endsWith("after-restart"), response)
         } finally {
             partials.forEach { runCatching { it.close() } }
@@ -175,7 +176,7 @@ class MediaHttpServerTest {
         val response =
             rawRequest(
                 created.port,
-                "GET /video-test HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n",
+                "GET /$mediaId HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n",
                 host = "::1",
             )
         assertTrue(response.startsWith("HTTP/1.1 200"), response)
@@ -196,7 +197,7 @@ class MediaHttpServerTest {
             socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), created.port))
             socket.soTimeout = 15_000
             socket.getOutputStream().write(
-                "GET /video-test HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                "GET /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
                     .toByteArray(Charsets.ISO_8859_1),
             )
             val input = socket.getInputStream()
@@ -208,10 +209,10 @@ class MediaHttpServerTest {
                 headerTail = (headerTail + next.toChar()).takeLast(4)
             }
 
-            created.unregister("video-test")
+            created.unregister(mediaId)
 
             val rejected =
-                rawRequest(created.port, "GET /video-test HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                rawRequest(created.port, "GET /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             assertTrue(rejected.startsWith("HTTP/1.1 404"), rejected)
 
             var drained = 0L
@@ -232,14 +233,14 @@ class MediaHttpServerTest {
         val bytes = ByteArray(64) { it.toByte() }
         val created = startServer(bytes)
         val head =
-            rawRequest(created.port, "HEAD /video-test HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            rawRequest(created.port, "HEAD /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         assertTrue(head.startsWith("HTTP/1.1 200"), head)
         assertTrue("Content-Length: 64" in head, head)
 
         val range =
             rawRequest(
                 created.port,
-                "GET /video-test HTTP/1.1\r\nHost: x\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n",
+                "GET /$mediaId HTTP/1.1\r\nHost: x\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n",
             )
         assertTrue(range.startsWith("HTTP/1.1 206"), range)
         assertTrue("Content-Range: bytes 2-5/64" in range, range)
@@ -247,7 +248,7 @@ class MediaHttpServerTest {
         val unsatisfiable =
             rawRequest(
                 created.port,
-                "GET /video-test HTTP/1.1\r\nHost: x\r\nRange: bytes=-0\r\nConnection: close\r\n\r\n",
+                "GET /$mediaId HTTP/1.1\r\nHost: x\r\nRange: bytes=-0\r\nConnection: close\r\n\r\n",
             )
         assertTrue(unsatisfiable.startsWith("HTTP/1.1 416"), unsatisfiable)
         assertTrue("Content-Range: bytes */64" in unsatisfiable, unsatisfiable)
@@ -255,7 +256,7 @@ class MediaHttpServerTest {
         val suffix =
             rawRequest(
                 created.port,
-                "GET /video-test HTTP/1.1\r\nHost: x\r\nRange: bytes=-4\r\nConnection: close\r\n\r\n",
+                "GET /$mediaId HTTP/1.1\r\nHost: x\r\nRange: bytes=-4\r\nConnection: close\r\n\r\n",
             )
         assertTrue(suffix.startsWith("HTTP/1.1 206"), suffix)
         assertTrue("Content-Range: bytes 60-63/64" in suffix, suffix)
@@ -263,7 +264,7 @@ class MediaHttpServerTest {
             405,
             rawRequest(
                 created.port,
-                "POST /video-test HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+                "POST /$mediaId HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
             ).split(' ')[1].toInt(),
         )
         assertEquals(404, rawRequest(created.port, "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n").split(' ')[1].toInt())

@@ -11,7 +11,8 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 | [README.md](README.md) | 操作指南 | 使用者 / 开发者 | 项目目的、支持功能、最小构建运行命令与使用方式 |
 | [docs/spec.md](docs/spec.md) | 参考 | 开发者 / 验收 | 产品场景（S1–S16）、外部接口、数据格式、权限与非目标 |
 | [docs/architecture.md](docs/architecture.md) | 原理说明 | 开发者 | 五模块职责、依赖方向、系统不变式与隐藏知识归属 |
-| `docs/adr/0001`–`0006` | 原理说明（ADR） | 开发者 | 不可逆的架构与迁移决策（[0001](docs/adr/0001-io-threading-model.md)、[0002](docs/adr/0002-new-code-location.md)、[0003](docs/adr/0003-reusable-code.md)、[0004](docs/adr/0004-data-migration.md)、[0005](docs/adr/0005-kmp-and-ui-stack.md)、[0006](docs/adr/0006-acceptance-test-isolation.md)） |
+| `docs/adr/0001`–`0007` | 原理说明（ADR） | 开发者 | 不可逆的架构与迁移决策（[0001](docs/adr/0001-io-threading-model.md)、[0002](docs/adr/0002-new-code-location.md)、[0003](docs/adr/0003-reusable-code.md)、[0004](docs/adr/0004-data-migration.md)、[0005](docs/adr/0005-kmp-and-ui-stack.md)、[0006](docs/adr/0006-acceptance-test-isolation.md)、[0007](docs/adr/0007-shared-domain-logic.md)） |
+| [docs/kmp-refactor.md](docs/kmp-refactor.md) | 迁移记录 | 开发者 / Agent | KMP 迁移步骤、验收证据与接续状态 |
 | [docs/re/README.md](docs/re/README.md)（含 `01`、`02`、`04`、`05`） | 参考 | 协议维护者 | 原版 APK（v5.2.2）的线协议报文、版本门限与反编译出处 |
 | [docs/history/device-validation-2026-07.md](docs/history/device-validation-2026-07.md) | 参考 | 协议维护者 | 有日期的真机实测结果、端口校准与固件差异 |
 | [AGENTS.md](AGENTS.md) | Agent 上下文 | AI Agent | 模块布局、验证命令、脚本工具、变更分级、编码与 UI 约束、常见陷阱 |
@@ -26,7 +27,7 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 - `core/application/` — `:application`（AppControl 串行回合、统一快照、产品契约与全部领域所有者）
 - `acceptance/` — `:acceptance`（平台替身 + 回环电视的产品级验收，仅经 `createApp`/`TvLinkApp`）
 
-`:protocol`、`:connection`、`:application`、`:acceptance` 为单 Android target KMP 模块：`commonMain` 放纯契约与值类型（禁止 `android.*`/`java.*`），`androidMain` 放平台与 Socket 实现，本地单测在 `androidHostTest`（`:module:testAndroidHostTest`）；`:androidApp` 本地单测为 `:androidApp:testDebugUnitTest`。`:application` 对 `:connection`、`:protocol` 使用 `implementation`，宿主与验收不可见二者。
+`:protocol`、`:connection`、`:application`、`:acceptance` 为单 Android target KMP 模块。三个核心库在 `commonMain` 放共享契约与业务实现，在 `androidMain` 放平台装配、锁与 Socket 实现。纯逻辑测试放 `commonTest`，真实平台测试与独立验收放 `androidHostTest`，均由 `:module:testAndroidHostTest` 执行。`:androidApp` 本地单测为 `:androidApp:testDebugUnitTest`。`:application` 对 `:connection`、`:protocol` 使用 `implementation`，宿主与验收不可见二者。
 
 ## 构建、检查与工具
 
@@ -46,9 +47,9 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 
 ### 架构与契约检查（定义在 [build.gradle.kts](build.gradle.kts)）
 
-- `checkArchitecture`：校验五模块依赖图，并禁止 `commonMain` 导入 `android.*`/`java.*`。
+- `checkArchitecture`：校验五模块依赖图，扫描核心库 `commonMain` 和 `commonTest` 的平台包引用及常见 JVM 隐式依赖。文本检查无法证明其他平台可编译。
 - `checkTargetArchitecture`：禁止新源码导入旧包前缀与 `org.jetbrains.compose`，禁止 Host/AppControl 构造 `SocketDiscovery` / `WifiIdentityTracker` / `productionDiscoveryInput`，并核对 `:androidApp` 的 `debugRuntimeClasspath` 仅含目标模块。源码 import 检查不保证识别任意全限定名绕路，真实边界由编译用例把守。
-- `checkDomainContracts`：在各消费者真实编译 classpath 上执行 25 项正反编译 fixture（仅接入全量 `check`）。
+- `checkDomainContracts`：在各消费者真实编译 classpath 上执行 29 项正反编译 fixture（仅接入全量 `check`）。
 
 ### 本地脚本与 Git 钩子
 

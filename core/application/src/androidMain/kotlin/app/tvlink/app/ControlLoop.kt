@@ -1,6 +1,5 @@
 package app.tvlink.app
 
-import app.tvlink.link.ControlAccess
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -9,13 +8,13 @@ import java.util.concurrent.locks.ReentrantLock
  * A turn from another thread waits for the current one; a nested turn on the same
  * thread is a programming error and fails loudly instead of corrupting state.
  */
-internal class ControlLoop : ControlAccess {
+internal class ControlLoop : AppTurn {
     private val lock = ReentrantLock()
 
     @Volatile
     private var turnEndHook: (() -> Unit)? = null
 
-    fun setOnTurnEnd(hook: (() -> Unit)?) {
+    override fun setOnTurnEnd(hook: (() -> Unit)?) {
         turnEndHook = hook
     }
 
@@ -33,7 +32,7 @@ internal class ControlLoop : ControlAccess {
         }
     }
 
-    fun requireTurn() {
+    override fun requireTurn() {
         check(lock.isHeldByCurrentThread) { "Domain entry requires its application's active control turn" }
     }
 }

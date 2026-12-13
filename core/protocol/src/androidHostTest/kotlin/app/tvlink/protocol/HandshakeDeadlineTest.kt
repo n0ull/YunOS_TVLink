@@ -20,7 +20,7 @@ class HandshakeDeadlineTest {
                 .putInt(0)
                 .array()
         val reply = IdcCodec.encodeFrame(IdcConst.ID_LOGIN_RESP, 777, body)
-        withSlowReply(reply, readRequest = { IdcCodec.FrameReader(it).readFrame() }) { port ->
+        withSlowReply(reply, readRequest = { IdcFrameReader(it).readFrame() }) { port ->
             IdcTransport("127.0.0.1", port).use { transport ->
                 assertNull(transport.connectAndLogin(TIMEOUT_MS, IdcLoginType.NORMAL))
             }
@@ -31,7 +31,7 @@ class HandshakeDeadlineTest {
     fun ibHelloCannotOutliveTheBudgetByDrippingBytes() {
         val body = """{"ver":"3.29","sid":-310}""".toByteArray()
         val reply = IbCodec.encodeFrame(IbConst.RSP_MASK or IbConst.REQ_HELLO, body, reserve = 0, helloId = 0)
-        withSlowReply(reply, readRequest = { IbCodec.FrameReader(it).readFrame() }) { port ->
+        withSlowReply(reply, readRequest = { IbFrameReader(it).readFrame() }) { port ->
             IbTransport("127.0.0.1", port).use { transport ->
                 assertNull(transport.connect(TIMEOUT_MS))
             }

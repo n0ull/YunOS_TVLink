@@ -9,7 +9,7 @@ import app.tvlink.link.IdcModuleRef
 import app.tvlink.link.ModuleKey
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
-import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.IdcWriteResult
 import java.nio.ByteBuffer
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -37,7 +37,7 @@ import kotlinx.serialization.json.JsonObject
 @Suppress("LargeClass") // 应用管理全量单测共用同一套内部替身与驱动夹具。
 class AppsServiceTest {
     private class FakeHandle : IdcFrameWriterHandle {
-        val outcome = CompletableDeferred<IdcTransport.WriteResult>()
+        val outcome = CompletableDeferred<IdcWriteResult>()
         override val result = outcome
         override val selectionId: Long = SELECTION_ID
         override val idcSessionId: Long = IDC_SESSION_ID
@@ -48,7 +48,7 @@ class AppsServiceTest {
         override fun revoke() {
             revoked = true
             if (completeNotWrittenOnRevoke && !outcome.isCompleted) {
-                outcome.complete(IdcTransport.WriteResult.NotWritten("Revoked"))
+                outcome.complete(IdcWriteResult.NotWritten("Revoked"))
             }
         }
 
@@ -57,11 +57,11 @@ class AppsServiceTest {
         }
 
         fun completeWritten() {
-            outcome.complete(IdcTransport.WriteResult.Written(0))
+            outcome.complete(IdcWriteResult.Written(0))
         }
 
         fun completeNotWritten() {
-            outcome.complete(IdcTransport.WriteResult.NotWritten("Revoked"))
+            outcome.complete(IdcWriteResult.NotWritten("Revoked"))
         }
     }
 
@@ -96,7 +96,7 @@ class AppsServiceTest {
     }
 
     private class FakeCommandWriter {
-        var autoOutcome: IdcTransport.WriteResult? = IdcTransport.WriteResult.Written(0)
+        var autoOutcome: IdcWriteResult? = IdcWriteResult.Written(0)
         val calls = mutableListOf<Pair<Long, Long>>()
         val packetIds = mutableListOf<Int>()
         val bodies = mutableListOf<ByteArray>()
@@ -142,6 +142,7 @@ class AppsServiceTest {
 
         val apps: AppsService =
             AppsService(
+                parseUrl = ::parseUrlAuthority,
                 scope = scope.backgroundScope,
                 clock = clock,
                 control = control,

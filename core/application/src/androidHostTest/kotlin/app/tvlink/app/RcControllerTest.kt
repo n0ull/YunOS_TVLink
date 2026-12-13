@@ -6,8 +6,8 @@ import app.tvlink.link.IbWriterHandle
 import app.tvlink.link.IdcFrameAdmission
 import app.tvlink.link.IdcFrameWriterHandle
 import app.tvlink.protocol.IbCommand
-import app.tvlink.protocol.IbTransport
-import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.IbWriteResult
+import app.tvlink.protocol.IdcWriteResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,8 +34,8 @@ class RcControllerTest {
     private class FakeHandle(
         override val sessionId: Long,
     ) : IbWriterHandle {
-        val outcome = CompletableDeferred<IbTransport.WriteResult>()
-        override val result: Deferred<IbTransport.WriteResult> get() = outcome
+        val outcome = CompletableDeferred<IbWriteResult>()
+        override val result: Deferred<IbWriteResult> get() = outcome
         var revoked = false
 
         override fun revoke() {
@@ -45,7 +45,7 @@ class RcControllerTest {
         override fun release() = Unit
 
         fun completeWritten(atMillis: Long) {
-            outcome.complete(IbTransport.WriteResult.Written(1, atMillis))
+            outcome.complete(IbWriteResult.Written(1, atMillis))
         }
     }
 
@@ -53,8 +53,8 @@ class RcControllerTest {
         override val selectionId: Long,
         override val idcSessionId: Long = 1L,
     ) : IdcFrameWriterHandle {
-        override val result: Deferred<IdcTransport.WriteResult> =
-            CompletableDeferred(IdcTransport.WriteResult.Written(0L))
+        override val result: Deferred<IdcWriteResult> =
+            CompletableDeferred(IdcWriteResult.Written(0L))
 
         override fun revoke() = Unit
 
@@ -176,7 +176,7 @@ class RcControllerTest {
             fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             fixture.turn { rc.keyUp(RemoteKey.UP) }
             fixture.writer.handles[0].outcome.complete(
-                IbTransport.WriteResult.NotWritten("Revoked", IbTransport.WriteResult.NoWrite.UNUSABLE),
+                IbWriteResult.NotWritten("Revoked", IbWriteResult.NoWrite.UNUSABLE),
             )
             runCurrent()
             assertEquals(1, fixture.writer.batches.size)
@@ -306,7 +306,7 @@ class RcControllerTest {
             fixture.turn { rc.keyDown(RemoteKey.UP, SELECTION_ID) }
             fixture.turn { rc.keyUp(RemoteKey.UP) }
             fixture.writer.handles[0].outcome.complete(
-                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
             assertEquals(listOf("输入正忙，请稍后重试"), fixture.notices)
@@ -554,7 +554,7 @@ class RcControllerTest {
             // The re-application is refused (queue full): this session stays unconfigured
             // and gates stick frames until CHANGETYPE [1] succeeds.
             fixture.writer.handles[1].outcome.complete(
-                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
             assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
@@ -603,7 +603,7 @@ class RcControllerTest {
 
             fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles[0].outcome.complete(
-                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
             assertEquals(RemoteMode.KEYPAD, rc.view.mode)
@@ -769,7 +769,7 @@ class RcControllerTest {
                 rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
             }
             fixture.writer.handles[2].outcome.complete(
-                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
             assertEquals(3, fixture.writer.batches.size)
@@ -919,7 +919,7 @@ class RcControllerTest {
                 rc.joystick(GamepadAxes(0f, 0f, 0f, 0f), release = true, SELECTION_ID, rc.modeEpoch)
             }
             fixture.writer.handles[2].outcome.complete(
-                IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
             )
             runCurrent()
 

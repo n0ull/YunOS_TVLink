@@ -50,7 +50,7 @@ class IbTransportTest {
                     val down = IbCodec.keyDownCommand(103)
                     val up = IbCodec.keyUpCommand(103)
                     val outcome = withTimeout(3000) { transport.writeBatch(listOf(down, up)).await() }
-                    val written = outcome as IbTransport.WriteResult.Written
+                    val written = outcome as IbWriteResult.Written
                     assertEquals(2, written.completedFrames)
 
                     val frames = tv.awaitFrames(5)
@@ -87,17 +87,17 @@ class IbTransportTest {
                     invalidBatches.forEach { commands ->
                         val outcome = transport.writeBatch(commands).await()
                         assertTrue(
-                            outcome is IbTransport.WriteResult.NotWritten,
+                            outcome is IbWriteResult.NotWritten,
                             "expected invalid batch, got $outcome",
                         )
                         assertEquals(
-                            IbTransport.WriteResult.NoWrite.INVALID_BATCH,
-                            (outcome as IbTransport.WriteResult.NotWritten).noWrite,
+                            IbWriteResult.NoWrite.INVALID_BATCH,
+                            outcome.noWrite,
                         )
                     }
                     // An invalid batch must not harm the healthy session.
                     val outcome = transport.writeBatch(listOf(mouse)).await()
-                    assertTrue(outcome is IbTransport.WriteResult.Written)
+                    assertTrue(outcome is IbWriteResult.Written)
                 } finally {
                     transport.close()
                 }
@@ -114,13 +114,13 @@ class IbTransportTest {
                     val down = IbCodec.keyDownCommand(103)
                     val revoked = transport.writeBatch(listOf(down)) { false }.await()
                     assertEquals(
-                        IbTransport.WriteResult.NotWritten("Revoked", IbTransport.WriteResult.NoWrite.UNUSABLE),
+                        IbWriteResult.NotWritten("Revoked", IbWriteResult.NoWrite.UNUSABLE),
                         revoked,
                     )
                     assertTrue(transport.isOpen)
 
                     val written = transport.writeBatch(listOf(down)).await()
-                    assertTrue(written is IbTransport.WriteResult.Written)
+                    assertTrue(written is IbWriteResult.Written)
                 } finally {
                     transport.close()
                 }
@@ -139,7 +139,7 @@ class IbTransportTest {
                     val up = IbCodec.keyUpCommand(103)
                     val outcome =
                         transport.writeBatch(listOf(down, up)) { permissionCalls.incrementAndGet() == 1 }.await()
-                    assertEquals(IbTransport.WriteResult.Failed(1, "Revoked"), outcome)
+                    assertEquals(IbWriteResult.Failed(1, "Revoked"), outcome)
                     assertFalse(transport.isOpen)
                 } finally {
                     transport.close()
@@ -167,14 +167,14 @@ class IbTransportTest {
                     val overflow = transport.writeBatch(listOf(mouse))
                     val overflowOutcome = withTimeout(3000) { overflow.await() }
                     assertEquals(
-                        IbTransport.WriteResult.NotWritten("QueueFull", IbTransport.WriteResult.NoWrite.QUEUE_FULL),
+                        IbWriteResult.NotWritten("QueueFull", IbWriteResult.NoWrite.QUEUE_FULL),
                         overflowOutcome,
                     )
 
                     releaseWriter.countDown()
-                    assertTrue(withTimeout(5000) { first.await() } is IbTransport.WriteResult.Written)
+                    assertTrue(withTimeout(5000) { first.await() } is IbWriteResult.Written)
                     queued.forEach { result ->
-                        assertTrue(withTimeout(5000) { result.await() } is IbTransport.WriteResult.Written)
+                        assertTrue(withTimeout(5000) { result.await() } is IbWriteResult.Written)
                     }
                 } finally {
                     releaseWriter.countDown()
@@ -247,7 +247,7 @@ class IbTransportTest {
         }
 
         private fun handleSession(client: Socket) {
-            val reader = IbCodec.FrameReader(client.getInputStream())
+            val reader = IbFrameReader(client.getInputStream())
             var isHelloAnswered = false
             while (true) {
                 val frame = reader.readFrame() ?: break

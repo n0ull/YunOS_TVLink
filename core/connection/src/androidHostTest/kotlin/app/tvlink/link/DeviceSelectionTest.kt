@@ -2,6 +2,7 @@ package app.tvlink.link
 
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
+import app.tvlink.protocol.IdcFrameReader
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
@@ -38,7 +39,7 @@ class DeviceSelectionTest {
     @Test
     fun staleConnectedIsNotPublishedWhenDisconnectWinsTheTurn() {
         LoopbackTv(responseDelayMs = 0).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val selection = createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             val gate = GatingControlAccess()
             val published = mutableListOf<DeviceSelection.State>()
             try {
@@ -66,7 +67,7 @@ class DeviceSelectionTest {
     @Test
     fun effectiveRouteTracksTheAcceptedIdcSessionAndDiesWithIt() {
         LoopbackTv(responseDelayMs = 0).use { tv ->
-            val selection = DeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
+            val selection = createDeviceSelection(ConnectionPorts(idc = tv.port, ib = unusedLocalPort()))
             val control = SerialControlAccess()
             try {
                 assertEquals(null, selection.effectiveRoute())
@@ -111,7 +112,7 @@ class DeviceSelectionTest {
             try {
                 val socket = serverSocket.accept()
                 socket.use { client ->
-                    val reader = IdcCodec.FrameReader(client.getInputStream())
+                    val reader = IdcFrameReader(client.getInputStream())
                     reader.readFrame() ?: return
                     if (responseDelayMs > 0) Thread.sleep(responseDelayMs)
                     val json =

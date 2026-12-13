@@ -2,9 +2,11 @@ package app.tvlink.link
 
 import app.tvlink.protocol.IbCodec
 import app.tvlink.protocol.IbConst
+import app.tvlink.protocol.IbFrameReader
 import app.tvlink.protocol.IdcCodec
 import app.tvlink.protocol.IdcConst
-import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.IdcFrameReader
+import app.tvlink.protocol.IdcWriteResult
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -75,7 +77,7 @@ class IbLaneSlice3Test {
             tv.isIbRefusing = true
             val clock = VirtualLinkClock()
             val retryScope = CoroutineScope(SupervisorJob())
-            val selection = DeviceSelection(tv.ports, clock, retryScope)
+            val selection = createDeviceSelection(tv.ports, clock, retryScope)
             try {
                 immediateControl.turn {
                     selection.select(
@@ -165,7 +167,7 @@ class IbLaneSlice3Test {
         LoopbackTv().use { tv ->
             val clock = VirtualLinkClock()
             val retryScope = CoroutineScope(SupervisorJob())
-            val selection = DeviceSelection(tv.ports, clock, retryScope)
+            val selection = createDeviceSelection(tv.ports, clock, retryScope)
             try {
                 immediateControl.turn {
                     selection.select(
@@ -193,11 +195,16 @@ class IbLaneSlice3Test {
                 accepted.handle.release()
 
                 tv.dropIbConnections()
-                awaitCondition {
-                    selection.state.ibPhase == LanePhase.RETRYING && selection.state.ibRetryAtMillis != null
+                // RETRYING is published before the retry coroutine registers its relative sleep.
+                val details = {
+                    "state=${selection.state}, now=${clock.nowMillis()}, IB attempts=${tv.ibAttempts.get()}"
                 }
+                awaitCondition(details) {
+                    selection.state.ibPhase == LanePhase.RETRYING && clock.hasWaiterAt(5_000L)
+                }
+                assertEquals(5_000L, selection.state.ibRetryAtMillis)
                 clock.advance(5_000L)
-                awaitCondition {
+                awaitCondition(details) {
                     selection.state.ibPhase == LanePhase.CONNECTED &&
                         selection.laneContext(selectionId).ibSessionId > firstContext.ibSessionId
                 }
@@ -263,7 +270,7 @@ class IbLaneSlice3Test {
                         idcPortFor = { ip -> if (ip == "127.0.0.2") replacement.ports.idc else null },
                         ibPortFor = { ip -> if (ip == "127.0.0.2") replacement.ports.ib else null },
                     )
-                val selection = DeviceSelection(ports, clock, retryScope)
+                val selection = createDeviceSelection(ports, clock, retryScope)
                 try {
                     immediateControl.turn {
                         selection.select(
@@ -306,7 +313,7 @@ class IbLaneSlice3Test {
                     assertTrue(admission is IdcFrameAdmission.Accepted)
                     val handle = admission.handle
                     val outcome = withTimeout(3000) { handle.result.await() }
-                    assertTrue(outcome is IdcTransport.WriteResult.Written, "expected Written, got $outcome")
+                    assertTrue(outcome is IdcWriteResult.Written, "expected Written, got $outcome")
                     handle.release()
 
                     val frame = tv.awaitIdcFrames(1).single()
@@ -321,10 +328,13 @@ class IbLaneSlice3Test {
             }
         }
 
-    private fun awaitCondition(condition: () -> Boolean) {
+    private fun awaitCondition(
+        details: () -> String = { "" },
+        condition: () -> Boolean,
+    ) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (!condition()) {
-            check(System.nanoTime() < deadline) { "condition was not met within 5s" }
+            check(System.nanoTime() < deadline) { "condition was not met within 5s: ${details()}" }
             Thread.sleep(10)
         }
     }
@@ -371,7 +381,7 @@ class IbLaneSlice3Test {
 
         val ports = ConnectionPorts(idc = idcServerSocket.localPort, ib = ibServerSocket.localPort)
 
-        fun newSelection(): DeviceSelection = DeviceSelection(ports)
+        fun newSelection(): DeviceSelection = createDeviceSelection(ports)
 
         fun dropIbConnections() = dropConnection(Channel.IB)
 
@@ -424,7 +434,7 @@ class IbLaneSlice3Test {
         private fun handleIdc(socket: Socket) {
             socket.use { client ->
                 if (isIdcRefusing) return
-                val reader = IdcCodec.FrameReader(client.getInputStream())
+                val reader = IdcFrameReader(client.getInputStream())
                 reader.readFrame() ?: return
                 client.getOutputStream().write(loginFrame())
                 client.getOutputStream().flush()
@@ -438,7 +448,7 @@ class IbLaneSlice3Test {
         private fun handleIb(socket: Socket) {
             socket.use { client ->
                 if (isIbRefusing) return
-                val reader = IbCodec.FrameReader(client.getInputStream())
+                val reader = IbFrameReader(client.getInputStream())
                 var isHelloAnswered = false
                 while (true) {
                     val frame = reader.readFrame() ?: break

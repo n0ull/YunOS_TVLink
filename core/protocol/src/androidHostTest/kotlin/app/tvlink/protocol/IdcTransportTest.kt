@@ -35,7 +35,7 @@ class IdcTransportTest {
                             transport.enqueue(packetId, "body-$packetId".toByteArray(Charsets.UTF_8))
                         }
                     results.forEach { result ->
-                        assertTrue(withTimeout(3000) { result.await() } is IdcTransport.WriteResult.Written)
+                        assertTrue(withTimeout(3000) { result.await() } is IdcWriteResult.Written)
                     }
 
                     val received = tv.awaitFrames(3)
@@ -120,9 +120,9 @@ class IdcTransportTest {
                     revoked.set(true)
                     releaseWriter.countDown()
 
-                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { queued.await() })
-                    assertTrue(withTimeout(3000) { blocker.await() } is IdcTransport.WriteResult.Written)
-                    assertTrue(withTimeout(3000) { sentinel.await() } is IdcTransport.WriteResult.Written)
+                    assertEquals(IdcWriteResult.NotWritten("Revoked"), withTimeout(3000) { queued.await() })
+                    assertTrue(withTimeout(3000) { blocker.await() } is IdcWriteResult.Written)
+                    assertTrue(withTimeout(3000) { sentinel.await() } is IdcWriteResult.Written)
                     val received = tv.awaitFrames(2)
                     assertEquals(listOf(1, 43), received.map { it.packetId })
                 } finally {
@@ -149,7 +149,7 @@ class IdcTransportTest {
                             releaseWriter.await(5, TimeUnit.SECONDS)
                         }
                     assertTrue(writerEntered.await(3, TimeUnit.SECONDS))
-                    val synState = IdcTransport.ModuleSynState()
+                    val synState = ModuleSynState()
                     val revokedA = AtomicBoolean(false)
                     val taskA =
                         transport.enqueueModuleData(7, "a".toByteArray(), { !revokedA.get() }, synState)
@@ -161,9 +161,9 @@ class IdcTransportTest {
                     revokedA.set(true)
                     releaseWriter.countDown()
 
-                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
-                    assertTrue(withTimeout(3000) { blocker.await() } is IdcTransport.WriteResult.Written)
-                    assertTrue(withTimeout(5000) { taskB.await() } is IdcTransport.WriteResult.Written)
+                    assertEquals(IdcWriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
+                    assertTrue(withTimeout(3000) { blocker.await() } is IdcWriteResult.Written)
+                    assertTrue(withTimeout(5000) { taskB.await() } is IdcWriteResult.Written)
                     assertTrue(synState.isWritten)
 
                     val received = tv.awaitFrames(3)
@@ -188,7 +188,7 @@ class IdcTransportTest {
                 val releaseDataCheck = CountDownLatch(1)
                 try {
                     transport.connectAndLogin(3000, IdcLoginType.NORMAL)
-                    val synState = IdcTransport.ModuleSynState()
+                    val synState = ModuleSynState()
                     val revokedA = AtomicBoolean(false)
                     // Before SYN is written, task A is permitted; once SYN has actually been
                     // written to the wire (synState.isWritten == true), pause before DATA so
@@ -207,11 +207,11 @@ class IdcTransportTest {
                     releaseDataCheck.countDown()
 
                     // The SYN landed and stays consumed; A's payload certainly never did.
-                    assertEquals(IdcTransport.WriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
+                    assertEquals(IdcWriteResult.NotWritten("Revoked"), withTimeout(3000) { taskA.await() })
                     assertTrue(synState.isWritten)
 
                     val taskB = transport.enqueueModuleData(7, "b".toByteArray(), { true }, synState)
-                    assertTrue(withTimeout(3000) { taskB.await() } is IdcTransport.WriteResult.Written)
+                    assertTrue(withTimeout(3000) { taskB.await() } is IdcWriteResult.Written)
 
                     val received = tv.awaitFrames(2)
                     assertEquals(
@@ -236,7 +236,7 @@ class IdcTransportTest {
                     transport.connectAndLogin(3000, IdcLoginType.NORMAL)
                     for (packetId in listOf(IdcConst.ID_VCONN_SYN, IdcConst.ID_VCONN_DATA, IdcConst.ID_VCONN_FIN)) {
                         assertEquals(
-                            IdcTransport.WriteResult.NotWritten("VConnModuleOnly"),
+                            IdcWriteResult.NotWritten("VConnModuleOnly"),
                             withTimeout(3000) { transport.enqueue(packetId, byteArrayOf(1)).await() },
                         )
                     }
@@ -273,18 +273,18 @@ class IdcTransportTest {
                     val queued = (2..64).map { packetId -> transport.enqueue(packetId, byteArrayOf(packetId.toByte())) }
                     val overflow = transport.enqueue(65, byteArrayOf(65))
                     assertEquals(
-                        IdcTransport.WriteResult.NotWritten("QueueFull"),
+                        IdcWriteResult.NotWritten("QueueFull"),
                         withTimeout(3000) { overflow.await() },
                     )
                     val management = transport.enqueue(66, byteArrayOf(66), management = true)
                     assertFalse(management.isCompleted)
 
                     releaseWriter.countDown()
-                    assertTrue(withTimeout(5000) { first.await() } is IdcTransport.WriteResult.Written)
+                    assertTrue(withTimeout(5000) { first.await() } is IdcWriteResult.Written)
                     queued.forEach { result ->
-                        assertTrue(withTimeout(5000) { result.await() } is IdcTransport.WriteResult.Written)
+                        assertTrue(withTimeout(5000) { result.await() } is IdcWriteResult.Written)
                     }
-                    assertTrue(withTimeout(5000) { management.await() } is IdcTransport.WriteResult.Written)
+                    assertTrue(withTimeout(5000) { management.await() } is IdcWriteResult.Written)
                 } finally {
                     releaseWriter.countDown()
                     transport.close()
@@ -312,12 +312,12 @@ class IdcTransportTest {
                 releaseWriter.countDown()
 
                 assertEquals(
-                    IdcTransport.WriteResult.NotWritten("Closed"),
+                    IdcWriteResult.NotWritten("Closed"),
                     withTimeout(3000) { queued.await() },
                 )
                 assertTrue(transport.awaitStopped(3000))
                 val blockedOutcome = withTimeout(3000) { blocked.await() }
-                assertFalse(blockedOutcome is IdcTransport.WriteResult.Written)
+                assertFalse(blockedOutcome is IdcWriteResult.Written)
                 assertTrue(tv.receivedFrames().none { frame -> frame.packetId == 1 })
             }
         }
@@ -374,7 +374,7 @@ class IdcTransportTest {
         runBlocking {
             val transport = IdcTransport("127.0.0.1", 1)
             val outcome = transport.enqueue(1, byteArrayOf(1)).await()
-            assertEquals(IdcTransport.WriteResult.NotWritten("ClosedOrNotEstablished"), outcome)
+            assertEquals(IdcWriteResult.NotWritten("ClosedOrNotEstablished"), outcome)
         }
 
     @Test
@@ -438,7 +438,7 @@ class IdcTransportTest {
                         }
                     server.accept().use { client ->
                         client.soTimeout = 3_000
-                        val request = IdcCodec.FrameReader(client.getInputStream()).readFrame()
+                        val request = IdcFrameReader(client.getInputStream()).readFrame()
                         assertEquals(IdcConst.ID_LOGIN_REQ, request?.packetId)
                         transport.close()
                     }
@@ -527,7 +527,7 @@ class IdcTransportTest {
                 val socket = serverSocket.accept()
                 connection = socket
                 socket.use { client ->
-                    val reader = IdcCodec.FrameReader(client.getInputStream())
+                    val reader = IdcFrameReader(client.getInputStream())
                     reader.readFrame() ?: return
                     if (garbledLoginFrameFirst) {
                         val garbled = ByteBuffer.allocate(12 + 4 + 2)

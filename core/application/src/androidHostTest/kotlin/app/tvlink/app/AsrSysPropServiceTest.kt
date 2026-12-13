@@ -8,7 +8,7 @@ import app.tvlink.link.IdcInboundObserver
 import app.tvlink.link.IdcModuleRef
 import app.tvlink.link.ModuleKey
 import app.tvlink.protocol.IdcConst
-import app.tvlink.protocol.IdcTransport
+import app.tvlink.protocol.IdcWriteResult
 import java.nio.ByteBuffer
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -30,7 +30,7 @@ import kotlinx.coroutines.test.runTest
 @OptIn(ExperimentalCoroutinesApi::class)
 class AsrSysPropServiceTest {
     private class FakeHandle : IdcFrameWriterHandle {
-        val outcome = CompletableDeferred<IdcTransport.WriteResult>()
+        val outcome = CompletableDeferred<IdcWriteResult>()
         override val result = outcome
         override val selectionId: Long = SELECTION_ID
         override val idcSessionId: Long = IDC_SESSION_ID
@@ -47,7 +47,7 @@ class AsrSysPropServiceTest {
         override fun revoke() {
             revoked = true
             if (completeNotWrittenOnRevoke && !outcome.isCompleted) {
-                outcome.complete(IdcTransport.WriteResult.NotWritten("Revoked"))
+                outcome.complete(IdcWriteResult.NotWritten("Revoked"))
             }
         }
 
@@ -56,15 +56,15 @@ class AsrSysPropServiceTest {
         }
 
         fun completeWritten() {
-            outcome.complete(IdcTransport.WriteResult.Written(0))
+            outcome.complete(IdcWriteResult.Written(0))
         }
 
         fun completeNotWritten(reason: String = "QueueFull") {
-            outcome.complete(IdcTransport.WriteResult.NotWritten(reason))
+            outcome.complete(IdcWriteResult.NotWritten(reason))
         }
 
         fun completeUncertain(reason: String = "Timeout") {
-            outcome.complete(IdcTransport.WriteResult.Uncertain(reason))
+            outcome.complete(IdcWriteResult.Uncertain(reason))
         }
     }
 
@@ -90,7 +90,7 @@ class AsrSysPropServiceTest {
     }
 
     private class FakeCommandWriter {
-        var autoOutcome: IdcTransport.WriteResult? = IdcTransport.WriteResult.Written(0)
+        var autoOutcome: IdcWriteResult? = IdcWriteResult.Written(0)
         val packetIds = mutableListOf<Int>()
         val calls = mutableListOf<Pair<Long, Long>>()
         val bodies = mutableListOf<ByteArray>()
@@ -600,6 +600,48 @@ class AsrSysPropServiceTest {
         }
 
     @Test
+    fun propertyQueryAcceptsExactly1024Utf8BytesAndRejectsStaleSelection() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val key = "🎬".repeat(256)
+            fixture.control.turn {
+                fixture.sysProp.query(key + "a", SELECTION_ID)
+                assertTrue(fixture.commandWriter.bodies.isEmpty())
+                fixture.sysProp.query(key, SELECTION_ID)
+            }
+            runCurrent()
+            val body = lpStringsOf(fixture.commandWriter.bodies.single())
+            assertTrue(body[1].contains(key))
+            val stale = sysPropResponseEvent(cmdReqId = 1, key = key, value = "stale", selectionId = SELECTION_ID + 1)
+            fixture.emit(stale)
+            runCurrent()
+            assertNull(fixture.sysProp.result)
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = key, value = "current"))
+            runCurrent()
+            assertEquals(PropertyResult.Value(key, "current"), fixture.sysProp.result)
+        }
+
+    @Test
+    fun propertyWriteAndReplyShareOneDeadline() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.commandWriter.autoOutcome = null
+            fixture.control.turn { fixture.sysProp.query("ro.model", SELECTION_ID) }
+            runCurrent()
+            advanceTimeBy(4_999)
+            val handle = fixture.commandWriter.handles.single()
+            handle.completeWritten()
+            runCurrent()
+            assertNull(fixture.sysProp.result)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+            assertTrue(handle.released)
+        }
+
+    @Test
     fun secondPropertyQueryWhilePendingIsBusyAndIdsIncreaseMonotonically() =
         runTest {
             val fixture = Fixture(this)
@@ -673,7 +715,7 @@ class AsrSysPropServiceTest {
     fun failedPropertyWriteIsPublishedUnconfirmed() =
         runTest {
             val fixture = Fixture(this)
-            fixture.commandWriter.autoOutcome = IdcTransport.WriteResult.NotWritten("QueueFull")
+            fixture.commandWriter.autoOutcome = IdcWriteResult.NotWritten("QueueFull")
             fixture.connected()
 
             fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
@@ -687,6 +729,7 @@ class AsrSysPropServiceTest {
         key: String,
         value: String,
         idcSessionId: Long = IDC_SESSION_ID,
+        selectionId: Long = SELECTION_ID,
     ): IdcInboundEvent.Command {
         val params = """{"prop_key":"$key","prop_val":"$value"}"""
         val body =
@@ -694,7 +737,7 @@ class AsrSysPropServiceTest {
         body.put(lpStringBody("""{"cmdReqID":$cmdReqId}"""))
         body.put(lpStringBody(params))
         return IdcInboundEvent.Command(
-            selectionId = SELECTION_ID,
+            selectionId = selectionId,
             idcSessionId = idcSessionId,
             packetId = IdcConst.ID_CMD_SYSPROP_RESP,
             body = body.array(),
