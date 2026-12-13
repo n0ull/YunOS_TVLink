@@ -12,7 +12,6 @@ TVLink 是仅支持 Android 的 YunOS 电视／盒子局域网控制客户端，
 | [docs/spec.md](docs/spec.md) | 参考 | 开发者 / 验收 | 产品场景（S1–S16）、外部接口、数据格式、权限与非目标 |
 | [docs/architecture.md](docs/architecture.md) | 原理说明 | 开发者 | 五模块职责、依赖方向、系统不变式与隐藏知识归属 |
 | `docs/adr/0001`–`0007` | 原理说明（ADR） | 开发者 | 不可逆的架构与迁移决策（[0001](docs/adr/0001-io-threading-model.md)、[0002](docs/adr/0002-new-code-location.md)、[0003](docs/adr/0003-reusable-code.md)、[0004](docs/adr/0004-data-migration.md)、[0005](docs/adr/0005-kmp-and-ui-stack.md)、[0006](docs/adr/0006-acceptance-test-isolation.md)、[0007](docs/adr/0007-shared-domain-logic.md)） |
-| [docs/kmp-refactor.md](docs/kmp-refactor.md) | 迁移记录 | 开发者 / Agent | KMP 迁移步骤、验收证据与接续状态 |
 | [docs/re/README.md](docs/re/README.md)（含 `01`、`02`、`04`、`05`） | 参考 | 协议维护者 | 原版 APK（v5.2.2）的线协议报文、版本门限与反编译出处 |
 | [docs/history/device-validation-2026-07.md](docs/history/device-validation-2026-07.md) | 参考 | 协议维护者 | 有日期的真机实测结果、端口校准与固件差异 |
 | [AGENTS.md](AGENTS.md) | Agent 上下文 | AI Agent | 模块布局、验证命令、脚本工具、变更分级、编码与 UI 约束、常见陷阱 |
