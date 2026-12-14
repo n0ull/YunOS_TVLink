@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SID = -(2**31)
 KEY = 4242
 MODULE_ID = 7
+# Only the TV sends this notification (docs/re/02-remote-control.md).
+PROTO_CURRENTAPP = 274
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
 )
@@ -290,7 +292,7 @@ class SmokeTv:
             elif kind == IB.REQ_KEEPALIVE:
                 response = (kind | IB.RSP_MASK, b"")
             elif kind == IB.REQ_MODULEINFO:
-                response = (IB.PROTO_CURRENTAPP, json_bytes({"cur_app": "tvlink.smoke"}))
+                response = (PROTO_CURRENTAPP, json_bytes({"cur_app": "tvlink.smoke"}))
             if response is not None:
                 kind, body = response
                 peer.sendall(struct.pack(">iiiii", IB.MAGIC, len(body), kind, 0, 0) + body)

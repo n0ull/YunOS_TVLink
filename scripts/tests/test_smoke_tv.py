@@ -18,6 +18,11 @@ def read_exact(peer, size):
 
 
 class SmokePeerTest(unittest.TestCase):
+    def read_ib_body(self, peer, expected_kind):
+        magic, size, kind, _, _ = struct.unpack(">iiiii", read_exact(peer, 20))
+        self.assertEqual((IB.MAGIC, expected_kind), (magic, kind))
+        return read_exact(peer, size)
+
     def test_data_before_syn_fails_and_socket_close_releases_listener(self):
         with SmokeTv() as fixture:
             port = fixture.idc_port
@@ -39,9 +44,23 @@ class SmokePeerTest(unittest.TestCase):
                 peer.sendall(frame[:3])
                 time.sleep(0.3)
                 peer.sendall(frame[3:])
-                magic, size, kind, _, _ = struct.unpack(">iiiii", read_exact(peer, 20))
-                self.assertEqual((IB.MAGIC, IB.REQ_HELLO | IB.RSP_MASK), (magic, kind))
-                self.assertEqual(SID, json.loads(read_exact(peer, size))["sid"])
+                hello = self.read_ib_body(peer, IB.REQ_HELLO | IB.RSP_MASK)
+                self.assertEqual(SID, json.loads(hello)["sid"])
+                self.assertFalse(fixture.errors)
+
+    def test_module_info_pushes_current_app_and_keeps_ib_open(self):
+        with SmokeTv() as fixture:
+            with socket.create_connection(("127.0.0.1", fixture.ib_port), timeout=2) as peer:
+                peer.sendall(struct.pack(">iiiii", IB.MAGIC, 0, IB.REQ_HELLO, 0, 0))
+                hello = self.read_ib_body(peer, IB.REQ_HELLO | IB.RSP_MASK)
+                sid = json.loads(hello)["sid"]
+
+                peer.sendall(struct.pack(">iiiii", IB.MAGIC, 0, IB.REQ_MODULEINFO, 0, sid))
+                current_app = self.read_ib_body(peer, 274)
+                self.assertEqual("tvlink.smoke", json.loads(current_app)["cur_app"])
+
+                peer.sendall(struct.pack(">iiiii", IB.MAGIC, 0, IB.REQ_KEEPALIVE, 0, sid))
+                self.assertEqual(b"", self.read_ib_body(peer, IB.REQ_KEEPALIVE | IB.RSP_MASK))
                 self.assertFalse(fixture.errors)
 
     def test_failed_second_bind_closes_the_first_listener(self):
