@@ -746,14 +746,16 @@ private fun KeypadPanel(app: TvLinkApp) {
                 label = "音量−",
                 key = RemoteKey.VOLUME_DOWN,
                 app = app,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.36f),
             )
+            Spacer(modifier = Modifier.width(12.dp))
+            KeyButton(label = "静音", key = RemoteKey.MUTE, app = app, modifier = Modifier.weight(0.28f))
             Spacer(modifier = Modifier.width(12.dp))
             KeyButton(
                 label = "音量+",
                 key = RemoteKey.VOLUME_UP,
                 app = app,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.36f),
             )
         }
     }

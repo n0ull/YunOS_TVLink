@@ -32,6 +32,7 @@ private enum class KeySpec(
     HOME(172, 3, needsIb313 = true),
     MENU(139, 82, needsIb313 = true),
     VOLUME_DOWN(114, 25, needsIb313 = true),
+    MUTE(113, 164, needsIb313 = true),
     VOLUME_UP(115, 24, needsIb313 = true),
     A(306, 0),
     B(305, 0),
@@ -131,6 +132,10 @@ internal class RcController(
         }
         cancelHeldKey()
         val spec = KeySpec.of(key)
+        if (key == RemoteKey.MUTE) {
+            sendClick(selectionId, spec)
+            return
+        }
         val context = laneContext(selectionId)
         val useIb = canSendOverIb(spec, context)
         if (!useIb && (!context.idcReady || spec.androidCode == 0)) {
@@ -174,7 +179,13 @@ internal class RcController(
         if (!powerConfirmationPending) return
         powerConfirmationPending = false
         onStateChanged()
-        val spec = KeySpec.POWER
+        sendClick(selectionId, KeySpec.POWER)
+    }
+
+    private fun sendClick(
+        selectionId: Long,
+        spec: KeySpec,
+    ) {
         val context = laneContext(selectionId)
         when {
             canSendOverIb(spec, context) -> {

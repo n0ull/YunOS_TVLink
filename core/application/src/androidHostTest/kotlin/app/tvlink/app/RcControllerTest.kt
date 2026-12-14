@@ -351,6 +351,27 @@ class RcControllerTest {
         }
 
     @Test
+    fun holdingMuteSendsOneClickOnTheSelectedChannel() =
+        runTest {
+            for (version in listOf(313, 312, null)) {
+                val fixture = Fixture(this)
+                fixture.connected(ibVersionCode = version)
+                fixture.turn { fixture.controller.keyDown(RemoteKey.MUTE, SELECTION_ID) }
+                advanceTimeBy(800)
+                fixture.turn { fixture.controller.keyUp(RemoteKey.MUTE) }
+
+                if (version == 313) {
+                    val batch = fixture.writer.batches.single()
+                    assertEquals(listOf("[1,113,0,0,1]", "[1,113,0,0,0]"), batch.map { it.body })
+                    assertTrue(fixture.idcKeyCalls.isEmpty())
+                } else {
+                    assertTrue(fixture.writer.batches.isEmpty())
+                    assertEquals(listOf(164), fixture.idcKeyCalls)
+                }
+            }
+        }
+
+    @Test
     fun ib313KeysFallBackToIdcBelowVersionGateAndUseIbAtGate() =
         runTest {
             val fixture = Fixture(this)

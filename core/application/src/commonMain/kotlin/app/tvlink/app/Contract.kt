@@ -392,6 +392,7 @@ enum class RemoteKey {
     HOME,
     MENU,
     VOLUME_DOWN,
+    MUTE,
     VOLUME_UP,
     A,
     B,

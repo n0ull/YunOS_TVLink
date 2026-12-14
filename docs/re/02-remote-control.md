@@ -61,7 +61,7 @@
 
 ## 3. 键值映射表
 
-来源：`IbPublic.IbKey(ibVal, androidVal, needCheckIbVer)`、`RcUtil`。
+除静音外，键码来自原版应用的 `IbPublic.IbKey(ibVal, androidVal, needCheckIbVer)` 和 `RcUtil`。静音键码来自独立的电视实测。
 
 | 按键 | IB 码 | Android 码 | 备注 |
 |---|---|---|---|
@@ -72,6 +72,7 @@
 | 主页 (`HOME`) | `172` | `3` | 需 IB ≥ 3.13 |
 | 电源 (`POWER`) | `116` | `26` | 需 IB ≥ 3.13 |
 | 音量− / + | `114` / `115` | `25` / `24` | 需 IB ≥ 3.13 |
+| 静音切换 | `113` | `164` | [真机实测](../history/device-validation-2026-07.md#12-月-14-日静音切换)，再按恢复原音量 |
 | 魔键 (`MAGIC`) | `193` | `0` | 仅 IB |
 | 手柄 A / B / X / Y | `306` / `305` / `307` / `304` | `0` | 仅 IB |
 | 手柄 LT / LB / RT / RB | `310` / `308` / `311` / `309` | `0` | 仅 IB |

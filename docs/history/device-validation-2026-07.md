@@ -1,4 +1,4 @@
-# 2026 年 7–8 月设备验证记录
+# 2026 年设备验证记录
 
 本页集中记录有日期的真机实测结果与硬件／固件差异，适用范围仅限表中记录的设备与场景，不代表全固件结论。协议反编译出处见[协议逆向索引](../re/README.md)。
 
@@ -22,6 +22,10 @@
 | 07-25，`M638_ALI` | `Cmd_SysProp` 读取 `ro.product.model` 返回 `M638_ALI`，应答体无 dummy 段 | 验证只读属性帧格式 |
 | 07-28，TV `192.168.1.105`（IB 3.29） | 端口 `13520` 关闭（Connection refused），`13521` 开放；`GET /server-info` 返回 `server_vers=3.2.0`、`server_code=2100302020`、`protocol_vers=1.0`；`POST /rate?value=` 传小数（如 `1.0`）会挂死电视连接，必须传整数 | 证实 TVLink 投屏端口缺省须依次探测 `13520 → 13521` 且 `/rate` 只发整数 |
 | 08-18，YunOS TV（IB 3.29） | IB 下行所有帧（`RSP_HELLO`、`PROTO_CURRENTAPP`、`RSP_MODULEINFO`、`keepalive`）恒为 `reserve=0, checkSum=0`；`RSP_HELLO` JSON 含空格；`cur_app` body 以 `\0` 结尾 | 证实 IB 接收侧**不得校验 checksum**，仅靠 `magic + size` 护界 |
+
+### 12 月 14 日静音切换
+
+同一台电视（IB `3.29`，IDC `2121108324`）上，[两个静音键值](../re/02-remote-control.md#3-键值映射表)均有效。按一次，电视静音并显示静音图标，再按恢复原音量。IB → IB、IDC → IDC 和 IB → IDC 三组操作结果一致。
 
 ## 2. TV-A 环境线索汇总
 

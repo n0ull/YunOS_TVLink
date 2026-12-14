@@ -83,7 +83,30 @@ class RemoteAcceptanceTest {
             }
         }
 
-    /** S7 按键：长按只对方向键和音量键重复，500ms 后每 100ms 一次。 */
+    @Test
+    fun `S7 mute sends one IB key pair or one IDC click`() =
+        runTest {
+            for (ib in listOf(true, false)) {
+                withAcceptanceApp { env, app ->
+                    val host = connect(app, env, ib = ib)
+                    val expected =
+                        if (ib) {
+                            listOf(TvMessage.Key(Channel.IB, 113, true), TvMessage.Key(Channel.IB, 113, false))
+                        } else {
+                            listOf(TvMessage.Key(Channel.IDC, 164, null))
+                        }
+
+                    app.keyDown(RemoteKey.MUTE)
+                    app.keyUp(RemoteKey.MUTE)
+                    awaitConditionWithoutAdvancingTime {
+                        host.received.filterIsInstance<TvMessage.Key>().size >= expected.size
+                    }
+                    assertEquals(expected, host.received.filterIsInstance<TvMessage.Key>())
+                }
+            }
+        }
+
+    /** S7 按键：长按只对方向键和音量加减键重复，500ms 后每 100ms 一次。 */
     @Test
     fun `S7 long press repeats directions and volume only`() =
         runTest {
