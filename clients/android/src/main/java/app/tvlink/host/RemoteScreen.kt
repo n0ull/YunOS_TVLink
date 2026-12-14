@@ -171,23 +171,23 @@ internal fun RemoteScreen(
     val mode = snapshot.remote.mode
     val backdrop = Brush.verticalGradient(listOf(Color(0xFF292A2F), Color(0xFF222328), RemoteColors.background))
     BoxWithConstraints(Modifier.fillMaxSize().background(backdrop), contentAlignment = Alignment.TopCenter) {
-        val keypad = mode == RemoteMode.KEYPAD
+        val sharedDeck = mode == RemoteMode.KEYPAD || mode == RemoteMode.TOUCHPAD
         val height = maxHeight.coerceAtLeast(404.dp)
         val keys = remember(maxWidth, height) { KeypadLayout(maxWidth, height) }
-        val toolbar = keypad && keys.hasArc
+        val toolbar = sharedDeck && keys.hasArc
         if (toolbar) Box(Modifier.matchParentSize().keypadArc(keys))
         val layout = Modifier.widthIn(max = keys.panelWidth).fillMaxWidth().padding(horizontal = keys.sidePadding)
         val compact = height < 432.dp
-        val content = if (keypad) layout.verticalScroll(rememberScrollState()).height(height) else layout
+        val content = if (sharedDeck) layout.verticalScroll(rememberScrollState()).height(height) else layout
         Column(content) {
             // 保持主按键在拇指附近，让上方几组控件分摊长屏多出的高度。
-            if (keypad) Spacer(Modifier.weight(1f))
+            if (sharedDeck) Spacer(Modifier.weight(1f))
             DeviceHeader(snapshot, compact, { panel = Panel.DEVICE }, { app.keyDown(RemoteKey.POWER) })
-            if (keypad) Spacer(Modifier.weight(if (toolbar) 0.9f else 3f))
+            if (sharedDeck) Spacer(Modifier.weight(if (toolbar) 0.9f else 3f))
             ModeActions(mode, compact, toolbarLift = keys.toolbarLift.takeIf { toolbar }) { panel = it }
-            if (keypad) {
+            if (sharedDeck) {
                 Spacer(Modifier.weight(if (toolbar) 5f else 4f))
-                Keypad(app, leftHand, order, onSwap, keys)
+                RemoteDeck(snapshot, app, leftHand, order, onSwap, keys)
             } else {
                 otherMode()
             }
@@ -199,22 +199,48 @@ internal fun RemoteScreen(
         else -> RemoteSheet(current, snapshot, app, clock) { panel = it }
     }
     if (snapshot.remote.pendingPowerConfirmation) {
-        AlertDialog(
-            onDismissRequest = { app.dismissPower() },
-            title = { Text("电源") },
-            text = { Text("确定要关闭电源吗？") },
-            confirmButton = {
-                Button(onClick = { app.confirmPower() }) {
-                    Text("确认")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { app.dismissPower() }) {
-                    Text("取消")
-                }
-            },
-        )
+        PowerConfirmDialog(app)
     }
+}
+
+@Composable
+private fun RemoteDeck(
+    snapshot: AppSnapshot,
+    app: TvLinkApp,
+    leftHand: Boolean,
+    order: BackPosition,
+    onSwap: () -> Unit,
+    keys: KeypadLayout,
+) {
+    val remote = snapshot.remote
+    val isTouchpad = remote.mode == RemoteMode.TOUCHPAD
+    val hintText = if (isTouchpad && remote.pointerEnabled) "拖动移动指针，轻点左键" else "方向与音量加减可长按"
+    Keypad(app, leftHand, order, onSwap, keys, hintText = hintText) { padMod ->
+        if (isTouchpad) {
+            TouchpadPad(app, remote.pointerEnabled, remote.modeEpoch, padMod)
+        } else {
+            DirectionPad(app, padMod)
+        }
+    }
+}
+
+@Composable
+private fun PowerConfirmDialog(app: TvLinkApp) {
+    AlertDialog(
+        onDismissRequest = { app.dismissPower() },
+        title = { Text("电源") },
+        text = { Text("确定要关闭电源吗？") },
+        confirmButton = {
+            Button(onClick = { app.confirmPower() }) {
+                Text("确认")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { app.dismissPower() }) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @Composable

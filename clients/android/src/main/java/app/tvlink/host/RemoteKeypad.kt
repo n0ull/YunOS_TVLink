@@ -11,9 +11,11 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -62,7 +64,7 @@ private val Cap = Brush.linearGradient(listOf(Color(0xFF42434A), Color(0xFF35363
 private val LowCap = Brush.verticalGradient(listOf(Color(0xFF35363B), Color(0xFF2E2F34)))
 private val Rim = Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent, Color(0x77000000)))
 private val Amber = Brush.linearGradient(listOf(Color(0xFFFFD5A3), Color(0xFFFFB872), Color(0xFFEE9C53)))
-private val Seam = Color(0xFF191A1E)
+internal val Seam = Color(0xFF191A1E)
 
 internal fun Modifier.keyCap(
     shape: Shape,
@@ -129,12 +131,14 @@ internal fun Keypad(
     order: BackPosition,
     onSwap: () -> Unit,
     layout: KeypadLayout,
+    hintText: String,
+    pad: @Composable (Modifier) -> Unit,
 ) {
     Row(
         Modifier.fillMaxWidth().offset(y = -layout.hintLift).height(48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("方向与音量加减可长按", Modifier.weight(1f), color = RemoteColors.onSurfaceVariant, fontSize = 12.sp)
+        Text(hintText, Modifier.weight(1f), color = RemoteColors.onSurfaceVariant, fontSize = 12.sp)
         Row(
             Modifier.fillMaxHeight().clickable(role = Role.Button, onClick = onSwap),
             verticalAlignment = Alignment.CenterVertically,
@@ -147,7 +151,7 @@ internal fun Keypad(
     if (layout.hasArc) Spacer(Modifier.height(14.dp))
     Row(Modifier.fillMaxWidth().height(layout.padHeight), horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
         if (!leftHand) VolumeKeys(app, layout.volumeWidth)
-        DirectionPad(app, Modifier.weight(1f).fillMaxHeight())
+        pad(Modifier.weight(1f).fillMaxHeight())
         if (leftHand) VolumeKeys(app, layout.volumeWidth)
     }
     Row(
@@ -260,9 +264,10 @@ internal fun directionAt(
 }
 
 @Composable
-private fun DirectionPad(
+internal fun DirectionFrame(
     app: TvLinkApp,
     modifier: Modifier,
+    content: @Composable BoxWithConstraintsScope.(held: RemoteKey?) -> Unit,
 ) {
     var held by remember { mutableStateOf<RemoteKey?>(null) }
     BoxWithConstraints(
@@ -294,32 +299,65 @@ private fun DirectionPad(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val dx = maxWidth * 0.34f
-        val dy = maxHeight * 0.34f
-        val diameter = minOf(maxWidth * 0.36f, maxHeight * 0.43f)
-        for (key in listOf(RemoteKey.UP, RemoteKey.LEFT, RemoteKey.RIGHT, RemoteKey.DOWN)) {
-            val (label, rotation, offset) =
-                when (key) {
-                    RemoteKey.UP -> Triple("上", -90f, Modifier.offset(y = -dy))
-                    RemoteKey.LEFT -> Triple("左", 180f, Modifier.offset(x = -dx))
-                    RemoteKey.RIGHT -> Triple("右", 0f, Modifier.offset(x = dx))
-                    else -> Triple("下", 90f, Modifier.offset(y = dy))
-                }
+        content(held)
+    }
+}
+
+@Composable
+internal fun BoxWithConstraintsScope.DirectionArrows(
+    app: TvLinkApp,
+    held: RemoteKey?,
+    rim: Dp? = null,
+) {
+    val iconSize =
+        when {
+            rim == null -> 34.dp
+            rim < 32.dp -> 22.dp
+            else -> 24.dp
+        }
+    val highlight = if (rim == null) 48.dp else iconSize + 4.dp
+
+    @Composable
+    fun Arrow(
+        key: RemoteKey,
+        label: String,
+        rotation: Float,
+        modifier: Modifier,
+    ) {
+        val active = key == held
+        Box(modifier.keyAction(app, key, label), contentAlignment = Alignment.Center) {
             Box(
-                offset
-                    .size(48.dp)
-                    .keyAction(app, key, label)
-                    .background(if (key == held) Seam else Color.Transparent, CircleShape),
+                Modifier.size(highlight).background(if (active) Seam else Color.Transparent, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     RemoteIcons.KeyboardArrowRight,
                     null,
-                    Modifier.size(34.dp).rotate(rotation),
-                    tint = if (key == held) RemoteColors.primary else RemoteColors.onBackground,
+                    Modifier.size(iconSize).rotate(rotation),
+                    tint = if (active) RemoteColors.primary else RemoteColors.onBackground,
                 )
             }
         }
+    }
+
+    // directionAt 使用屏幕物理坐标，RTL 下左右箭头也要保持原位。
+    val dx = if (rim == null) maxWidth * 0.34f else (maxWidth - rim) / 2
+    val dy = if (rim == null) maxHeight * 0.34f else (maxHeight - rim) / 2
+    val thickness = rim ?: 48.dp
+    Arrow(RemoteKey.UP, "上", -90f, Modifier.absoluteOffset(y = -dy).size(48.dp, thickness))
+    Arrow(RemoteKey.LEFT, "左", 180f, Modifier.absoluteOffset(x = -dx).size(thickness, 48.dp))
+    Arrow(RemoteKey.RIGHT, "右", 0f, Modifier.absoluteOffset(x = dx).size(thickness, 48.dp))
+    Arrow(RemoteKey.DOWN, "下", 90f, Modifier.absoluteOffset(y = dy).size(48.dp, thickness))
+}
+
+@Composable
+internal fun DirectionPad(
+    app: TvLinkApp,
+    modifier: Modifier,
+) {
+    DirectionFrame(app, modifier) { held ->
+        DirectionArrows(app, held)
+        val diameter = minOf(maxWidth * 0.36f, maxHeight * 0.43f)
         val source = remember { MutableInteractionSource() }
         val pressed by source.collectIsPressedAsState()
         Box(

@@ -332,17 +332,7 @@ private fun RemotePanels(
     app: TvLinkApp,
 ) {
     when (snapshot.remote.mode) {
-        RemoteMode.KEYPAD -> {
-            Unit
-        }
-
-        RemoteMode.TOUCHPAD -> {
-            TouchpadPanel(
-                app = app,
-                pointerEnabled = snapshot.remote.pointerEnabled,
-                modeEpoch = snapshot.remote.modeEpoch,
-            )
-        }
+        RemoteMode.KEYPAD, RemoteMode.TOUCHPAD -> {}
 
         RemoteMode.JOYSTICK -> {
             JoystickPanel(app = app, modeEpoch = snapshot.remote.modeEpoch)
@@ -360,46 +350,10 @@ private fun RemotePanels(
 
 @Suppress("FunctionNaming", "ktlint:standard:function-naming")
 @Composable
-private fun TouchpadPanel(
-    app: TvLinkApp,
-    pointerEnabled: Boolean,
-    modeEpoch: Long,
-) = PointerSurfacePanel(
-    app = app,
-    pointerEnabled = pointerEnabled,
-    modeEpoch = modeEpoch,
-    enabledLabel = "触控板",
-    disabledLabel = "鼠标区域需要 IB 通道",
-    onMove = app::touchpadMove,
-    onClick = app::touchpadClick,
-)
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming")
-@Composable
 private fun WheelPanel(
     app: TvLinkApp,
     pointerEnabled: Boolean,
     modeEpoch: Long,
-) = PointerSurfacePanel(
-    app = app,
-    pointerEnabled = pointerEnabled,
-    modeEpoch = modeEpoch,
-    enabledLabel = "方向盘",
-    disabledLabel = "方向盘需要 IB 通道",
-    onMove = app::wheelMove,
-    onClick = app::wheelClick,
-)
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming")
-@Composable
-private fun PointerSurfacePanel(
-    app: TvLinkApp,
-    pointerEnabled: Boolean,
-    modeEpoch: Long,
-    enabledLabel: String,
-    disabledLabel: String,
-    onMove: (dx: Int, dy: Int, modeEpoch: Long) -> Unit,
-    onClick: (modeEpoch: Long) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Box(
@@ -412,23 +366,22 @@ private fun PointerSurfacePanel(
                         if (pointerEnabled) {
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
-                                onMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
+                                app.wheelMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
                             }
                         }
                     }.pointerInput(pointerEnabled, modeEpoch) {
                         if (pointerEnabled) {
-                            detectTapGestures(onTap = { onClick(modeEpoch) })
+                            detectTapGestures(onTap = { app.wheelClick(modeEpoch) })
                         }
                     },
             contentAlignment = Alignment.Center,
         ) {
-            Text(if (pointerEnabled) enabledLabel else disabledLabel)
+            Text(if (pointerEnabled) "方向盘" else "方向盘需要 IB 通道")
         }
         DPadCluster(app)
     }
 }
 
-/** Direction cluster shared by the pointer panels so keys remain usable without IB. */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
 private fun DPadCluster(app: TvLinkApp) {
