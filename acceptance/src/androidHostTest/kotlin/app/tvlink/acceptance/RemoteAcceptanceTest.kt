@@ -14,7 +14,7 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 
 /**
- * S7 遥控按键与长按 / S8 触控板、手柄、方向盘 / S9 文本指令。
+ * S7 遥控按键与长按 / S8 触控板与手柄 / S9 文本指令。
  */
 class RemoteAcceptanceTest {
     private val asrModule = "com.yunos.tv.asr:etao"
@@ -224,24 +224,26 @@ class RemoteAcceptanceTest {
             }
         }
 
-    /** S8 手柄/方向盘：需要 IB；否则拒绝并保留原模式。 */
+    /** S8 手柄需要 IB，否则拒绝并保留原模式。 */
     @Test
-    fun `S8 joystick and wheel require IB`() =
+    fun `S8 joystick requires IB and preserves the previous mode when unavailable`() =
         runTest {
             withAcceptanceApp { env, app ->
                 connect(app, env, ib = false)
 
-                app.setRemoteMode(RemoteMode.JOYSTICK)
-                advance(10)
-                assertEquals(RemoteMode.KEYPAD, app.state.value.remote.mode)
-                assertTrue(
-                    app.state.value.notices
-                        .isNotEmpty(),
-                )
-
-                app.setRemoteMode(RemoteMode.WHEEL)
-                advance(10)
-                assertEquals(RemoteMode.KEYPAD, app.state.value.remote.mode)
+                val message = "手柄需要 IB 通道"
+                for (mode in listOf(RemoteMode.KEYPAD, RemoteMode.TOUCHPAD)) {
+                    app.setRemoteMode(mode)
+                    awaitCondition { app.state.value.remote.mode == mode }
+                    app.setRemoteMode(RemoteMode.JOYSTICK)
+                    awaitCondition {
+                        val notices = app.state.value.notices
+                        notices.any { it.text == message }
+                    }
+                    val snapshot = app.state.value
+                    assertEquals(mode, snapshot.remote.mode)
+                    app.acknowledgeNotice(snapshot.notices.first { it.text == message }.id)
+                }
             }
         }
 

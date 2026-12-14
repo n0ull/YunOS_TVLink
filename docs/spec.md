@@ -9,7 +9,7 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 | 页面 | 操作与预期行为 | 验收用例 |
 |---|---|---|
 | 设备页 | [搜索与停止](#s1-发现设备)、[手动输入 IP](#s2-手动-ip-连接)、[恢复上次设备](#s3-历史与冷启动)、[连接与重试](#s4-连接与通道状态)、[切换网络](#s6-wi-fi-变化) | [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) · [Wi-Fi](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/WifiAcceptanceTest.kt) |
-| 遥控 | [按键与长按](#s7-遥控按键与长按)、[切换输入模式](#s8-触控板手柄方向盘)、[发送文本指令](#s9-文本指令) | [遥控](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/RemoteAcceptanceTest.kt) |
+| 遥控 | [按键与长按](#s7-遥控按键与长按)、[切换输入模式](#s8-触控板与手柄)、[发送文本指令](#s9-文本指令) | [遥控](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/RemoteAcceptanceTest.kt) |
 | 投屏 | [选择媒体、取消准备和控制播放](#s10-投屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
 | 更多 → 截屏 | [单帧、连拍、取消和保存当前预览](#s11-截屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
 | 更多 → 应用管理 | [刷新、打开、卸载、安装和取消等待](#s12-应用管理) | [应用与设置](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) |
@@ -86,13 +86,12 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 
 按键模式默认右手操作。换手时方向区与音量键对调，底排的返回键跟随到拇指一侧，主页始终居中。可在「更多 → 设置」将返回固定在左侧或右侧。电源独立显示，魔键和[文本指令](#s9-文本指令)收在「扩展操作」里。
 
-### S8 触控板、手柄、方向盘
+### S8 触控板与手柄
 
 | 模式 | IB 条件 | 操作与反馈 |
 |---|---|---|
-| 触控板 | 无 IB 时仍可进入，鼠标区禁用并提示「鼠标区域需要 IB 通道」，方向键仍可用 | 拖动使鼠标相对移动，点击发鼠标左键 |
+| 触控板 | 无 IB 时仍可进入，鼠标区禁用并提示「鼠标区域需要 IB 通道」，方向键仍可用 | 拖动时指针跟随手指方向相对移动，点击发鼠标左键 |
 | 手柄 | 需要 IB。不可用时提示并保留原模式 | Xbox 布局，含左、右摇杆、十字键、ABXY、LB/RB、LT/RT、SELECT/START |
-| 方向盘 | 需要 IB。不可用时提示并保留原模式 | 拖动使鼠标反向移动，点击发鼠标左键 |
 
 - 连续输入按 40 ms 节流。摇杆死区为 0.10。松手时只将被松开的摇杆回中并发送释放事件。
 - 切换模式前必须排空旧输入并把摇杆回中。丢弃旧模式的迟到输入。手柄模式下 IB 重连后，先恢复输入模式，再接受新的摇杆输入。

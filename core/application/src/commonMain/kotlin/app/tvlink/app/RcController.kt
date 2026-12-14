@@ -58,7 +58,7 @@ private fun RemoteMode.ibModeValue(): Int =
 
 /**
  * Owns S7/S8 remote keys, long-press repeat, power confirmation, mode switching, and
- * continuous touchpad/joystick/wheel input inside AppControl's serial turn.
+ * continuous touchpad and joystick input inside AppControl's serial turn.
  */
 @Suppress("LongParameterList", "LargeClass")
 internal class RcController(
@@ -289,8 +289,8 @@ internal class RcController(
     ) {
         control.requireTurn()
         val ctx = laneContext(selectionId)
-        if ((mode == RemoteMode.JOYSTICK || mode == RemoteMode.WHEEL) && !ctx.ibReady) {
-            notify(IB_REQUIRED_TEXTS[mode] ?: UNAVAILABLE_TEXT)
+        if (mode == RemoteMode.JOYSTICK && !ctx.ibReady) {
+            notify("手柄需要 IB 通道")
             return
         }
         if (mode == desiredMode && mode == publishedMode && transition == null) return
@@ -423,26 +423,6 @@ internal class RcController(
     ) {
         control.requireTurn()
         val session = continuousSession(RemoteMode.TOUCHPAD, selectionId, modeEpoch) ?: return
-        handleAdmission(session.click())
-    }
-
-    fun wheelMove(
-        dx: Int,
-        dy: Int,
-        selectionId: Long,
-        modeEpoch: Long,
-    ) {
-        control.requireTurn()
-        val session = continuousSession(RemoteMode.WHEEL, selectionId, modeEpoch) ?: return
-        handleAdmission(session.submit(ContinuousSample.Pointer(-dx, -dy)))
-    }
-
-    fun wheelClick(
-        selectionId: Long,
-        modeEpoch: Long,
-    ) {
-        control.requireTurn()
-        val session = continuousSession(RemoteMode.WHEEL, selectionId, modeEpoch) ?: return
         handleAdmission(session.click())
     }
 
@@ -741,12 +721,6 @@ internal class RcController(
                 RemoteKey.RIGHT,
                 RemoteKey.VOLUME_DOWN,
                 RemoteKey.VOLUME_UP,
-            )
-
-        val IB_REQUIRED_TEXTS =
-            mapOf(
-                RemoteMode.JOYSTICK to "手柄需要 IB 通道",
-                RemoteMode.WHEEL to "方向盘需要 IB 通道",
             )
     }
 }

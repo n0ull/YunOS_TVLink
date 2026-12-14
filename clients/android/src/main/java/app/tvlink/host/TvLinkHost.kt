@@ -65,7 +65,6 @@ import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
 import app.tvlink.app.PropertyView
 import app.tvlink.app.RemoteKey
-import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
 import app.tvlink.app.Severity
 import app.tvlink.app.Tab
@@ -178,9 +177,7 @@ private fun ConnectedScreen(
     var leftHand by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BackPosition.FOLLOW) }
     if (mainScreen.tab == Tab.REMOTE) {
-        RemoteScreen(snapshot, app, clock, leftHand, order, onSwap = { leftHand = !leftHand }) {
-            RemotePanels(snapshot, app)
-        }
+        RemoteScreen(snapshot, app, clock, leftHand, order, onSwap = { leftHand = !leftHand })
         return
     }
     val isSettings = mainScreen.more == MorePage.SETTINGS
@@ -325,79 +322,6 @@ private fun NavMoreButton(
     }
 }
 
-@Suppress("FunctionNaming", "ktlint:standard:function-naming")
-@Composable
-private fun RemotePanels(
-    snapshot: AppSnapshot,
-    app: TvLinkApp,
-) {
-    when (snapshot.remote.mode) {
-        RemoteMode.KEYPAD, RemoteMode.TOUCHPAD -> {}
-
-        RemoteMode.JOYSTICK -> {
-            JoystickPanel(app = app, modeEpoch = snapshot.remote.modeEpoch)
-        }
-
-        RemoteMode.WHEEL -> {
-            WheelPanel(
-                app = app,
-                pointerEnabled = snapshot.remote.pointerEnabled,
-                modeEpoch = snapshot.remote.modeEpoch,
-            )
-        }
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming")
-@Composable
-private fun WheelPanel(
-    app: TvLinkApp,
-    pointerEnabled: Boolean,
-    modeEpoch: Long,
-) {
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(170.dp)
-                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-                    .pointerInput(pointerEnabled, modeEpoch) {
-                        if (pointerEnabled) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                app.wheelMove(dragAmount.x.toInt(), dragAmount.y.toInt(), modeEpoch)
-                            }
-                        }
-                    }.pointerInput(pointerEnabled, modeEpoch) {
-                        if (pointerEnabled) {
-                            detectTapGestures(onTap = { app.wheelClick(modeEpoch) })
-                        }
-                    },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(if (pointerEnabled) "方向盘" else "方向盘需要 IB 通道")
-        }
-        DPadCluster(app)
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun DPadCluster(app: TvLinkApp) {
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.fillMaxWidth())
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(label = "◀", key = RemoteKey.LEFT, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "OK", key = RemoteKey.OK, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "▶", key = RemoteKey.RIGHT, app = app, modifier = Modifier.weight(1f))
-        }
-        KeyButton(label = "▼", key = RemoteKey.DOWN, app = app, modifier = Modifier.fillMaxWidth())
-    }
-}
-
 /**
  * Xbox-layout gamepad surface. Stick drags report normalized offsets clamped to the stick
  * radius; releasing one stick zeroes only that stick and sends a release frame, leaving
@@ -405,7 +329,7 @@ private fun DPadCluster(app: TvLinkApp) {
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming", "LongMethod") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun JoystickPanel(
+internal fun JoystickPanel(
     app: TvLinkApp,
     modeEpoch: Long,
 ) {

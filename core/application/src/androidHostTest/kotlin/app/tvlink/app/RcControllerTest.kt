@@ -431,7 +431,7 @@ class RcControllerTest {
         }
 
     @Test
-    fun joystickAndWheelRequireIbTouchpadSwitchesLocally() =
+    fun joystickRequiresIbButTouchpadSwitchesLocally() =
         runTest {
             val fixture = Fixture(this)
             fixture.laneContext = fixture.laneContext.copy(ibReady = false, ibSessionId = 0)
@@ -440,11 +440,7 @@ class RcControllerTest {
 
             fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             assertEquals(RemoteMode.KEYPAD, rc.view.mode)
-            assertEquals(1, fixture.notices.size)
-
-            fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
-            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
-            assertEquals(2, fixture.notices.size)
+            assertEquals(listOf("手柄需要 IB 通道"), fixture.notices)
 
             fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
@@ -646,25 +642,6 @@ class RcControllerTest {
         }
 
     @Test
-    fun wheelDragIsReversedBeforeEncoding() =
-        runTest {
-            val fixture = Fixture(this)
-            fixture.connected()
-            val rc = fixture.controller
-
-            fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
-            assertEquals(RemoteMode.WHEEL, rc.view.mode)
-
-            fixture.turn { rc.wheelMove(5, -3, SELECTION_ID, rc.modeEpoch) }
-            assertEquals("[2,0,-5,3,0]", fixture.writer.bodies()[0])
-
-            fixture.turn { rc.wheelClick(SELECTION_ID, rc.modeEpoch) }
-            fixture.writer.handles[0].completeWritten(atMillis = testScheduler.currentTime)
-            runCurrent()
-            assertEquals(listOf("[1,272,0,0,1]", "[1,272,0,0,0]"), fixture.writer.batches[1].map { it.body })
-        }
-
-    @Test
     fun continuousInputOutsideItsModeIsDropped() =
         runTest {
             val fixture = Fixture(this)
@@ -672,7 +649,7 @@ class RcControllerTest {
             val rc = fixture.controller
 
             fixture.turn { rc.touchpadMove(1, 1, SELECTION_ID, rc.modeEpoch) }
-            fixture.turn { rc.wheelMove(1, 1, SELECTION_ID, rc.modeEpoch) }
+            fixture.turn { rc.touchpadClick(SELECTION_ID, rc.modeEpoch) }
             fixture.turn {
                 rc.joystick(GamepadAxes(1f, 0f, 0f, 0f), release = false, SELECTION_ID, rc.modeEpoch)
             }
@@ -835,16 +812,6 @@ class RcControllerTest {
                 .completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
 
-            // Wheel: the same generation rule governs steering samples.
-            fixture.turn { rc.setMode(RemoteMode.WHEEL, SELECTION_ID) }
-            assertEquals(RemoteMode.WHEEL, rc.view.mode)
-            val wheelEpoch = rc.modeEpoch
-            fixture.connected(sessionId = SESSION_ID + 2)
-            val afterWheelReconnect = fixture.writer.batches.size
-            fixture.turn { rc.wheelMove(9, 9, SELECTION_ID, wheelEpoch) }
-            fixture.turn { rc.wheelClick(SELECTION_ID, wheelEpoch) }
-            assertEquals(afterWheelReconnect, fixture.writer.batches.size)
-
             // Joystick: a release captured before the reconnect must not land afterwards.
             fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             fixture.writer.handles
@@ -859,7 +826,7 @@ class RcControllerTest {
                 .completeWritten(atMillis = testScheduler.currentTime)
             runCurrent()
             val joystickEpoch = rc.modeEpoch
-            fixture.connected(sessionId = SESSION_ID + 3)
+            fixture.connected(sessionId = SESSION_ID + 2)
             // Reconnecting re-applies the joystick intent with a fresh CHANGETYPE [1].
             assertEquals("[1]", fixture.writer.bodies().last())
             fixture.writer.handles

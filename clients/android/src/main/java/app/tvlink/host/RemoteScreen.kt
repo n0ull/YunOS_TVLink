@@ -154,7 +154,6 @@ private val RemoteMode.label: String
             RemoteMode.KEYPAD -> "按键模式"
             RemoteMode.TOUCHPAD -> "触控板"
             RemoteMode.JOYSTICK -> "手柄"
-            RemoteMode.WHEEL -> "方向盘"
         }
 
 @Composable
@@ -165,13 +164,12 @@ internal fun RemoteScreen(
     leftHand: Boolean,
     order: BackPosition,
     onSwap: () -> Unit,
-    otherMode: @Composable () -> Unit,
 ) {
     var panel by remember { mutableStateOf<Panel?>(null) }
     val mode = snapshot.remote.mode
     val backdrop = Brush.verticalGradient(listOf(Color(0xFF292A2F), Color(0xFF222328), RemoteColors.background))
     BoxWithConstraints(Modifier.fillMaxSize().background(backdrop), contentAlignment = Alignment.TopCenter) {
-        val sharedDeck = mode == RemoteMode.KEYPAD || mode == RemoteMode.TOUCHPAD
+        val sharedDeck = mode != RemoteMode.JOYSTICK
         val height = maxHeight.coerceAtLeast(404.dp)
         val keys = remember(maxWidth, height) { KeypadLayout(maxWidth, height) }
         val toolbar = sharedDeck && keys.hasArc
@@ -189,7 +187,7 @@ internal fun RemoteScreen(
                 Spacer(Modifier.weight(if (toolbar) 5f else 4f))
                 RemoteDeck(snapshot, app, leftHand, order, onSwap, keys)
             } else {
-                otherMode()
+                JoystickPanel(app = app, modeEpoch = snapshot.remote.modeEpoch)
             }
         }
     }

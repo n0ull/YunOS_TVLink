@@ -378,7 +378,7 @@ enum class Tab { REMOTE, CAST, MORE }
 
 enum class MorePage { SCREENSHOT, APPS, SETTINGS }
 
-enum class RemoteMode { KEYPAD, TOUCHPAD, JOYSTICK, WHEEL }
+enum class RemoteMode { KEYPAD, TOUCHPAD, JOYSTICK }
 
 enum class RemoteKey {
     POWER,
@@ -744,14 +744,6 @@ interface TvLinkApp {
         release: Boolean = false,
         modeEpoch: Long,
     )
-
-    fun wheelMove(
-        dx: Int,
-        dy: Int,
-        modeEpoch: Long,
-    )
-
-    fun wheelClick(modeEpoch: Long)
 
     fun textCommand(text: String)
 

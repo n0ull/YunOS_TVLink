@@ -284,14 +284,6 @@ internal class AppControl(
         modeEpoch: Long,
     ) = inTurn { remote.joystick(axes, release, draft.idc.selectionId, modeEpoch) }
 
-    override fun wheelMove(
-        dx: Int,
-        dy: Int,
-        modeEpoch: Long,
-    ) = inTurn { remote.wheelMove(dx, dy, draft.idc.selectionId, modeEpoch) }
-
-    override fun wheelClick(modeEpoch: Long) = inTurn { remote.wheelClick(draft.idc.selectionId, modeEpoch) }
-
     override fun textCommand(text: String) = inTurn { asrText.send(text, draft.idc.selectionId) }
 
     override fun pickMedia(kind: MediaKind) = inTurn { castFeature.pickMedia(kind, draft.idc.selectionId) }

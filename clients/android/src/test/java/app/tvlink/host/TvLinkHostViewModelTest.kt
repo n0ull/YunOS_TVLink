@@ -107,14 +107,6 @@ class TvLinkHostViewModelTest {
             modeEpoch: Long,
         ) = Unit
 
-        override fun wheelMove(
-            dx: Int,
-            dy: Int,
-            modeEpoch: Long,
-        ) = Unit
-
-        override fun wheelClick(modeEpoch: Long) = Unit
-
         override fun textCommand(text: String) = Unit
 
         override fun pickMedia(kind: MediaKind) = Unit
