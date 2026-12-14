@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -40,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,17 +102,30 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
     val canGoBack =
         mainScreen != null && (mainScreen.more != null || mainScreen.tab != Tab.REMOTE)
     BackHandler(enabled = canGoBack) { app.back() }
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            if (mainScreen != null) {
-                ConnectedScreen(
-                    snapshot = snapshot,
-                    app = app,
-                    clock = services.clock,
-                    castPicker = services.androidMediaPicker,
-                )
-            } else {
-                DevicePickerScreen(app)
+    val colors =
+        when {
+            mainScreen?.tab == Tab.REMOTE -> RemoteColors
+            isSystemInDarkTheme() -> darkColorScheme()
+            else -> lightColorScheme()
+        }
+    MaterialTheme(colorScheme = colors) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                if (mainScreen != null) MainTabRow(mainScreen.tab, app::openTab)
+            },
+        ) { innerPadding ->
+            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                if (mainScreen != null) {
+                    ConnectedScreen(
+                        snapshot = snapshot,
+                        app = app,
+                        clock = services.clock,
+                        castPicker = services.androidMediaPicker,
+                    )
+                } else {
+                    DevicePickerScreen(app)
+                }
             }
         }
     }
@@ -158,6 +175,14 @@ private fun ConnectedScreen(
 ) {
     val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
+    var leftHand by rememberSaveable { mutableStateOf(false) }
+    var order by rememberSaveable { mutableStateOf(BackPosition.FOLLOW) }
+    if (mainScreen.tab == Tab.REMOTE) {
+        RemoteScreen(snapshot, app, clock, leftHand, order, onSwap = { leftHand = !leftHand }) {
+            RemotePanels(snapshot, app)
+        }
+        return
+    }
     val isSettings = mainScreen.more == MorePage.SETTINGS
     // Settings and the screenshot page scroll as a whole so their controls stay
     // reachable in compact windows; drag surfaces (remote panels) never scroll.
@@ -167,11 +192,11 @@ private fun ConnectedScreen(
         Text(text = settings.deviceName.ifBlank { "已连接" })
         ChannelStatus("电视控制通道", snapshot.idc, clock, Modifier.padding(top = 12.dp))
         ChannelStatus("遥控通道", snapshot.ib, clock)
-        MainTabRow(app = app, currentTab = mainScreen.tab)
         if (mainScreen.tab == Tab.MORE) {
             MorePageRow(app = app, currentPage = mainScreen.more)
         }
         if (isSettings) {
+            BackPositionSetting(order, onChange = { order = it })
             SettingsSection(
                 ip = settings.ip,
                 deviceName = settings.deviceName,
@@ -225,10 +250,6 @@ private fun ConnectedScreen(
                 )
             }
 
-            mainScreen.tab == Tab.REMOTE && mainScreen.more == null -> {
-                RemotePanels(snapshot = snapshot, app = app)
-            }
-
             else -> {}
         }
         Button(
@@ -249,40 +270,6 @@ private fun ConnectedScreen(
         ) {
             Text("断开当前设备")
         }
-    }
-}
-
-/** Main-tab entry row (spec §3.1): remote / cast / more, owned by the app navigation. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun MainTabRow(
-    app: TvLinkApp,
-    currentTab: Tab,
-) {
-    Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        NavTabButton(label = "遥控", target = Tab.REMOTE, current = currentTab, app = app, modifier = Modifier.weight(1f))
-        Spacer(modifier = Modifier.width(8.dp))
-        NavTabButton(label = "投屏", target = Tab.CAST, current = currentTab, app = app, modifier = Modifier.weight(1f))
-        Spacer(modifier = Modifier.width(8.dp))
-        NavTabButton(label = "更多", target = Tab.MORE, current = currentTab, app = app, modifier = Modifier.weight(1f))
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun NavTabButton(
-    label: String,
-    target: Tab,
-    current: Tab,
-    app: TvLinkApp,
-    modifier: Modifier = Modifier,
-) {
-    Button(
-        onClick = { app.openTab(target) },
-        enabled = target != current,
-        modifier = modifier,
-    ) {
-        Text(label)
     }
 }
 
@@ -338,18 +325,15 @@ private fun NavMoreButton(
     }
 }
 
-/** Remote tab panels plus the power confirmation; mode state is owned by the app. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming", "LongMethod") // Compose 约定可组合函数为 PascalCase
+@Suppress("FunctionNaming", "ktlint:standard:function-naming")
 @Composable
 private fun RemotePanels(
     snapshot: AppSnapshot,
     app: TvLinkApp,
 ) {
-    var isTextCommandShown by remember { mutableStateOf(false) }
-    RemoteModeSwitcher(mode = snapshot.remote.mode, app = app)
     when (snapshot.remote.mode) {
         RemoteMode.KEYPAD -> {
-            KeypadPanel(app)
+            Unit
         }
 
         RemoteMode.TOUCHPAD -> {
@@ -371,83 +355,6 @@ private fun RemotePanels(
                 modeEpoch = snapshot.remote.modeEpoch,
             )
         }
-    }
-    Button(
-        onClick = { isTextCommandShown = true },
-        modifier = Modifier.padding(top = 16.dp),
-    ) {
-        Text("文本指令")
-    }
-    if (isTextCommandShown) {
-        TextCommandDialog(
-            app = app,
-            onDismiss = { isTextCommandShown = false },
-        )
-    }
-    if (snapshot.remote.pendingPowerConfirmation) {
-        AlertDialog(
-            onDismissRequest = { app.dismissPower() },
-            title = { Text("电源") },
-            text = { Text("确定要关闭电源吗？") },
-            confirmButton = {
-                Button(onClick = { app.confirmPower() }) {
-                    Text("确认")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { app.dismissPower() }) {
-                    Text("取消")
-                }
-            },
-        )
-    }
-}
-
-/** Mode entry row: switching is owned by the app; joystick and wheel need the IB channel. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun RemoteModeSwitcher(
-    mode: RemoteMode,
-    app: TvLinkApp,
-) {
-    Row(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
-        ModeButton(label = "按键", target = RemoteMode.KEYPAD, current = mode, app = app, modifier = Modifier.weight(1f))
-        Spacer(modifier = Modifier.width(8.dp))
-        ModeButton(
-            label = "触控板",
-            target = RemoteMode.TOUCHPAD,
-            current = mode,
-            app = app,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        ModeButton(
-            label = "手柄",
-            target = RemoteMode.JOYSTICK,
-            current = mode,
-            app = app,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        ModeButton(label = "方向盘", target = RemoteMode.WHEEL, current = mode, app = app, modifier = Modifier.weight(1f))
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun ModeButton(
-    label: String,
-    target: RemoteMode,
-    current: RemoteMode,
-    app: TvLinkApp,
-    modifier: Modifier = Modifier,
-) {
-    Button(
-        onClick = { app.setRemoteMode(target) },
-        enabled = target != current,
-        modifier = modifier,
-    ) {
-        Text(label)
     }
 }
 
@@ -715,52 +622,6 @@ private fun clampToRadius(
     return Offset(offset.x * scale, offset.y * scale)
 }
 
-/** Keypad surface: press and release reach the app so it can own long-press repetition. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun KeypadPanel(app: TvLinkApp) {
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(label = "电源", key = RemoteKey.POWER, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "魔键", key = RemoteKey.MAGIC, app = app, modifier = Modifier.weight(1f))
-        }
-        KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.fillMaxWidth())
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(label = "◀", key = RemoteKey.LEFT, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "OK", key = RemoteKey.OK, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "▶", key = RemoteKey.RIGHT, app = app, modifier = Modifier.weight(1f))
-        }
-        KeyButton(label = "▼", key = RemoteKey.DOWN, app = app, modifier = Modifier.fillMaxWidth())
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(label = "返回", key = RemoteKey.BACK, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "主页", key = RemoteKey.HOME, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "菜单", key = RemoteKey.MENU, app = app, modifier = Modifier.weight(1f))
-        }
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(
-                label = "音量−",
-                key = RemoteKey.VOLUME_DOWN,
-                app = app,
-                modifier = Modifier.weight(0.36f),
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "静音", key = RemoteKey.MUTE, app = app, modifier = Modifier.weight(0.28f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(
-                label = "音量+",
-                key = RemoteKey.VOLUME_UP,
-                app = app,
-                modifier = Modifier.weight(0.36f),
-            )
-        }
-    }
-}
-
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
 private fun KeyButton(
@@ -799,7 +660,7 @@ private fun KeyButton(
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun TextCommandDialog(
+internal fun TextCommandDialog(
     app: TvLinkApp,
     onDismiss: () -> Unit,
 ) {
@@ -914,7 +775,7 @@ private fun SettingsSection(
 
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun ChannelStatus(
+internal fun ChannelStatus(
     label: String,
     view: ChannelView,
     clock: MonotonicClock,

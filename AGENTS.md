@@ -55,7 +55,7 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 ### 改界面
 
 - 按[导航与操作](docs/spec.md#1-导航与操作)保留三个主标签与「更多」子页，核对[返回规则](docs/spec.md#s16-关闭与返回)。
-- 青色种子色 `#0E7490`，跟随系统深浅色，遥控页恒深。使用系统字体，不做动态取色。
+- 跟随系统深浅色，遥控页恒深。使用系统字体，不做动态取色。青色 `#0E7490` 是早期原型沿用原版应用风格的临时选择，重设计时无需沿用。
 - 使用本地 Material Symbols Rounded 向量。旧版 [AppIcons](https://github.com/n0ull/YunOS_TVLink/blob/99e0984266999385dfc7adb228fbebbb94cc8a5d/clients/shared/src/jvmCommonMain/kotlin/app/tvlink/ui/icons/AppIcons.kt) 已随旧宿主移除，当前宿主没有该组件。
 - 不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`。
 
