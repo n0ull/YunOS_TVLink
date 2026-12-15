@@ -168,26 +168,25 @@ internal fun RemoteScreen(
     var panel by remember { mutableStateOf<Panel?>(null) }
     val mode = snapshot.remote.mode
     val backdrop = Brush.verticalGradient(listOf(Color(0xFF292A2F), Color(0xFF222328), RemoteColors.background))
-    BoxWithConstraints(Modifier.fillMaxSize().background(backdrop), contentAlignment = Alignment.TopCenter) {
-        val sharedDeck = mode != RemoteMode.JOYSTICK
-        val height = maxHeight.coerceAtLeast(404.dp)
-        val keys = remember(maxWidth, height) { KeypadLayout(maxWidth, height) }
-        val toolbar = sharedDeck && keys.hasArc
-        if (toolbar) Box(Modifier.matchParentSize().keypadArc(keys))
-        val layout = Modifier.widthIn(max = keys.panelWidth).fillMaxWidth().padding(horizontal = keys.sidePadding)
-        val compact = height < 432.dp
-        val content = if (sharedDeck) layout.verticalScroll(rememberScrollState()).height(height) else layout
-        Column(content) {
-            // 保持主按键在拇指附近，让上方几组控件分摊长屏多出的高度。
-            if (sharedDeck) Spacer(Modifier.weight(1f))
-            DeviceHeader(snapshot, compact, { panel = Panel.DEVICE }, { app.keyDown(RemoteKey.POWER) })
-            if (sharedDeck) Spacer(Modifier.weight(if (toolbar) 0.9f else 3f))
-            ModeActions(mode, compact, toolbarLift = keys.toolbarLift.takeIf { toolbar }) { panel = it }
-            if (sharedDeck) {
+    if (mode == RemoteMode.JOYSTICK) {
+        RemoteGamepad(snapshot, app, onDevice = { panel = Panel.DEVICE }, onMode = { panel = Panel.MODE })
+    } else {
+        BoxWithConstraints(Modifier.fillMaxSize().background(backdrop), contentAlignment = Alignment.TopCenter) {
+            val height = maxHeight.coerceAtLeast(404.dp)
+            val keys = remember(maxWidth, height) { KeypadLayout(maxWidth, height) }
+            val toolbar = keys.hasArc
+            if (toolbar) Box(Modifier.matchParentSize().keypadArc(keys))
+            val layout = Modifier.widthIn(max = keys.panelWidth).fillMaxWidth().padding(horizontal = keys.sidePadding)
+            val compact = height < 432.dp
+            val content = layout.verticalScroll(rememberScrollState()).height(height)
+            Column(content) {
+                // 保持主按键在拇指附近，让上方几组控件分摊长屏多出的高度。
+                Spacer(Modifier.weight(1f))
+                DeviceHeader(snapshot, compact, { panel = Panel.DEVICE }, { app.keyDown(RemoteKey.POWER) })
+                Spacer(Modifier.weight(if (toolbar) 0.9f else 3f))
+                ModeActions(mode, compact, toolbarLift = keys.toolbarLift.takeIf { toolbar }) { panel = it }
                 Spacer(Modifier.weight(if (toolbar) 5f else 4f))
                 RemoteDeck(snapshot, app, leftHand, order, onSwap, keys)
-            } else {
-                JoystickPanel(app = app, modeEpoch = snapshot.remote.modeEpoch)
             }
         }
     }
@@ -360,6 +359,10 @@ private fun RemoteSheet(
     show: (Panel?) -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = { show(null) }, containerColor = RemoteColors.surface) {
+        if (panel == Panel.MODE && snapshot.remote.mode == RemoteMode.JOYSTICK) {
+            GamepadMenu(app, show)
+            return@ModalBottomSheet
+        }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -412,5 +415,29 @@ private fun RemoteSheet(
             }
             TextButton(onClick = { show(null) }, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
         }
+    }
+}
+
+@Composable
+private fun GamepadMenu(
+    app: TvLinkApp,
+    show: (Panel?) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        for (mode in listOf(RemoteMode.KEYPAD, RemoteMode.TOUCHPAD)) {
+            TextButton(onClick = {
+                show(null)
+                app.setRemoteMode(mode)
+            }) { Text(mode.label) }
+        }
+        TextButton(onClick = { show(Panel.EXTRAS) }) { Text("扩展操作") }
+        TextButton(onClick = {
+            show(null)
+            app.keyDown(RemoteKey.POWER)
+        }) { Text("电源") }
+    }
+    MainTabRow(Tab.REMOTE) {
+        show(null)
+        app.openTab(it)
     }
 }

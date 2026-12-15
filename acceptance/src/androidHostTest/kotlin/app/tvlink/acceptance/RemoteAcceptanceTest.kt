@@ -247,6 +247,32 @@ class RemoteAcceptanceTest {
             }
         }
 
+    @Test
+    fun `S8 gamepad releases action and direction independently`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.JOYSTICK }
+
+                app.keyDown(RemoteKey.RIGHT)
+                app.keyDown(RemoteKey.A)
+                app.keyUp(RemoteKey.A)
+                awaitConditionWithoutAdvancingTime { host.received.filterIsInstance<TvMessage.Key>().size >= 3 }
+                app.keyUp(RemoteKey.RIGHT)
+                awaitConditionWithoutAdvancingTime { host.received.filterIsInstance<TvMessage.Key>().size >= 4 }
+                assertEquals(
+                    listOf(
+                        TvMessage.Key(Channel.IB, 106, true),
+                        TvMessage.Key(Channel.IB, 306, true),
+                        TvMessage.Key(Channel.IB, 306, false),
+                        TvMessage.Key(Channel.IB, 106, false),
+                    ),
+                    host.received.filterIsInstance<TvMessage.Key>(),
+                )
+            }
+        }
+
     /** S8 手柄：只松开左摇杆时右摇杆保持非中立。 */
     @Test
     fun `S8 a joystick release only clears the released stick`() =

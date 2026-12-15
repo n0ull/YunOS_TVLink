@@ -3,25 +3,16 @@ package app.tvlink.host
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,12 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
@@ -58,13 +44,11 @@ import app.tvlink.app.Channel
 import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ChannelView
-import app.tvlink.app.GamepadAxes
-import app.tvlink.app.MediaKind
 import app.tvlink.app.MonotonicClock
 import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
 import app.tvlink.app.PropertyView
-import app.tvlink.app.RemoteKey
+import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
 import app.tvlink.app.Severity
 import app.tvlink.app.Tab
@@ -107,11 +91,12 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
             isSystemInDarkTheme() -> darkColorScheme()
             else -> lightColorScheme()
         }
+    val gamepad = mainScreen?.tab == Tab.REMOTE && snapshot.remote.mode == RemoteMode.JOYSTICK
     MaterialTheme(colorScheme = colors) {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
-                if (mainScreen != null) MainTabRow(mainScreen.tab, app::openTab)
+                if (mainScreen != null && !gamepad) MainTabRow(mainScreen.tab, app::openTab)
             },
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
@@ -319,215 +304,6 @@ private fun NavMoreButton(
         modifier = modifier,
     ) {
         Text(label)
-    }
-}
-
-/**
- * Xbox-layout gamepad surface. Stick drags report normalized offsets clamped to the stick
- * radius; releasing one stick zeroes only that stick and sends a release frame, leaving
- * the other stick's value untouched.
- */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming", "LongMethod") // Compose 约定可组合函数为 PascalCase
-@Composable
-internal fun JoystickPanel(
-    app: TvLinkApp,
-    modeEpoch: Long,
-) {
-    var leftX by remember(modeEpoch) { mutableStateOf(0f) }
-    var leftY by remember(modeEpoch) { mutableStateOf(0f) }
-    var rightX by remember(modeEpoch) { mutableStateOf(0f) }
-    var rightY by remember(modeEpoch) { mutableStateOf(0f) }
-
-    fun emitAxes(release: Boolean) {
-        app.joystick(
-            GamepadAxes(leftX = leftX, leftY = leftY, rightX = rightX, rightY = rightY),
-            release = release,
-            modeEpoch = modeEpoch,
-        )
-    }
-
-    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(label = "SELECT", key = RemoteKey.SELECT, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "START", key = RemoteKey.START, app = app, modifier = Modifier.weight(1f))
-        }
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            KeyButton(label = "LB", key = RemoteKey.LB, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "LT", key = RemoteKey.LT, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "RB", key = RemoteKey.RB, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "RT", key = RemoteKey.RT, app = app, modifier = Modifier.weight(1f))
-        }
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-            StickArea(
-                label = "左摇杆",
-                modeEpoch = modeEpoch,
-                onValue = { x, y ->
-                    leftX = x
-                    leftY = y
-                    emitAxes(release = false)
-                },
-                onRelease = {
-                    leftX = 0f
-                    leftY = 0f
-                    emitAxes(release = true)
-                },
-            )
-            Spacer(modifier = Modifier.width(16.dp))
-            StickArea(
-                label = "右摇杆",
-                modeEpoch = modeEpoch,
-                onValue = { x, y ->
-                    rightX = x
-                    rightY = y
-                    emitAxes(release = false)
-                },
-                onRelease = {
-                    rightX = 0f
-                    rightY = 0f
-                    emitAxes(release = true)
-                },
-            )
-        }
-        // The gamepad cross rows below are gamepad keys, not the generic remote direction
-        // cluster: in joystick mode Remote routes them IB-only and never to an IDC click.
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-            KeyButton(label = "▲", key = RemoteKey.UP, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "▼", key = RemoteKey.DOWN, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "◀", key = RemoteKey.LEFT, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.width(12.dp))
-            KeyButton(label = "▶", key = RemoteKey.RIGHT, app = app, modifier = Modifier.weight(1f))
-        }
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            Spacer(modifier = Modifier.weight(1f))
-            KeyButton(label = "Y", key = RemoteKey.Y, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.weight(2f))
-        }
-        Row(modifier = Modifier.fillMaxWidth()) {
-            KeyButton(label = "X", key = RemoteKey.X, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.weight(1f))
-            KeyButton(label = "B", key = RemoteKey.B, app = app, modifier = Modifier.weight(1f))
-        }
-        Row(modifier = Modifier.fillMaxWidth()) {
-            Spacer(modifier = Modifier.weight(1f))
-            KeyButton(label = "A", key = RemoteKey.A, app = app, modifier = Modifier.weight(1f))
-            Spacer(modifier = Modifier.weight(2f))
-        }
-    }
-}
-
-/** One draggable stick: accumulated drag clamped to its radius, reported normalized -1..1. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun StickArea(
-    label: String,
-    modeEpoch: Long,
-    onValue: (x: Float, y: Float) -> Unit,
-    onRelease: () -> Unit,
-) {
-    // A new generation resets the stick: the drag in flight is cancelled and its release
-    // is never sent under the old epoch.
-    var offset by remember(label, modeEpoch) { mutableStateOf(Offset.Zero) }
-    val currentOffset by rememberUpdatedState(offset)
-    BoxWithConstraints(modifier = Modifier.size(150.dp)) {
-        val radiusPx = with(LocalDensity.current) { maxWidth.toPx() } / 2f
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
-                    .pointerInput(label, radiusPx, modeEpoch) {
-                        // Lock this gesture's release action and epoch at drag
-                        // start: cancelling after a recomposition under a new
-                        // epoch must release the gesture that actually started,
-                        // never the newest composition's callback via updated state.
-                        var gestureOnValue = onValue
-                        var gestureOnRelease = onRelease
-                        detectDragGestures(
-                            onDragStart = {
-                                gestureOnValue = onValue
-                                gestureOnRelease = onRelease
-                            },
-                            onDragEnd = {
-                                offset = Offset.Zero
-                                gestureOnRelease()
-                            },
-                            onDragCancel = {
-                                offset = Offset.Zero
-                                gestureOnRelease()
-                            },
-                        ) { change, dragAmount ->
-                            change.consume()
-                            val candidate = currentOffset + dragAmount
-                            val clamped = clampToRadius(candidate, radiusPx)
-                            offset = clamped
-                            gestureOnValue(
-                                (clamped.x / radiusPx).coerceIn(-1f, 1f),
-                                (clamped.y / radiusPx).coerceIn(-1f, 1f),
-                            )
-                        }
-                    },
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                modifier =
-                    Modifier
-                        .offset { IntOffset(offset.x.toInt(), offset.y.toInt()) }
-                        .size(56.dp)
-                        .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(label)
-            }
-        }
-    }
-}
-
-private fun clampToRadius(
-    offset: Offset,
-    radiusPx: Float,
-): Offset {
-    if (radiusPx <= 0f) return Offset.Zero
-    val length = kotlin.math.sqrt(offset.x * offset.x + offset.y * offset.y)
-    if (length <= radiusPx) return offset
-    val scale = radiusPx / length
-    return Offset(offset.x * scale, offset.y * scale)
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun KeyButton(
-    label: String,
-    key: RemoteKey,
-    app: TvLinkApp,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier =
-            modifier
-                .padding(vertical = 4.dp)
-                .height(52.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp))
-                .pointerInput(key, app) {
-                    detectTapGestures(
-                        onPress = {
-                            app.keyDown(key)
-                            try {
-                                awaitRelease()
-                            } finally {
-                                app.keyUp(key)
-                            }
-                        },
-                    )
-                },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text = label)
     }
 }
 

@@ -430,6 +430,140 @@ class RcControllerTest {
             assertTrue(fixture.notices.contains("未连接电视，按键未发送"))
         }
 
+    private fun TestScope.gamepad(): Fixture {
+        val fixture = Fixture(this)
+        fixture.connected()
+        fixture.turn { fixture.controller.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
+        fixture.writer.handles
+            .single()
+            .completeWritten(atMillis = 0)
+        runCurrent()
+        return fixture
+    }
+
+    @Test
+    fun gamepadHoldsDirectionsAndButtonsWithoutRepeatingOrCancellingEachOther() =
+        runTest {
+            val fixture = gamepad()
+            val rc = fixture.controller
+            val writer = fixture.writer
+            fixture.turn {
+                rc.keyDown(RemoteKey.RIGHT, SELECTION_ID)
+                rc.keyDown(RemoteKey.A, SELECTION_ID)
+                rc.keyDown(RemoteKey.A, SELECTION_ID)
+                rc.keyDown(RemoteKey.LB, SELECTION_ID)
+                rc.keyUp(RemoteKey.A)
+            }
+            writer.handles[2].completeWritten(0)
+            writer.handles[3].outcome.complete(IbWriteResult.NotWritten("Revoked", IbWriteResult.NoWrite.UNUSABLE))
+            writer.handles[1].completeWritten(0)
+            advanceTimeBy(900)
+            fixture.turn {
+                rc.keyUp(RemoteKey.LB)
+                rc.keyUp(RemoteKey.RIGHT)
+                rc.keyUp(RemoteKey.A)
+            }
+            assertEquals(
+                listOf("[1]", "[1,106,0,0,1]", "[1,306,0,0,1]", "[1,308,0,0,1]", "[1,306,0,0,0]", "[1,106,0,0,0]"),
+                writer.bodies(),
+            )
+        }
+
+    @Test
+    fun gamepadRapidRepressKeepsBothEdgesAndPauseReleasesOnce() =
+        runTest {
+            val fixture = gamepad()
+            val rc = fixture.controller
+            val writer = fixture.writer
+            fixture.turn {
+                rc.keyDown(RemoteKey.A, SELECTION_ID)
+                rc.keyUp(RemoteKey.A)
+                rc.keyDown(RemoteKey.A, SELECTION_ID)
+                rc.keyDown(RemoteKey.LT, SELECTION_ID)
+            }
+            writer.handles[1].completeWritten(0)
+            writer.handles[2].completeWritten(0)
+            runCurrent()
+            fixture.turn { rc.pauseInputs() }
+            writer.handles[3].completeWritten(0)
+            runCurrent()
+            fixture.turn { rc.keyUp(RemoteKey.LT) }
+            assertEquals(
+                listOf(
+                    "[1]",
+                    "[1,306,0,0,1]",
+                    "[1,306,0,0,0]",
+                    "[1,306,0,0,1]",
+                    "[1,310,0,0,1]",
+                    "[1,306,0,0,0]",
+                    "[1,310,0,0,0]",
+                ),
+                writer.bodies(),
+            )
+        }
+
+    @Test
+    fun gamepadModeChangeWaitsForDownAndReleasesBeforeChangeType() =
+        runTest {
+            val fixture = gamepad()
+            val rc = fixture.controller
+            val writer = fixture.writer
+            fixture.turn {
+                rc.keyDown(RemoteKey.LEFT, SELECTION_ID)
+                rc.keyDown(RemoteKey.START, SELECTION_ID)
+                rc.setMode(RemoteMode.KEYPAD, SELECTION_ID)
+                rc.keyUp(RemoteKey.LEFT)
+                rc.keyDown(RemoteKey.A, SELECTION_ID)
+            }
+            writer.handles[2].completeWritten(0)
+            runCurrent()
+            assertEquals(3, writer.batches.size)
+            writer.handles[1].completeWritten(0)
+            runCurrent()
+            assertEquals(listOf("[1,105,0,0,0]", "[1,312,0,0,0]", "[32]"), writer.batches.last().map { it.body })
+            writer.handles.last().completeWritten(0)
+            runCurrent()
+            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
+        }
+
+    @Test
+    fun gamepadRetriesBusyReleaseWhenAnotherKeySettles() =
+        runTest {
+            val fixture = gamepad()
+            val rc = fixture.controller
+            val writer = fixture.writer
+            fixture.turn {
+                rc.keyDown(RemoteKey.A, SELECTION_ID)
+                rc.keyDown(RemoteKey.B, SELECTION_ID)
+            }
+            writer.handles[1].completeWritten(0)
+            runCurrent()
+            writer.busyNext = true
+            fixture.turn { rc.keyUp(RemoteKey.A) }
+            assertEquals(3, writer.batches.size)
+            writer.handles[2].completeWritten(0)
+            runCurrent()
+            assertEquals("[1,306,0,0,0]", writer.bodies().last())
+            fixture.turn { rc.keyUp(RemoteKey.B) }
+            assertEquals("[1,305,0,0,0]", writer.bodies().last())
+        }
+
+    @Test
+    fun gamepadSessionReplacementDiscardsOldPressesAndGatesButtons() =
+        runTest {
+            val fixture = gamepad()
+            val rc = fixture.controller
+            val writer = fixture.writer
+            fixture.turn { rc.keyDown(RemoteKey.A, SELECTION_ID) }
+            fixture.connected(sessionId = SESSION_ID + 1)
+            fixture.turn { rc.keyDown(RemoteKey.A, SELECTION_ID) }
+            writer.handles[1].completeWritten(0)
+            writer.handles[2].completeWritten(0)
+            runCurrent()
+            fixture.turn { rc.keyUp(RemoteKey.A) }
+            assertEquals(listOf("[1]", "[1,306,0,0,1]", "[1]"), writer.bodies())
+        }
+
     @Test
     fun joystickRequiresIbButTouchpadSwitchesLocally() =
         runTest {
