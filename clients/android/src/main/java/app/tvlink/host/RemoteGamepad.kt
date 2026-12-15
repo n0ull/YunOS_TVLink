@@ -45,7 +45,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
@@ -139,26 +138,7 @@ private fun GamepadHeader(
         }
         Box(Modifier.width(1.dp).height(14.dp).background(Color(0x33FFFFFF)))
         Row(Modifier.clickable(onClick = onMode).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Canvas(Modifier.size(19.dp)) {
-                val outline =
-                    Path().apply {
-                        moveTo(1f, 15f)
-                        quadraticTo(3f, 3f, 7f, 4f)
-                        lineTo(13f, 4f)
-                        quadraticTo(17f, 3f, 19f, 15f)
-                        quadraticTo(19f, 20f, 14f, 14f)
-                        lineTo(6f, 14f)
-                        quadraticTo(1f, 20f, 1f, 15f)
-                        close()
-                    }
-                val ink = RemoteColors.primary
-                val scale = size.width / 20
-                scale(scale, pivot = Offset.Zero) { drawPath(outline, ink, style = Stroke(1.6f)) }
-                drawLine(ink, Offset(4f, 9f) * scale, Offset(9f, 9f) * scale, scale * 1.5f)
-                drawLine(ink, Offset(6.5f, 6.5f) * scale, Offset(6.5f, 11.5f) * scale, scale * 1.5f)
-                drawCircle(ink, scale, Offset(13f, 10f) * scale)
-                drawCircle(ink, scale, Offset(15f, 8f) * scale)
-            }
+            Icon(RemoteIcons.SportsEsports, null, Modifier.size(20.dp), tint = RemoteColors.primary)
             Spacer(Modifier.width(5.dp))
             Text("手柄", fontSize = font)
             Icon(RemoteIcons.KeyboardArrowRight, null, Modifier.size(16.dp).rotate(90f))

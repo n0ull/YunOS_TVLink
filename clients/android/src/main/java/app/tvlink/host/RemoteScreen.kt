@@ -3,22 +3,30 @@
 package app.tvlink.host
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -30,12 +38,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -156,6 +166,14 @@ private val RemoteMode.label: String
             RemoteMode.JOYSTICK -> "手柄"
         }
 
+private val RemoteMode.icon: ImageVector
+    get() =
+        when (this) {
+            RemoteMode.KEYPAD -> RemoteIcons.TvRemote
+            RemoteMode.TOUCHPAD -> RemoteIcons.TouchpadMouse
+            RemoteMode.JOYSTICK -> RemoteIcons.SportsEsports
+        }
+
 @Composable
 internal fun RemoteScreen(
     snapshot: AppSnapshot,
@@ -190,10 +208,12 @@ internal fun RemoteScreen(
             }
         }
     }
-    when (val current = panel) {
+    when (panel) {
         null -> Unit
         Panel.TEXT -> TextCommandDialog(app) { panel = null }
-        else -> RemoteSheet(current, snapshot, app, clock) { panel = it }
+        Panel.DEVICE -> DeviceSheet(snapshot, app, clock) { panel = null }
+        Panel.MODE -> ModeSheet(mode, app) { panel = null }
+        Panel.EXTRAS -> ExtrasSheet(app, onClose = { panel = null }, onText = { panel = Panel.TEXT })
     }
     if (snapshot.remote.pendingPowerConfirmation) {
         PowerConfirmDialog(app)
@@ -314,7 +334,7 @@ private fun ModeActions(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val action = Modifier.weight(1f).height(48.dp)
-        ModeAction(mode.label, RemoteIcons.TvRemote, action, toolbar, dropdown = toolbar) { show(Panel.MODE) }
+        ModeAction(mode.label, mode.icon, action, toolbar, dropdown = toolbar) { show(Panel.MODE) }
         if (toolbar) Box(Modifier.width(1.dp).height(20.dp).background(Color(0x1CFFFFFF)))
         ModeAction("扩展操作", RemoteIcons.GridView, action, toolbar) { show(Panel.EXTRAS) }
     }
@@ -351,93 +371,141 @@ private fun ModeAction(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RemoteSheet(
-    panel: Panel,
+private fun DeviceSheet(
     snapshot: AppSnapshot,
     app: TvLinkApp,
     clock: MonotonicClock,
-    show: (Panel?) -> Unit,
+    onClose: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = { show(null) }, containerColor = RemoteColors.surface) {
-        if (panel == Panel.MODE && snapshot.remote.mode == RemoteMode.JOYSTICK) {
-            GamepadMenu(app, show)
-            return@ModalBottomSheet
-        }
+    ModalBottomSheet(onDismissRequest = onClose, containerColor = RemoteColors.surface) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .verticalScroll(
-                    rememberScrollState(),
-                ).padding(start = 24.dp, end = 24.dp, bottom = 20.dp),
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .verticalScroll(rememberScrollState())
+                .padding(start = 24.dp, end = 24.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            when (panel) {
-                Panel.DEVICE -> {
-                    Text(
-                        snapshot.settings.deviceName.ifBlank { snapshot.settings.ip },
-                        style = MaterialTheme.typography.titleLarge,
-                    )
-                    ChannelStatus("电视控制通道", snapshot.idc, clock)
-                    ChannelStatus("遥控通道", snapshot.ib, clock)
-                    TextButton(onClick = { app.disconnect() }) { Text("断开当前设备") }
-                }
-
-                Panel.MODE -> {
-                    Text("遥控模式", style = MaterialTheme.typography.titleLarge)
-                    for (mode in RemoteMode.entries) {
-                        TextButton(
-                            onClick = {
-                                show(null)
-                                app.setRemoteMode(mode)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = snapshot.remote.mode != mode,
-                        ) { Text(mode.label) }
-                    }
-                }
-
-                Panel.EXTRAS -> {
-                    Text("扩展操作", style = MaterialTheme.typography.titleLarge)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        val action = Modifier.weight(1f).height(48.dp)
-                        ModeAction("魔键", RemoteIcons.Tv, action) {
-                            show(null)
-                            app.keyDown(RemoteKey.MAGIC)
-                            app.keyUp(RemoteKey.MAGIC)
-                        }
-                        ModeAction("文本指令", RemoteIcons.Keyboard, action) { show(Panel.TEXT) }
-                    }
-                }
-
-                Panel.TEXT -> {
-                    return@ModalBottomSheet
-                }
-            }
-            TextButton(onClick = { show(null) }, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
+            Text(
+                snapshot.settings.deviceName.ifBlank { snapshot.settings.ip },
+                style = MaterialTheme.typography.titleLarge,
+            )
+            ChannelStatus("电视控制通道", snapshot.idc, clock)
+            ChannelStatus("遥控通道", snapshot.ib, clock)
+            TextButton(onClick = { app.disconnect() }) { Text("断开当前设备") }
+            TextButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
         }
     }
 }
 
 @Composable
-private fun GamepadMenu(
+private fun ModeSheet(
+    current: RemoteMode,
     app: TvLinkApp,
-    show: (Panel?) -> Unit,
+    onClose: () -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        for (mode in listOf(RemoteMode.KEYPAD, RemoteMode.TOUCHPAD)) {
-            TextButton(onClick = {
-                show(null)
-                app.setRemoteMode(mode)
-            }) { Text(mode.label) }
+    val gamepad = current == RemoteMode.JOYSTICK
+    val modes = if (gamepad) listOf(RemoteMode.KEYPAD, RemoteMode.TOUCHPAD) else RemoteMode.entries
+    MenuSheet("遥控模式", onClose, Modifier.selectableGroup()) {
+        for (mode in modes) {
+            MenuKey(mode.label, mode.icon, selected = mode == current) {
+                onClose()
+                if (mode != current) app.setRemoteMode(mode)
+            }
         }
-        TextButton(onClick = { show(Panel.EXTRAS) }) { Text("扩展操作") }
-        TextButton(onClick = {
-            show(null)
-            app.keyDown(RemoteKey.POWER)
-        }) { Text("电源") }
     }
-    MainTabRow(Tab.REMOTE) {
-        show(null)
-        app.openTab(it)
+}
+
+@Composable
+private fun ExtrasSheet(
+    app: TvLinkApp,
+    onClose: () -> Unit,
+    onText: () -> Unit,
+) {
+    MenuSheet("扩展操作", onClose) {
+        MenuKey("魔键", RemoteIcons.AutoFixHigh) {
+            onClose()
+            app.keyDown(RemoteKey.MAGIC)
+            app.keyUp(RemoteKey.MAGIC)
+        }
+        MenuKey("文本指令", RemoteIcons.Keyboard, onClick = onText)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MenuSheet(
+    title: String,
+    onClose: () -> Unit,
+    rowModifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = RemoteColors.surface,
+        dragHandle = {
+            Box(
+                Modifier
+                    .padding(top = 11.dp, bottom = 6.dp)
+                    .size(32.dp, 4.dp)
+                    .background(Color(0xFF66676F), CircleShape),
+            )
+        },
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                IconButton(onClick = onClose, modifier = Modifier.offset(x = 10.dp)) {
+                    Icon(RemoteIcons.Close, "关闭", Modifier.size(20.dp), tint = RemoteColors.onSurfaceVariant)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(rowModifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
+        }
+    }
+}
+
+@Composable
+private fun RowScope.MenuKey(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(22.dp)
+    val active = selected == true
+    val ink = if (active) RemoteColors.primary else RemoteColors.onSurface
+    val face =
+        if (active) {
+            val inset = Brush.verticalGradient(listOf(Color(0xFF1B1918), Color(0xFF302B28)))
+            Modifier.clip(shape).background(inset).border(1.dp, ink.copy(alpha = 0.45f), shape)
+        } else {
+            Modifier.keyCap(shape)
+        }
+    val action =
+        if (selected == null) {
+            face.clickable(role = Role.Button, onClick = onClick)
+        } else {
+            face.selectable(selected, role = Role.RadioButton, onClick = onClick)
+        }
+    Box(Modifier.weight(1f).heightIn(min = 96.dp).then(action), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.padding(vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            Icon(icon, null, Modifier.size(27.dp), tint = ink)
+            Text(label, color = ink, fontSize = 15.sp, lineHeight = 20.sp)
+        }
+        if (active) {
+            Icon(RemoteIcons.Check, null, Modifier.align(Alignment.TopEnd).padding(9.dp).size(16.dp), tint = ink)
+        }
     }
 }
