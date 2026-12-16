@@ -95,7 +95,20 @@ internal class CastFeature(
     private var viewPositionMs = 0L
     private var lastActualPositionMs = 0L
     private var durationMs = 0L
-    private var volume = 0
+
+    private class VolumeRequest(
+        val target: Int,
+    ) {
+        @Volatile
+        var started = false
+        var hasReport = false
+    }
+
+    @Volatile
+    private var pendingVolume: VolumeRequest? = null
+    private var volumeDeadline: Job? = null
+    private var reportedVolume: Int? = null
+    private var volumeHint: String? = null
     private var rate = 1
     private var pendingSeekTarget: Long? = null
 
@@ -131,7 +144,7 @@ internal class CastFeature(
         retireActiveMedia()
         mediaServer.stop()
         serverInfo = null
-        volume = 0
+        reportedVolume = null
         resetPlaybackState()
         publish()
         if (route != null) {
@@ -261,7 +274,7 @@ internal class CastFeature(
     ) {
         control.requireTurn()
         if (isClosed) return
-        if (value !in 0..MAX_VOLUME) {
+        if (value !in 0..MAX_CAST_VOLUME) {
             notify(INVALID_VOLUME_TEXT)
             return
         }
@@ -270,7 +283,62 @@ internal class CastFeature(
             return
         }
         val gen = liveGeneration
-        launchControl(gen, { it.setVolume(value) }) { volume = value }
+        val request = VolumeRequest(value)
+        clearVolumeRequest()
+        pendingVolume = request
+        publish()
+        volumeDeadline =
+            scope.launch {
+                clock.sleep(VOLUME_HINT_DELAY_MS)
+                control.turn {
+                    if (pendingVolume === request) {
+                        volumeHint = "等待电视确认音量…"
+                        publish()
+                    }
+                }
+                clock.sleep(VOLUME_CONFIRM_WINDOW_MS - VOLUME_HINT_DELAY_MS)
+                control.turn {
+                    if (pendingVolume !== request) return@turn
+                    pendingVolume = null
+                    volumeHint =
+                        when {
+                            request.hasReport -> "电视回报的音量为 $reportedVolume"
+                            reportedVolume != null -> "音量未确认，上次回报为 $reportedVolume"
+                            else -> "音量未确认"
+                        }
+                    publish()
+                }
+            }
+        // A successful POST confirms receipt, not the volume. Only events and playback-info confirm it.
+        launchControl(
+            generation = gen,
+            send = { channel ->
+                channel.setVolume(value) {
+                    request.started = pendingVolume === request
+                    request.started
+                }
+            },
+            isCurrent = { pendingVolume === request },
+            onFailure = { clearVolumeRequest() },
+        )
+    }
+
+    private fun clearVolumeRequest() {
+        volumeDeadline?.cancel()
+        volumeDeadline = null
+        pendingVolume = null
+        volumeHint = null
+    }
+
+    private fun receiveVolume(value: Int) {
+        if (value !in 0..MAX_CAST_VOLUME) return
+        reportedVolume = value
+        val current = pendingVolume
+        if (current == null || (current.started && current.target == value)) {
+            clearVolumeRequest()
+        } else {
+            current.hasReport = true
+        }
     }
 
     fun close() {
@@ -604,19 +672,23 @@ internal class CastFeature(
     private fun launchControl(
         generation: Int,
         send: (CastController) -> CastController.Reply,
+        isCurrent: () -> Boolean = { true },
         onFailure: (() -> Unit)? = null,
         onSuccess: (CastController) -> Unit = {},
     ) {
         val route = controlRoute() ?: return
         scope.launch {
             controlMutex.withLock {
-                if (!isGenerationLive(generation)) return@withLock
+                if (!isGenerationLive(generation) || !isCurrent()) return@withLock
                 var channel = acquireControlChannel(route, generation)
                 if (channel == null) {
-                    reportControlFailure(onFailure)
+                    control.turn {
+                        if (isGenerationLive(generation) && isCurrent()) reportControlFailure(onFailure)
+                    }
                     return@withLock
                 }
                 var reply = runCatching { send(channel) }.getOrDefault(CastController.Reply.UNCERTAIN)
+                if (!isCurrent() && reply == CastController.Reply.NOT_SENT) return@withLock
                 if (reply == CastController.Reply.NOT_SENT && canHeal && isGenerationLive(generation)) {
                     canHeal = false
                     val rebuilt = buildChannel(route, generation)
@@ -629,12 +701,12 @@ internal class CastFeature(
                 val settledChannel = channel
                 val settledReply = reply
                 control.turn {
-                    if (!isGenerationLive(generation)) return@turn
+                    if (!isGenerationLive(generation) || !isCurrent()) return@turn
                     if (settledReply == CastController.Reply.ACCEPTED && controller === settledChannel) {
                         onSuccess(settledChannel)
                     } else {
-                        onFailure?.invoke()
-                        notify(CONTROL_UNCONFIRMED_TEXT)
+                        reportControlFailure(onFailure)
+                        return@turn
                     }
                     publish()
                 }
@@ -653,13 +725,10 @@ internal class CastFeature(
     }
 
     private fun reportControlFailure(onFailure: (() -> Unit)?) {
-        control.turn {
-            if (!isClosed) {
-                onFailure?.invoke()
-                notify(CONTROL_UNCONFIRMED_TEXT)
-                publish()
-            }
-        }
+        control.requireTurn()
+        onFailure?.invoke()
+        notify(CONTROL_UNCONFIRMED_TEXT)
+        publish()
     }
 
     private fun startPolling(channel: CastController) {
@@ -680,7 +749,7 @@ internal class CastFeature(
                                     info.state,
                                     info.duration,
                                     info.position,
-                                    if (info.volume != 0) info.volume else -1,
+                                    info.volume,
                                     info.rate,
                                 )
                                 info.state in STOP_POLLING_STATES
@@ -702,7 +771,7 @@ internal class CastFeature(
         control.requireTurn()
         if (state.isNotBlank()) playState = state
         if (duration > 0) durationMs = duration
-        if (eventVolume >= 0) volume = eventVolume
+        receiveVolume(eventVolume)
         if (eventRate > 0) rate = eventRate
         lastActualPositionMs = position
         val target = pendingSeekTarget
@@ -783,6 +852,7 @@ internal class CastFeature(
     // ------------------------------------------------------------------ helpers
 
     private fun retireActiveMedia() {
+        clearVolumeRequest()
         val current = activeMedia ?: return
         activeMedia = null
         retireMedia(current)
@@ -875,7 +945,9 @@ internal class CastFeature(
                 playState = playState,
                 positionMs = viewPositionMs,
                 durationMs = durationMs,
-                volume = volume,
+                volume = pendingVolume?.target ?: reportedVolume,
+                volumePending = pendingVolume != null,
+                volumeHint = volumeHint,
                 rate = rate,
                 mediaServerUrl = mediaServer.baseUrl.ifEmpty { null },
                 serverInfo = serverInfo,
@@ -891,7 +963,8 @@ internal class CastFeature(
         const val POLL_INTERVAL_MS = 1_000L
         const val SEEK_CONFIRM_WINDOW_MS = 2_500L
         const val SEEK_CONFIRM_TOLERANCE_MS = 3_000L
-        const val MAX_VOLUME = 30
+        const val VOLUME_HINT_DELAY_MS = 950L
+        const val VOLUME_CONFIRM_WINDOW_MS = 2_800L
         val VALID_RATES = setOf(1, 2, 3)
         val STOP_POLLING_STATES = setOf("completed", "stopped", "error")
         const val PLAYING_STATE = "playing"
@@ -915,6 +988,6 @@ internal class CastFeature(
         const val CONTROL_UNCONFIRMED_TEXT = "投屏控制结果未确认"
         const val STOP_UNCONFIRMED_TEXT = "本地供片已结束，电视停止结果未确认"
         const val INVALID_RATE_TEXT = "倍速只能是 1、2 或 3"
-        const val INVALID_VOLUME_TEXT = "音量须在 0 到 30 之间"
+        const val INVALID_VOLUME_TEXT = "音量须在 0 到 100 之间"
     }
 }

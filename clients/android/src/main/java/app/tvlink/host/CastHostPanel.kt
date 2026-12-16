@@ -22,13 +22,14 @@ import androidx.compose.ui.unit.dp
 import app.tvlink.app.CastAction
 import app.tvlink.app.CastServerInfo
 import app.tvlink.app.CastView
+import app.tvlink.app.MAX_CAST_VOLUME
 import app.tvlink.app.MediaKind
 import app.tvlink.app.TvLinkApp
 import java.util.Locale
 
 /**
  * Cast tab: SAF picking (image/video/audio), file preparation with cancel,
- * playback controls (play/pause/stop, seek slider, integer rates 1/2/3, volume 0..30),
+ * playback controls (play/pause/stop, seek slider, integer rates 1/2/3, volume 0..100),
  * the serving media URL, and the TV cast server description. All mutations go through
  * [TvLinkApp]; the SAF launcher itself lives at the [TvLinkHost] root so leaving this
  * tab while the system picker is open cannot lose the result callback.
@@ -73,7 +74,7 @@ fun CastHostPanel(
         CastTransportRow(onAction = app::cast, enabled = controlsEnabled)
         CastSeekControl(cast = cast, onSeek = app::seekTo, enabled = controlsEnabled)
         CastRateRow(currentRate = cast.rate, onRate = app::setRate, enabled = controlsEnabled)
-        CastVolumeControl(currentVolume = cast.volume, onVolume = app::setVolume, enabled = controlsEnabled)
+        CastVolumeControl(currentVolume = cast.volume ?: 0, onVolume = app::setVolume, enabled = controlsEnabled)
         Spacer(modifier = Modifier.height(4.dp))
         CastServerInfoLines(serverInfo = cast.serverInfo)
     }
@@ -212,7 +213,7 @@ private fun CastVolumeControl(
             dragValue?.let { onVolume(it.toInt()) }
             dragValue = null
         },
-        valueRange = 0f..30f,
+        valueRange = 0f..MAX_CAST_VOLUME.toFloat(),
         modifier = Modifier.fillMaxWidth(),
     )
 }

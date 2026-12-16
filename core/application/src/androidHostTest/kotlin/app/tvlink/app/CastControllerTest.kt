@@ -54,7 +54,10 @@ internal class ScriptedCastServer : AutoCloseable {
     var playbackDurationMs: Long = 120_000
 
     @Volatile
-    var playbackVolume: Int = 10
+    var playbackVolume: Int? = 10
+
+    @Volatile
+    var followVolumeWrites = true
 
     @Volatile
     var playbackRate: Int = 1
@@ -246,7 +249,7 @@ internal class ScriptedCastServer : AutoCloseable {
                 recorded.target
                     .substringAfter("value=", "")
                     .toIntOrNull()
-                    ?.let { playbackVolume = it }
+                    ?.let { if (followVolumeWrites) playbackVolume = it }
                 200 to "{}"
             }
 

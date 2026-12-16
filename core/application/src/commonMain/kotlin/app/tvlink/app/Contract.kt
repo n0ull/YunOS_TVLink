@@ -419,6 +419,8 @@ data class CastServerInfo(
     val displayName: String = "",
 )
 
+const val MAX_CAST_VOLUME = 100
+
 data class CastView(
     val kind: MediaKind? = null,
     val mediaUnconfirmed: Boolean = false,
@@ -428,7 +430,9 @@ data class CastView(
     val playState: String? = null,
     val positionMs: Long = 0,
     val durationMs: Long = 0,
-    val volume: Int = 0,
+    val volume: Int? = null,
+    val volumePending: Boolean = false,
+    val volumeHint: String? = null,
     val rate: Int = 1,
     val mediaServerUrl: String? = null,
     /** Cast server description, kept in sync for the settings/about page. */

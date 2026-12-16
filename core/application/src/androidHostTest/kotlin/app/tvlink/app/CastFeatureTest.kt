@@ -247,6 +247,77 @@ class CastFeatureTest {
         assertTrue(notices.none { it.contains("停止结果未确认") }, notices.toString())
     }
 
+    @Test
+    fun oldVolumeReportsCannotOverwriteTheLatestTargetAndZeroIsValid() {
+        val scripted = ScriptedCastServer().apply { followVolumeWrites = false }
+        val cast = startVolumeTest(scripted)
+        control.turn { cast.setVolume(70, 1) }
+        awaitCondition { scripted.requests.any { it.target == "/volume?value=70" } }
+        control.turn { cast.setVolume(100, 1) }
+        assertEquals(100, cast.view.volume)
+        awaitCondition { scripted.requests.any { it.target == "/volume?value=100" } }
+        scripted.playbackVolume = 70
+        scripted.playbackPositionMs = 1_234
+        awaitCondition { cast.view.positionMs == 1_234L }
+        assertTrue(cast.view.volumePending)
+        assertEquals(100, cast.view.volume)
+        scripted.playbackVolume = 100
+        awaitCondition { !cast.view.volumePending }
+        assertEquals(100, cast.view.volume)
+        assertEquals(null, cast.view.volumeHint)
+
+        scripted.followVolumeWrites = true
+        control.turn { cast.setVolume(0, 1) }
+        awaitCondition { !cast.view.volumePending && cast.view.volume == 0 }
+        assertEquals(null, cast.view.volumeHint)
+        control.turn { cast.setVolume(101, 1) }
+        assertEquals(0, cast.view.volume)
+        assertFalse(cast.view.volumePending)
+        assertTrue(notices.any { "0 到 100" in it })
+    }
+
+    @Test
+    fun unconfirmedVolumeFallsBackToLatestValidReport() {
+        val scripted = ScriptedCastServer().apply { followVolumeWrites = false }
+        val cast = startVolumeTest(scripted)
+        control.turn { cast.setVolume(55, 1) }
+        scripted.playbackVolume = 48
+        awaitCondition { !cast.view.volumePending }
+        assertEquals(48, cast.view.volume)
+        assertTrue(
+            cast.view.volumeHint
+                .orEmpty()
+                .contains("48"),
+        )
+    }
+
+    @Test
+    fun absentVolumeDoesNotReadAsZeroOrConfirmTheCommand() {
+        val scripted = ScriptedCastServer().apply { followVolumeWrites = false }
+        val cast = startVolumeTest(scripted)
+        scripted.playbackVolume = null
+        scripted.playbackPositionMs = 234
+        awaitCondition { cast.view.positionMs == 234L }
+        assertEquals(10, cast.view.volume)
+        control.turn { cast.setVolume(0, 1) }
+        awaitCondition { !cast.view.volumePending }
+        assertEquals(10, cast.view.volume)
+        assertTrue(
+            cast.view.volumeHint
+                .orEmpty()
+                .contains("未确认"),
+        )
+    }
+
+    private fun startVolumeTest(scripted: ScriptedCastServer): CastFeature {
+        val picker = FakePicker()
+        picker.next = BytesMediaSource("clip.mp4", "video/mp4", byteArrayOf(1))
+        val cast = newFeature(scripted, picker)
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { cast.view.volume == 10 }
+        return cast
+    }
+
     /** B2: a selection change mid-seek must clear the optimistic target for the new medium. */
     @Test
     fun aSelectionChangeClearsThePendingSeekSoNewMediaUpdatesImmediately() {
@@ -266,7 +337,8 @@ class CastFeatureTest {
 
         scripted.playbackPositionMs = 77_000
         selectRoute(cast, selectionId = 2, idcSessionId = 2, targetIp = "127.0.0.2")
-        assertEquals(0, cast.view.volume)
+        assertEquals(null, cast.view.volume)
+        assertFalse(cast.view.volumePending)
 
         picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
         control.turn { cast.pickMedia(MediaKind.VIDEO, 2) }
