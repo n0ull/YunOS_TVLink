@@ -65,12 +65,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.tvlink.app.AppSnapshot
-import app.tvlink.app.ChannelPhase
 import app.tvlink.app.MonotonicClock
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
+
+internal val RemoteBackdrop = Brush.verticalGradient(listOf(Color(0xFF292A2F), Color(0xFF222328), Color(0xFF191A1E)))
 
 internal val RemoteColors =
     darkColorScheme(
@@ -82,6 +83,8 @@ internal val RemoteColors =
         onSurface = Color(0xFFF3F1EC),
         onSurfaceVariant = Color(0xFFB2B3BA),
         surfaceVariant = Color(0xFF36373C),
+        surfaceContainerHigh = Color(0xFF24252A),
+        surfaceContainerHighest = Color(0xFF24252A),
     )
 
 @Composable
@@ -185,11 +188,10 @@ internal fun RemoteScreen(
 ) {
     var panel by remember { mutableStateOf<Panel?>(null) }
     val mode = snapshot.remote.mode
-    val backdrop = Brush.verticalGradient(listOf(Color(0xFF292A2F), Color(0xFF222328), RemoteColors.background))
     if (mode == RemoteMode.JOYSTICK) {
         RemoteGamepad(snapshot, app, onDevice = { panel = Panel.DEVICE }, onMode = { panel = Panel.MODE })
     } else {
-        BoxWithConstraints(Modifier.fillMaxSize().background(backdrop), contentAlignment = Alignment.TopCenter) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(RemoteBackdrop), contentAlignment = Alignment.TopCenter) {
             val height = maxHeight.coerceAtLeast(404.dp)
             val keys = remember(maxWidth, height) { KeypadLayout(maxWidth, height) }
             val toolbar = keys.hasArc
@@ -267,47 +269,8 @@ private fun DeviceHeader(
     onDevice: () -> Unit,
     onPower: () -> Unit,
 ) {
-    val idc = snapshot.idc.phase == ChannelPhase.CONNECTED
-    val ib = snapshot.ib.phase == ChannelPhase.CONNECTED
-    val status =
-        when {
-            idc && ib -> "已连接"
-            idc -> "遥控通道 · ${snapshot.ib.statusText()}"
-            ib -> "电视控制通道 · ${snapshot.idc.statusText()}"
-            else -> "查看连接状态"
-        }
     Row(Modifier.fillMaxWidth().height(if (compact) 52.dp else 72.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(
-            Modifier.weight(1f).clickable(onClick = onDevice).padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(RemoteIcons.Tv, null, Modifier.size(26.dp), tint = RemoteColors.primary)
-            Column(Modifier.padding(horizontal = 10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        snapshot.settings.deviceName.ifBlank { snapshot.settings.ip },
-                        modifier = Modifier.weight(1f, fill = false),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Icon(RemoteIcons.KeyboardArrowRight, null, Modifier.size(16.dp).rotate(90f))
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val dot = if (idc && ib) Color(0xFF96D9B6) else RemoteColors.primary
-                    Box(Modifier.size(6.dp).background(dot, CircleShape))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        status,
-                        color = RemoteColors.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
+        DeviceButton(snapshot, Modifier.weight(1f), onDevice)
         Box(
             Modifier.size(48.dp).keyCap(CircleShape).clickable(role = Role.Button, onClick = onPower),
             Alignment.Center,
@@ -369,31 +332,40 @@ private fun ModeAction(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DeviceSheet(
+internal fun DeviceSheet(
     snapshot: AppSnapshot,
     app: TvLinkApp,
     clock: MonotonicClock,
     onClose: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onClose, containerColor = RemoteColors.surface) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                .verticalScroll(rememberScrollState())
-                .padding(start = 24.dp, end = 24.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                snapshot.settings.deviceName.ifBlank { snapshot.settings.ip },
-                style = MaterialTheme.typography.titleLarge,
-            )
-            ChannelStatus("电视控制通道", snapshot.idc, clock)
-            ChannelStatus("遥控通道", snapshot.ib, clock)
-            TextButton(onClick = { app.disconnect() }) { Text("断开当前设备") }
-            TextButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
+    val settings = snapshot.settings
+    val title = settings.deviceName.takeUnless { it.isBlank() || it == settings.ip } ?: "当前设备"
+    MaterialTheme(colorScheme = RemoteColors) {
+        RemoteSheet(title, onClose) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(RemoteColors.background, RoundedCornerShape(20.dp))
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                InfoLine("IP 地址", settings.ip)
+                HorizontalDivider(color = RemoteColors.onSurface.copy(alpha = 0.08f))
+                ConnectionChannels(snapshot, app, clock)
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .keyCap(RoundedCornerShape(18.dp), raised = false)
+                    .clickable(role = Role.Button) { app.disconnect() },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            ) {
+                Icon(RemoteIcons.LinkOff, null, Modifier.size(20.dp))
+                Text("断开当前设备", fontSize = 15.sp)
+            }
         }
     }
 }
@@ -432,13 +404,24 @@ private fun ExtrasSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MenuSheet(
     title: String,
     onClose: () -> Unit,
     rowModifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
+) {
+    RemoteSheet(title, onClose) {
+        Row(rowModifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoteSheet(
+    title: String,
+    onClose: () -> Unit,
+    content: @Composable () -> Unit,
 ) {
     ModalBottomSheet(
         onDismissRequest = onClose,
@@ -461,13 +444,20 @@ private fun MenuSheet(
                 .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    title,
+                    Modifier.weight(1f),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 IconButton(onClick = onClose, modifier = Modifier.offset(x = 10.dp)) {
                     Icon(RemoteIcons.Close, "关闭", Modifier.size(20.dp), tint = RemoteColors.onSurfaceVariant)
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Row(rowModifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
+            content()
         }
     }
 }

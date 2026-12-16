@@ -3,6 +3,8 @@ package app.tvlink.host
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,13 +12,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -25,7 +30,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -36,14 +40,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
-import app.tvlink.app.Channel
-import app.tvlink.app.ChannelFailure
 import app.tvlink.app.ChannelPhase
-import app.tvlink.app.ChannelView
 import app.tvlink.app.MonotonicClock
 import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
@@ -53,6 +58,19 @@ import app.tvlink.app.Screen
 import app.tvlink.app.Severity
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
+
+private val LightColors =
+    lightColorScheme(
+        primary = Color(0xFF954609),
+        background = Color(0xFFE9EAEE),
+        surface = Color(0xFFF9F9FA),
+        surfaceContainerHigh = Color(0xFFF9F9FA),
+        surfaceContainerHighest = Color(0xFFF9F9FA),
+        surfaceVariant = Color(0xFFDDDEE3),
+        onSurface = Color(0xFF25262B),
+        onSurfaceVariant = Color(0xFF595A62),
+        onBackground = Color(0xFF25262B),
+    )
 
 /**
  * Host entry mounted by MainActivity. The ViewModel is the stable owner of the app,
@@ -85,12 +103,8 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
     val canGoBack =
         mainScreen != null && (mainScreen.more != null || mainScreen.tab != Tab.REMOTE)
     BackHandler(enabled = canGoBack) { app.back() }
-    val colors =
-        when {
-            mainScreen?.tab == Tab.REMOTE -> RemoteColors
-            isSystemInDarkTheme() -> darkColorScheme()
-            else -> lightColorScheme()
-        }
+    val dark = mainScreen?.tab == Tab.REMOTE || isSystemInDarkTheme()
+    val colors = if (dark) RemoteColors else LightColors
     val gamepad = mainScreen?.tab == Tab.REMOTE && snapshot.remote.mode == RemoteMode.JOYSTICK
     MaterialTheme(colorScheme = colors) {
         Scaffold(
@@ -108,7 +122,7 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
                         castPicker = services.androidMediaPicker,
                     )
                 } else {
-                    DevicePickerScreen(app)
+                    DevicePickerScreen(snapshot, app, services.clock)
                 }
             }
         }
@@ -171,43 +185,16 @@ private fun ConnectedScreen(
     val isScrollablePage = isSettings || mainScreen.more == MorePage.SCREENSHOT
     val modifier = Modifier.fillMaxSize().padding(16.dp)
     Column(modifier = if (isScrollablePage) modifier.verticalScroll(rememberScrollState()) else modifier) {
-        Text(text = settings.deviceName.ifBlank { "已连接" })
-        ChannelStatus("电视控制通道", snapshot.idc, clock, Modifier.padding(top = 12.dp))
-        ChannelStatus("遥控通道", snapshot.ib, clock)
+        if (!isSettings) {
+            var showDevice by remember { mutableStateOf(false) }
+            DeviceButton(snapshot, Modifier.fillMaxWidth()) { showDevice = true }
+            if (showDevice) DeviceSheet(snapshot, app, clock) { showDevice = false }
+        }
         if (mainScreen.tab == Tab.MORE) {
             MorePageRow(app = app, currentPage = mainScreen.more)
         }
         if (isSettings) {
-            BackPositionSetting(order, onChange = { order = it })
-            SettingsSection(
-                ip = settings.ip,
-                deviceName = settings.deviceName,
-                deviceModel = settings.deviceModel,
-                mac = settings.mac,
-                ibVersion = settings.ibVersion,
-                mediaServerUrl = settings.mediaServerUrl,
-                appVersion = settings.appVersion,
-                serverInfo = settings.serverInfo,
-            )
-            Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text("设备历史")
-                    val savedDevice = snapshot.history
-                    if (savedDevice == null) {
-                        Text("暂无历史设备")
-                    } else {
-                        val name = savedDevice.name.ifBlank { savedDevice.ip }
-                        Text(name)
-                        if (name != savedDevice.ip) Text(savedDevice.ip)
-                        TextButton(onClick = app::forgetHistory) { Text("忘记此设备") }
-                    }
-                }
-            }
-            SystemPropertyCard(
-                app = app,
-                propertyView = snapshot.propertyView,
-                idcAvailable = snapshot.idc.phase == ChannelPhase.CONNECTED,
-            )
+            SettingsPanel(snapshot, app, clock, order) { order = it }
         }
         when {
             mainScreen.more == MorePage.SCREENSHOT -> {
@@ -233,24 +220,6 @@ private fun ConnectedScreen(
             }
 
             else -> {}
-        }
-        Button(
-            onClick = { app.retry(Channel.IDC, snapshot.idc.selectionId) },
-            modifier = Modifier.padding(top = 8.dp),
-        ) {
-            Text("重试电视控制通道")
-        }
-        Button(
-            onClick = { app.retry(Channel.IB, snapshot.ib.selectionId) },
-            modifier = Modifier.padding(top = 8.dp),
-        ) {
-            Text("重试遥控通道")
-        }
-        Button(
-            onClick = { app.disconnect() },
-            modifier = Modifier.padding(top = 8.dp),
-        ) {
-            Text("断开当前设备")
         }
     }
 }
@@ -298,12 +267,17 @@ private fun NavMoreButton(
     app: TvLinkApp,
     modifier: Modifier = Modifier,
 ) {
-    Button(
-        onClick = { app.openMore(target) },
-        enabled = target != current,
-        modifier = modifier,
-    ) {
-        Text(label)
+    val selected = target == current
+    val shape = RoundedCornerShape(16.dp)
+    val colors = MaterialTheme.colorScheme
+    val face =
+        if (selected) {
+            Modifier.background(colors.surfaceVariant, shape)
+        } else {
+            Modifier.deviceKey(shape).clickable(role = Role.Button) { app.openMore(target) }
+        }
+    Box(modifier.heightIn(min = 50.dp).then(face), contentAlignment = Alignment.Center) {
+        Text(label, fontSize = 14.sp, color = if (selected) colors.primary else colors.onSurface)
     }
 }
 
@@ -403,63 +377,64 @@ private fun SystemPropertyCard(
 
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
-private fun SettingsSection(
-    ip: String,
-    deviceName: String,
-    deviceModel: String?,
-    mac: String?,
-    ibVersion: String?,
-    mediaServerUrl: String?,
-    appVersion: String,
-    serverInfo: app.tvlink.app.CastServerInfo?,
-) {
-    Column(modifier = Modifier.padding(top = 12.dp)) {
-        Text("已连接设备")
-        Text("IP：${ip.ifBlank { "未知" }}")
-        Text("名称：${deviceName.ifBlank { "未知" }}")
-        Text("型号：${deviceModel.orEmpty().ifBlank { "未知" }}")
-        Text("MAC：${mac ?: "仅 mDNS 发现携带"}")
-        Text("IB 版本：${ibVersion ?: "未知"}")
-        Text("媒体服务：${mediaServerUrl ?: "不可用"}")
-        Text("版本：$appVersion")
-        CastServerInfoLines(serverInfo = serverInfo)
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-internal fun ChannelStatus(
-    label: String,
-    view: ChannelView,
+private fun SettingsPanel(
+    snapshot: AppSnapshot,
+    app: TvLinkApp,
     clock: MonotonicClock,
-    modifier: Modifier = Modifier,
+    order: BackPosition,
+    onChange: (BackPosition) -> Unit,
 ) {
-    val retryAt = view.retryAtMillis
-    var now by remember(retryAt, clock) { mutableStateOf(clock.nowMillis()) }
-    LaunchedEffect(retryAt, clock) {
-        if (retryAt == null) return@LaunchedEffect
-        while (now < retryAt) {
-            clock.sleep(minOf(1_000L, retryAt - now))
-            now = clock.nowMillis()
+    val settings = snapshot.settings
+    DeviceInformation(snapshot, app, clock)
+    BackPositionSetting(order, onChange = onChange)
+    Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text("已保存的设备", style = MaterialTheme.typography.titleMedium)
+            val savedDevice = snapshot.history
+            if (savedDevice == null) {
+                Text("暂无历史设备")
+            } else {
+                val name = savedDevice.name.ifBlank { savedDevice.ip }
+                Text(name)
+                if (name != savedDevice.ip) Text(savedDevice.ip)
+                TextButton(onClick = app::forgetHistory) { Text("忘记此设备") }
+            }
         }
     }
-    Text(text = "$label：${view.statusText(now)}", modifier = modifier)
+    SystemPropertyCard(
+        app = app,
+        propertyView = snapshot.propertyView,
+        idcAvailable = snapshot.idc.phase == ChannelPhase.CONNECTED,
+    )
+    Card(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Text("关于 TVLink", style = MaterialTheme.typography.titleMedium)
+            InfoLine("应用版本", settings.appVersion)
+            CastServerInfoLines(serverInfo = settings.serverInfo)
+        }
+    }
 }
 
-internal fun ChannelView.statusText(nowMillis: Long? = null): String {
-    val retryAt = retryAtMillis
-    val remaining =
-        if (nowMillis != null && retryAt != null) {
-            (retryAt - nowMillis).coerceAtLeast(0)
-        } else {
-            0L
+@Suppress("FunctionNaming", "ktlint:standard:function-naming")
+@Composable
+private fun DeviceInformation(
+    snapshot: AppSnapshot,
+    app: TvLinkApp,
+    clock: MonotonicClock,
+) {
+    val device = snapshot.settings
+    Card(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Text("设备信息", style = MaterialTheme.typography.titleMedium)
+            InfoLine("名称", device.deviceName.ifBlank { device.ip })
+            InfoLine("IP 地址", device.ip)
+            InfoLine("型号", device.deviceModel.orEmpty().ifBlank { "未知" })
+            InfoLine("MAC 地址", device.mac ?: "仅通过 mDNS 发现时可用")
+            InfoLine("IB 版本", device.ibVersion ?: "未知")
+            InfoLine("媒体服务", device.mediaServerUrl ?: "不可用")
+            HorizontalDivider(Modifier.padding(top = 8.dp))
+            ConnectionChannels(snapshot, app, clock)
+            TextButton(onClick = app::disconnect, modifier = Modifier.fillMaxWidth()) { Text("断开当前设备") }
         }
-    val seconds = (remaining + 999) / 1_000
-    return when (phase) {
-        ChannelPhase.IDLE -> "未连接"
-        ChannelPhase.CONNECTING -> "连接中"
-        ChannelPhase.CONNECTED -> "已连接"
-        ChannelPhase.RETRYING -> if (seconds > 0) "重试中，$seconds 秒后重试" else "重试中"
-        ChannelPhase.UNAVAILABLE -> if (failure == ChannelFailure.FIRST_CONNECT_FAILED) "连接失败" else "不可用"
     }
 }

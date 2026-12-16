@@ -63,7 +63,7 @@ import kotlin.math.abs
 private val Cap = Brush.linearGradient(listOf(Color(0xFF42434A), Color(0xFF35363C), Color(0xFF292A2F)))
 private val LowCap = Brush.verticalGradient(listOf(Color(0xFF35363B), Color(0xFF2E2F34)))
 private val Rim = Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent, Color(0x77000000)))
-private val Amber = Brush.linearGradient(listOf(Color(0xFFFFD5A3), Color(0xFFFFB872), Color(0xFFEE9C53)))
+internal val Amber = Brush.linearGradient(listOf(Color(0xFFFFD5A3), Color(0xFFFFB872), Color(0xFFEE9C53)))
 internal val Seam = Color(0xFF191A1E)
 
 internal fun Modifier.keyCap(

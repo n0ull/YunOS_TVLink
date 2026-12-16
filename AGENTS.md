@@ -55,7 +55,7 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 ### 改界面
 
 - 按[导航与操作](docs/spec.md#1-导航与操作)保留三个主标签与「更多」子页，核对[返回规则](docs/spec.md#s16-关闭与返回)。
-- 跟随系统深浅色，遥控页恒深。使用系统字体，不做动态取色。青色 `#0E7490` 是早期原型沿用原版应用风格的临时选择，重设计时无需沿用。
+- 改界面先核对[界面设计](DESIGN.md)的交互语义、状态反馈和视觉基准。
 - 使用本地 Material Symbols Rounded 向量。旧版 [AppIcons](https://github.com/n0ull/YunOS_TVLink/blob/99e0984266999385dfc7adb228fbebbb94cc8a5d/clients/shared/src/jvmCommonMain/kotlin/app/tvlink/ui/icons/AppIcons.kt) 已随旧宿主移除，当前宿主没有该组件。
 - 不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`。
 
@@ -88,6 +88,7 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 |---|---|---|
 | [README.md](README.md) | 现行指南 | 支持范围、用户操作或构建入口变化时，对照 Android 宿主、Gradle 配置和 CI |
 | [docs/spec.md](docs/spec.md) | 现行产品规格 | 用户可观察行为、数据或权限变化时，对照对应场景、验收用例和平台实现 |
+| [DESIGN.md](DESIGN.md) | 现行界面设计 | 跨页面的交互或视觉规则变化时，核对产品规格和代表性界面。单页流程只维护在产品规格里 |
 | [docs/architecture.md](docs/architecture.md) | 现行架构 | 模块依赖、装配、状态归属或不变式变化时，对照模块配置、实现和架构检查 |
 | [AGENTS.md](AGENTS.md) | 现行工程约定 | 工具、检查、UI 约束或协作流程变化时，对照脚本、钩子和[工作流](.github/workflows/build.yml) |
 | [docs/re](docs/re/README.md) | 协议参考 | 获得新的报文或反编译证据时，更新对应主题并标明来源与适用范围 |
