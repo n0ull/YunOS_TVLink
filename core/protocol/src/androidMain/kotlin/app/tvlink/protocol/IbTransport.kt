@@ -10,6 +10,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 
@@ -24,12 +25,21 @@ import kotlinx.coroutines.Deferred
  * the session instead of leaving the TV in an unknown half-pressed state. Keepalive frames
  * bypass that queue but share the send lock, so bytes never interleave.
  */
-class IbTransport(
+class IbTransport internal constructor(
     private val host: String,
     private val port: Int,
-    private val onStopped: () -> Unit = {},
-    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val onStopped: () -> Unit,
+    private val monotonicMillis: () -> Long,
+    private val firstKeepaliveDelayMillis: Long,
+    private val keepaliveIntervalMillis: Long,
 ) : IbChannel {
+    constructor(
+        host: String,
+        port: Int,
+        onStopped: () -> Unit = {},
+        monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    ) : this(host, port, onStopped, monotonicMillis, FIRST_KEEPALIVE_DELAY_MS, KEEPALIVE_INTERVAL_MS)
+
     private class WriteTask(
         val frames: List<IbCodec.Frame>,
         private val permission: () -> Boolean,
@@ -81,6 +91,7 @@ class IbTransport(
     private val isTerminated = AtomicBoolean()
     private val isEstablished = AtomicBoolean()
     private val stoppedNotified = AtomicBoolean()
+    private val unansweredKeepalives = AtomicInteger()
     private val reserve = Random().nextInt()
 
     private var socket: Socket? = null
@@ -339,7 +350,11 @@ class IbTransport(
             val reader = synchronized(lifecycleLock) { frameReader } ?: return
             while (isOpen) {
                 // A null frame means EOF or a lost frame boundary: the session is gone.
-                reader.readFrame() ?: break
+                val frame = reader.readFrame() ?: break
+                if (frame.type == (IbConst.RSP_MASK or IbConst.REQ_KEEPALIVE)) {
+                    // IB has no heartbeat sequence number. A late reply proves liveness for this session.
+                    unansweredKeepalives.set(0)
+                }
             }
         } catch (_: Exception) {
             // Socket closed or IO error: fall through to the stopped notification.
@@ -362,10 +377,12 @@ class IbTransport(
 
     private fun runKeepaliveLoop() {
         try {
-            Thread.sleep(FIRST_KEEPALIVE_DELAY_MS)
+            Thread.sleep(firstKeepaliveDelayMillis)
             while (isOpen) {
+                // Count before writing so a fast reply cannot be lost between flush and increment.
+                if (unansweredKeepalives.getAndIncrement() >= MAX_UNANSWERED_KEEPALIVES) return
                 if (!sendFrameDirect(IbConst.REQ_KEEPALIVE, ByteArray(0))) break
-                Thread.sleep(KEEPALIVE_INTERVAL_MS)
+                Thread.sleep(keepaliveIntervalMillis)
             }
         } catch (_: InterruptedException) {
             // close() interrupted the sleep because the session is ending anyway.
@@ -411,6 +428,7 @@ class IbTransport(
                 null
             }
 
+        private const val MAX_UNANSWERED_KEEPALIVES = 2
         const val WRITE_QUEUE_CAPACITY = 8
         const val FIRST_KEEPALIVE_DELAY_MS = 10_000L
         const val KEEPALIVE_INTERVAL_MS = 15_000L
