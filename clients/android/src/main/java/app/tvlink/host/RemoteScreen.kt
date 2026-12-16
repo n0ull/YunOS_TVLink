@@ -418,7 +418,7 @@ private fun MenuSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RemoteSheet(
+internal fun RemoteSheet(
     title: String,
     onClose: () -> Unit,
     content: @Composable () -> Unit,
@@ -426,7 +426,7 @@ private fun RemoteSheet(
     ModalBottomSheet(
         onDismissRequest = onClose,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = RemoteColors.surface,
+        containerColor = MaterialTheme.colorScheme.surface,
         dragHandle = {
             Box(
                 Modifier
@@ -453,7 +453,12 @@ private fun RemoteSheet(
                     overflow = TextOverflow.Ellipsis,
                 )
                 IconButton(onClick = onClose, modifier = Modifier.offset(x = 10.dp)) {
-                    Icon(RemoteIcons.Close, "关闭", Modifier.size(20.dp), tint = RemoteColors.onSurfaceVariant)
+                    Icon(
+                        RemoteIcons.Close,
+                        "关闭",
+                        Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Spacer(Modifier.height(12.dp))

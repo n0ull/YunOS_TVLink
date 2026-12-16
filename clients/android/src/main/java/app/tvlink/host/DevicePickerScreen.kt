@@ -68,7 +68,10 @@ import app.tvlink.app.MonotonicClock
 import app.tvlink.app.TvLinkApp
 
 private val LightBackdrop = Brush.verticalGradient(listOf(Color(0xFFF6F7F9), Color(0xFFE1E2E7)))
-private val LightCap = Brush.linearGradient(listOf(Color.White, Color(0xFFF6F6F8), Color(0xFFE3E4E9)))
+internal val LightCap = Brush.linearGradient(listOf(Color.White, Color(0xFFF6F6F8), Color(0xFFE3E4E9)))
+
+@Composable
+internal fun pageBackdrop(): Brush = if (isSystemInDarkTheme()) RemoteBackdrop else LightBackdrop
 
 @Composable
 internal fun Modifier.deviceKey(shape: Shape): Modifier =
@@ -91,8 +94,7 @@ internal fun DevicePickerScreen(
         if (snapshot.searching) searched = true
     }
 
-    val background = if (isSystemInDarkTheme()) RemoteBackdrop else LightBackdrop
-    Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(pageBackdrop()), contentAlignment = Alignment.Center) {
         val content = Modifier.widthIn(max = 480.dp).fillMaxSize().padding(horizontal = 20.dp)
         when {
             manual -> {

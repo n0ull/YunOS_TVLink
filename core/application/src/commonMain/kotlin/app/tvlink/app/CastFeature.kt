@@ -592,28 +592,7 @@ internal class CastFeature(
                 return@withLock existing
             }
             val candidate = dialFirstPort(route, gen) ?: return@withLock null
-            var retired: CastController? = null
-            val installed =
-                control.turn {
-                    if (!isGenerationLive(gen) || !candidate.isConnected) return@turn false
-                    if (replacing != null && !isPreparationLive(replacing)) return@turn false
-                    if (replace) {
-                        playJob?.cancel()
-                        playJob = null
-                        pollJob?.cancel()
-                        pollJob = null
-                        retired = controller
-                        replacing?.committing = true
-                        publish()
-                    }
-                    controller = candidate
-                    true
-                }
-            retired?.disconnect()
-            if (!installed) {
-                candidate.disconnect()
-                return@withLock null
-            }
+            if (!installChannel(candidate, gen, replacing)) return@withLock null
             if (!mediaServer.isRunning) startMediaServer(route, gen)
             val info = runCatching { candidate.serverInfo() }.getOrNull()
             if (info != null) {
@@ -626,6 +605,33 @@ internal class CastFeature(
             }
             candidate
         }
+
+    private fun installChannel(
+        candidate: CastController,
+        gen: Int,
+        replacing: Preparation?,
+    ): Boolean {
+        var retired: CastController? = null
+        val installed =
+            control.turn {
+                if (!isGenerationLive(gen) || !candidate.isConnected) return@turn false
+                if (replacing != null && !isPreparationLive(replacing)) return@turn false
+                if (replacing != null && controller != null) {
+                    playJob?.cancel()
+                    playJob = null
+                    pollJob?.cancel()
+                    pollJob = null
+                    retired = controller
+                    replacing.committing = true
+                    publish()
+                }
+                controller = candidate
+                true
+            }
+        retired?.disconnect()
+        if (!installed) candidate.disconnect()
+        return installed
+    }
 
     private fun dialFirstPort(
         route: EffectiveRoute,
@@ -679,39 +685,39 @@ internal class CastFeature(
         val route = controlRoute() ?: return
         scope.launch {
             controlMutex.withLock {
-                if (!isGenerationLive(generation) || !isCurrent()) return@withLock
-                var channel = acquireControlChannel(route, generation)
-                if (channel == null) {
-                    control.turn {
-                        if (isGenerationLive(generation) && isCurrent()) reportControlFailure(onFailure)
-                    }
-                    return@withLock
-                }
-                var reply = runCatching { send(channel) }.getOrDefault(CastController.Reply.UNCERTAIN)
-                if (!isCurrent() && reply == CastController.Reply.NOT_SENT) return@withLock
-                if (reply == CastController.Reply.NOT_SENT && canHeal && isGenerationLive(generation)) {
-                    canHeal = false
-                    val rebuilt = buildChannel(route, generation)
-                    if (rebuilt != null) {
-                        channel = rebuilt
-                        reply = runCatching { send(channel) }.getOrDefault(CastController.Reply.UNCERTAIN)
-                    }
-                }
-                if (reply == CastController.Reply.UNCERTAIN) channel.disconnect()
-                val settledChannel = channel
-                val settledReply = reply
+                val current = { isGenerationLive(generation) && isCurrent() }
+                if (!current()) return@withLock
+                val accepted = sendControl(route, generation, current, send)
                 control.turn {
-                    if (!isGenerationLive(generation) || !isCurrent()) return@turn
-                    if (settledReply == CastController.Reply.ACCEPTED && controller === settledChannel) {
-                        onSuccess(settledChannel)
+                    if (!current()) return@turn
+                    if (accepted != null && controller === accepted) {
+                        onSuccess(accepted)
                     } else {
-                        reportControlFailure(onFailure)
-                        return@turn
+                        onFailure?.invoke()
+                        notify(CONTROL_UNCONFIRMED_TEXT)
                     }
                     publish()
                 }
             }
         }
+    }
+
+    // Reconnect once only when no bytes were written. A lost response may mean the TV already acted.
+    private suspend fun sendControl(
+        route: EffectiveRoute,
+        generation: Int,
+        current: () -> Boolean,
+        send: (CastController) -> CastController.Reply,
+    ): CastController? {
+        var channel = acquireControlChannel(route, generation) ?: return null
+        var reply = runCatching { send(channel) }.getOrDefault(CastController.Reply.UNCERTAIN)
+        if (reply == CastController.Reply.NOT_SENT && canHeal && current()) {
+            canHeal = false
+            channel = buildChannel(route, generation) ?: return null
+            reply = runCatching { send(channel) }.getOrDefault(CastController.Reply.UNCERTAIN)
+        }
+        if (reply == CastController.Reply.UNCERTAIN) channel.disconnect()
+        return channel.takeIf { reply == CastController.Reply.ACCEPTED }
     }
 
     private suspend fun acquireControlChannel(
@@ -722,13 +728,6 @@ internal class CastFeature(
         if (!canHeal) return null
         canHeal = false
         return buildChannel(route, gen)
-    }
-
-    private fun reportControlFailure(onFailure: (() -> Unit)?) {
-        control.requireTurn()
-        onFailure?.invoke()
-        notify(CONTROL_UNCONFIRMED_TEXT)
-        publish()
     }
 
     private fun startPolling(channel: CastController) {

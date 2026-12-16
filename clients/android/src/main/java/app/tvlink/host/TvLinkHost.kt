@@ -119,7 +119,6 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
                         snapshot = snapshot,
                         app = app,
                         clock = services.clock,
-                        castPicker = services.androidMediaPicker,
                     )
                 } else {
                     DevicePickerScreen(snapshot, app, services.clock)
@@ -169,7 +168,6 @@ private fun ConnectedScreen(
     snapshot: AppSnapshot,
     app: TvLinkApp,
     clock: MonotonicClock,
-    castPicker: AndroidMediaPicker,
 ) {
     val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
@@ -183,7 +181,12 @@ private fun ConnectedScreen(
     // Settings and the screenshot page scroll as a whole so their controls stay
     // reachable in compact windows; drag surfaces (remote panels) never scroll.
     val isScrollablePage = isSettings || mainScreen.more == MorePage.SCREENSHOT
-    val modifier = Modifier.fillMaxSize().padding(16.dp)
+    val modifier =
+        if (mainScreen.tab == Tab.CAST) {
+            Modifier.fillMaxSize().background(pageBackdrop()).padding(horizontal = 16.dp, vertical = 8.dp)
+        } else {
+            Modifier.fillMaxSize().padding(16.dp)
+        }
     Column(modifier = if (isScrollablePage) modifier.verticalScroll(rememberScrollState()) else modifier) {
         if (!isSettings) {
             var showDevice by remember { mutableStateOf(false) }
@@ -214,8 +217,7 @@ private fun ConnectedScreen(
                 CastHostPanel(
                     app = app,
                     cast = snapshot.cast,
-                    picker = castPicker,
-                    idcAvailable = snapshot.idc.phase == ChannelPhase.CONNECTED,
+                    canPick = snapshot.idc.phase == ChannelPhase.CONNECTED,
                 )
             }
 
