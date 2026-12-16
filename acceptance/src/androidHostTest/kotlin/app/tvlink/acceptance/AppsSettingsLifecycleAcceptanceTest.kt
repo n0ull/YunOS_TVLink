@@ -62,6 +62,40 @@ class AppsSettingsLifecycleAcceptanceTest {
             }
         }
 
+    @Test
+    fun `S12 reentering after module timeout starts a fresh wait`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env, ib = false)
+                app.openMore(MorePage.APPS)
+                advance(10_000)
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
+
+                app.back()
+                app.openMore(MorePage.APPS)
+                assertEquals(AppsReadiness.WAITING_FOR_MODULE, app.state.value.apps.readiness)
+                advance(10_000)
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
+            }
+        }
+
+    @Test
+    fun `S12 leaving during module discovery cancels only that visit's timeout`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env, ib = false)
+                app.openMore(MorePage.APPS)
+                advance(2_000)
+                app.back()
+                app.openMore(MorePage.APPS)
+
+                advance(9_999)
+                assertEquals(AppsReadiness.WAITING_FOR_MODULE, app.state.value.apps.readiness)
+                advance(1)
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
+            }
+        }
+
     /** S12 应用管理：分页合并后按显示名排序。 */
     @Test
     fun `S12 apps pages are merged and sorted by display name`() =

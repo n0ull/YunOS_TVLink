@@ -13,6 +13,7 @@ import app.tvlink.protocol.IpLiterals
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal data class UrlAuthority(
@@ -312,10 +313,10 @@ internal class AppsService(
                 scope.launch {
                     clock.sleep(MODULE_TIMEOUT_MS)
                     control.turn {
-                        val timedOut =
-                            !isClosed && isConnected && isPageOpen && module == null && wakeDeadlineJob != null
+                        // 离页后旧计时器可能才进入回合，不能清掉下次进入时的新计时器。
+                        if (!isActive) return@turn
                         wakeDeadlineJob = null
-                        if (timedOut) {
+                        if (module == null && isPageOpen) {
                             isUnsupported = true
                             publish()
                             notify(UNSUPPORTED_TEXT)
@@ -634,8 +635,10 @@ internal class AppsService(
         isConnected = true
         if (identityChanged) {
             resetForIdentityLoss(selectionChanged)
-            if (isPageOpen) needsInitialList = true
-            ensureFlow()
+            if (isPageOpen) {
+                needsInitialList = true
+                ensureFlow()
+            }
         }
         publish()
     }
@@ -665,7 +668,7 @@ internal class AppsService(
         if (readyModule == moduleRef) readyModule = null
         isUnsupported = false
         systemInfoFailed = false
-        hasSentWake = false
+        cancelWakeFlow()
         if (isPageOpen) {
             needsInitialList = true
             ensureFlow()
@@ -800,8 +803,7 @@ internal class AppsService(
     }
 
     private fun leavePageCleanup() {
-        wakeDeadlineJob?.cancel()
-        wakeDeadlineJob = null
+        cancelWakeFlow()
         dismissConfirmation()
         installDialogOpen = false
         installError = null

@@ -297,6 +297,37 @@ class AppsServiceTest {
         }
 
     @Test
+    fun sessionAcceptanceAloneDoesNotWakeTheAppStore() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.emit(IdcInboundEvent.SessionAccepted(SELECTION_ID, IDC_SESSION_ID))
+            fixture.online()
+            runCurrent()
+
+            assertTrue(fixture.commandWriter.packetIds.isEmpty())
+            assertEquals(0, fixture.moduleWriter.count(RpmCodec.SYSTEM_REQUEST))
+        }
+
+    @Test
+    fun leavingRevokesQueuedWakeAndReentrySendsExactlyOneNewWake() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.commandWriter.autoOutcome = null
+            fixture.connected()
+            val first = fixture.commandWriter.handles.single()
+            fixture.control.turn { fixture.apps.setPageActive(false) }
+            assertTrue(first.revoked)
+
+            fixture.control.turn { fixture.apps.setPageActive(true) }
+            fixture.connected()
+            runCurrent()
+            assertEquals(2, fixture.commandWriter.handles.size)
+            val second = fixture.commandWriter.handles.last()
+            assertTrue(!second.revoked)
+            second.completeWritten()
+        }
+
+    @Test
     fun moduleTimeoutMarksUnsupportedAfterTenSeconds() =
         runTest {
             val fixture = Fixture(this)
