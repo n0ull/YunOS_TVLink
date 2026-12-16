@@ -26,7 +26,7 @@ class MediaHttpServerTest {
 
     private class BytesReader(
         private val bytes: ByteArray,
-    ) : CastCacheReader {
+    ) : MediaInput {
         override val size: Long = bytes.size.toLong()
 
         override fun readAt(
@@ -58,7 +58,7 @@ class MediaHttpServerTest {
         val created = MediaHttpServer(writeTimeoutMillis = 500)
         server = created
         check(created.start(localHost, allowedClientIp)) { "server did not bind" }
-        mediaId = created.register("video", "video/mp4", bytes.size.toLong(), onDrained = {}) { BytesReader(bytes) }
+        mediaId = created.register("video", "video/mp4", BytesReader(bytes)) {}
         return created
     }
 
@@ -92,7 +92,7 @@ class MediaHttpServerTest {
         assertTrue(scopedEndpoint.contains('%'), scopedEndpoint)
 
         check(created.start(scopedEndpoint, "::1")) { "scoped server did not bind" }
-        mediaId = created.register("video", "video/mp4", bytes.size.toLong(), onDrained = {}) { BytesReader(bytes) }
+        mediaId = created.register("video", "video/mp4", BytesReader(bytes)) {}
 
         // The TV-facing URL is canonical: no phone-local interface name ever leaks into it.
         assertTrue(created.baseUrl.startsWith("http://[::1]:"), created.baseUrl)
@@ -142,7 +142,7 @@ class MediaHttpServerTest {
                 assertTrue(isClosedByPeer(partial))
             }
             check(created.start("127.0.0.1", "127.0.0.1")) { "server did not restart after stop" }
-            mediaId = created.register("video", "video/mp4", bytes.size.toLong(), onDrained = {}) { BytesReader(bytes) }
+            mediaId = created.register("video", "video/mp4", BytesReader(bytes)) {}
             val response =
                 rawRequest(created.port, "GET /$mediaId HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             assertTrue(response.endsWith("after-restart"), response)
@@ -239,36 +239,35 @@ class MediaHttpServerTest {
         val reading = CountDownLatch(1)
         val release = CountDownLatch(1)
         val drained = CountDownLatch(1)
-        val id =
-            created.register("video", "video/mp4", 1, onDrained = { drained.countDown() }) {
-                object : CastCacheReader {
-                    override val size = 1L
+        val input =
+            object : MediaInput {
+                override val size = 1L
 
-                    override fun readAt(
-                        position: Long,
-                        buffer: ByteArray,
-                        offset: Int,
-                        length: Int,
-                    ): Int {
-                        reading.countDown()
-                        release.await(15, TimeUnit.SECONDS)
-                        return -1
-                    }
-
-                    override fun close() = Unit
+                override fun readAt(
+                    position: Long,
+                    buffer: ByteArray,
+                    offset: Int,
+                    length: Int,
+                ): Int {
+                    reading.countDown()
+                    release.await(15, TimeUnit.SECONDS)
+                    return -1
                 }
+
+                override fun close() = Unit
             }
+        val id = created.register("video", "video/mp4", input) { drained.countDown() }
         val request = "GET /$id HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
         try {
             Socket("127.0.0.1", created.port).use { socket ->
                 socket.soTimeout = 5_000
                 socket.getOutputStream().write(request.toByteArray(Charsets.ISO_8859_1))
-                assertTrue(reading.await(5, TimeUnit.SECONDS), "first GET never reached the cache reader")
+                assertTrue(reading.await(5, TimeUnit.SECONDS), "first GET never reached the file reader")
                 created.unregister(id)
                 val response = socket.getInputStream().readBytes().toString(Charsets.ISO_8859_1)
                 assertTrue(response.startsWith("HTTP/1.1 200"), response)
             }
-            // The TCP connection is closed, but the cache read still owns its lease.
+            // The TCP connection is closed, but the file read still owns its lease.
             val rejected = rawRequest(created.port, request)
             assertTrue(rejected.startsWith("HTTP/1.1 404"), rejected)
             assertEquals(1L, drained.count, "media was released during an active read")

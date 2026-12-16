@@ -5,7 +5,6 @@ package app.tvlink.acceptance
 import app.tvlink.app.Channel
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ConnectionPorts
-import app.tvlink.app.FileCastCache
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.MediaInput as ProductMediaInput
 import app.tvlink.app.MediaKind
@@ -1003,7 +1002,7 @@ class TestEnvironment(
     private val root = Files.createTempDirectory("tvlink-acceptance")
 
     override val filesDir: Path = Files.createDirectories(root.resolve("files"))
-    override val cacheDir: Path = Files.createDirectories(root.resolve("cache"))
+
     override val picturesDir: Path = Files.createDirectories(root.resolve("pictures"))
     override val clock = VirtualClock(scope)
     override val dispatcher = StandardTestDispatcher(scope.testScheduler)
@@ -1088,7 +1087,7 @@ fun TestEnvironment.platformServices(historyStorageOverride: HistoryStorage? = n
                     return next.toProductMediaSource()
                 }
             }
-        override val castCache = FileCastCache(environment.cacheDir.resolve("cast").toFile())
+
         override val castWriteTimeoutMillis: Long
             get() = environment.castWriteTimeoutMillis
     }
@@ -1100,33 +1099,25 @@ private fun MediaSource.toProductMediaSource(): ProductMediaSource {
     return object : ProductMediaSource {
         override val displayName: String = picked.displayName
         override val mimeType: String? = picked.mimeType
-        override val totalBytes: Long = picked.bytes.size.toLong()
 
         override fun open(): ProductMediaInput =
             object : ProductMediaInput {
-                private var position = 0
+                override val size = picked.bytes.size.toLong()
 
-                @Synchronized
-                override fun read(
+                override fun readAt(
+                    position: Long,
                     buffer: ByteArray,
                     offset: Int,
                     length: Int,
                 ): Int {
-                    require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
-                    if (length == 0) return 0
-                    if (position >= picked.bytes.size) return -1
-                    val count = minOf(length, picked.bytes.size - position)
-                    picked.bytes.copyInto(
-                        buffer,
-                        destinationOffset = offset,
-                        startIndex = position,
-                        endIndex = position + count,
-                    )
-                    position += count
+                    if (position !in 0 until size) return -1
+                    val start = position.toInt()
+                    val count = minOf(length, picked.bytes.size - start)
+                    picked.bytes.copyInto(buffer, offset, start, start + count)
                     return count
                 }
 
-                override fun close() = Unit
+                override fun close() = picked.closed.set(true)
             }
     }
 }

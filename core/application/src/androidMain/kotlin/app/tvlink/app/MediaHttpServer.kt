@@ -30,45 +30,22 @@ internal class MediaHttpServer(
 ) : CastMediaServer {
     private class Entry(
         val mime: String,
-        val size: Long,
-        private val openReader: () -> CastCacheReader?,
+        val input: MediaInput,
         onDrained: () -> Unit,
     ) {
         private val leases = MediaReadLeases<Socket>(onDrained)
 
-        fun acquire(client: Socket): CastCacheReader? {
-            if (!synchronized(leases) { leases.reserve() }) return null
-            val reader =
-                try {
-                    openReader()
-                } catch (error: Throwable) {
-                    finishInFlight()
-                    throw error
-                }
-            if (reader != null && synchronized(leases) { leases.admit(client) }) return reader
-            if (reader != null) runCatching { reader.close() }
-            finishInFlight()
-            return null
-        }
+        fun acquire(client: Socket): Boolean = synchronized(leases) { leases.admit(client) }
 
-        fun release(
-            client: Socket,
-            reader: CastCacheReader,
-        ) {
-            synchronized(leases) { leases.detach(client) }
-            runCatching { reader.close() }
-            finishInFlight()
+        fun release(client: Socket) {
+            val onDrained = synchronized(leases) { leases.finish(client) }
+            onDrained?.invoke()
         }
 
         fun closeAll() {
             val sockets = synchronized(leases) { leases.seal() }
             sockets.forEach { runCatching { it.close() } }
             val onDrained = synchronized(leases) { leases.takeDrainedCallback() }
-            onDrained?.invoke()
-        }
-
-        private fun finishInFlight() {
-            val onDrained = synchronized(leases) { leases.finish() }
             onDrained?.invoke()
         }
     }
@@ -121,12 +98,11 @@ internal class MediaHttpServer(
     override fun register(
         kind: String,
         mime: String,
-        size: Long,
+        input: MediaInput,
         onDrained: () -> Unit,
-        openReader: () -> CastCacheReader?,
     ): String {
         val id = "$kind-${UUID.randomUUID()}"
-        val entry = Entry(mime, size, openReader, onDrained)
+        val entry = Entry(mime, input, onDrained)
         val previous = synchronized(lock) { registry.put(id, entry) }
         previous?.closeAll()
         return id
@@ -268,25 +244,24 @@ internal class MediaHttpServer(
             return
         }
         val entry = synchronized(lock) { registry[request.path] }
-        val mediaReader = entry?.acquire(client)
-        if (entry == null || mediaReader == null) {
+        if (entry == null || !entry.acquire(client)) {
             writeSimple(client, 404, "Not Found")
             return
         }
         try {
-            val response = MediaHttp.response(request, entry.mime, entry.size)
+            val response = MediaHttp.response(request, entry.mime, entry.input.size)
             writeHeaders(client, response.headers)
             if (response.bytesToSend > 0) {
-                pump(client, mediaReader, response.from, response.bytesToSend)
+                pump(client, entry.input, response.from, response.bytesToSend)
             }
         } finally {
-            entry.release(client, mediaReader)
+            entry.release(client)
         }
     }
 
     private fun pump(
         client: Socket,
-        mediaReader: CastCacheReader,
+        mediaReader: MediaInput,
         from: Long,
         length: Long,
     ) {

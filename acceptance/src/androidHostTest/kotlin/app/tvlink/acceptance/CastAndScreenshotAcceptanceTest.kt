@@ -84,7 +84,8 @@ class CastAndScreenshotAcceptanceTest {
         runTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
-                env.picker.next = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                val media = MediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                env.picker.next = media
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
                 awaitCondition { host.received.any { it is TvMessage.SetMedia } }
@@ -92,7 +93,7 @@ class CastAndScreenshotAcceptanceTest {
                 host.playbackPositionMs = host.playbackDurationMs
                 awaitCondition {
                     app.state.value.cast.playState == "completed" &&
-                        Files.list(env.cacheDir.resolve("cast")).use { it.count() } == 0L
+                        media.closed.get()
                 }
                 val pollsAfterCompletion = host.received.count { it == TvMessage.CastRequest("/playback-info") }
 
@@ -102,9 +103,6 @@ class CastAndScreenshotAcceptanceTest {
                     pollsAfterCompletion,
                     host.received.count { it == TvMessage.CastRequest("/playback-info") },
                 )
-                // Natural completion also retires the finished copy's cache file.
-                val remaining = Files.list(env.cacheDir.resolve("cast")).use { it.count() }
-                assertEquals(0, remaining)
             }
         }
 
@@ -183,29 +181,30 @@ class CastAndScreenshotAcceptanceTest {
             }
         }
 
-    /** S10 投屏：启动时清空缓存目录，投屏结束后删除媒体副本。 */
     @Test
-    fun `S10 the cast cache is cleared on start and after casting`() =
+    fun `S10 serves the original bytes and releases them after stopping`() =
         runTest {
             withAcceptanceApp { env, app ->
-                val stale = env.cacheDir.resolve("cast").resolve("stale.cache")
-                Files.createDirectories(stale.parent)
-                Files.writeString(stale, "old")
-
                 val host = connect(app, env, ib = false)
-                assertTrue(Files.notExists(stale))
-
-                env.picker.next = MediaSource("clip.mp4", "video/mp4", ByteArray(1024) { it.toByte() })
+                val media = MediaSource("clip.mp4", "video/mp4", ByteArray(1024) { it.toByte() })
+                env.picker.next = media
                 app.openTab(Tab.CAST)
                 app.pickMedia(MediaKind.VIDEO)
                 awaitCondition {
                     app.state.value.cast.title == "clip.mp4" && host.received.any { it is TvMessage.SetMedia }
                 }
+                val url =
+                    host.received
+                        .filterIsInstance<TvMessage.SetMedia>()
+                        .single()
+                        .url
+                media.bytes[0] = 42
+                assertContentEquals(media.bytes, request(url).body)
                 app.cast(CastAction.STOP)
                 // Stop is a real write on the live channel, not a pre-write rejection.
                 awaitCondition {
                     host.received.contains(TvMessage.CastRequest("/stop")) &&
-                        Files.list(env.cacheDir.resolve("cast")).use { it.count() } == 0L
+                        media.closed.get()
                 }
 
                 // The same control channel stays usable: the next cast reuses it instead of

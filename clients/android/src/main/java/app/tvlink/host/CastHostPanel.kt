@@ -27,7 +27,7 @@ import app.tvlink.app.TvLinkApp
 import java.util.Locale
 
 /**
- * Cast tab: SAF picking (image/video/audio), copy preparation progress with cancel,
+ * Cast tab: SAF picking (image/video/audio), file preparation with cancel,
  * playback controls (play/pause/stop, seek slider, integer rates 1/2/3, volume 0..30),
  * the serving media URL, and the TV cast server description. All mutations go through
  * [TvLinkApp]; the SAF launcher itself lives at the [TvLinkHost] root so leaving this
@@ -51,7 +51,7 @@ fun CastHostPanel(
     // Picking fresh media needs a live route (pickMedia requires one), unlike the
     // transport controls of an already-registered session; without IDC only the
     // pick buttons are disabled, with an inline hint saying why.
-    val pickEnabled = idcAvailable && pendingPick == null && !cast.canCancelPreparation
+    val pickEnabled = idcAvailable && pendingPick == null && !cast.preparing
 
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Text("投屏")
@@ -106,19 +106,11 @@ private fun CastPreparationRow(
     cast: CastView,
     onCancel: () -> Unit,
 ) {
-    if (cast.preparingBytes != null || cast.canCancelPreparation) {
+    if (cast.preparing) {
         Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            val progressText =
-                if (cast.preparingTotalBytes != null) {
-                    "正在准备：${cast.preparingBytes ?: 0} / ${cast.preparingTotalBytes}"
-                } else {
-                    "正在准备：已复制 ${cast.preparingBytes ?: 0} 字节"
-                }
-            Text(text = progressText, modifier = Modifier.weight(1f))
+            Text("正在打开文件…", modifier = Modifier.weight(1f))
             if (cast.canCancelPreparation) {
-                TextButton(onClick = onCancel) {
-                    Text("取消")
-                }
+                TextButton(onClick = onCancel) { Text("取消") }
             }
         }
     }

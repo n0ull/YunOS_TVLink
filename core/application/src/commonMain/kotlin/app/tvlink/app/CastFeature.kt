@@ -4,12 +4,10 @@ import app.tvlink.link.EffectiveRoute
 import kotlin.concurrent.Volatile
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -17,7 +15,7 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Owns S10 casting for the current selection: control channel (heal-once on death),
- * media preparation through [CastCache], embedded HTTP server, playback polling, and
+ * direct media access, embedded HTTP server, playback polling, and
  * optimistic seek.
  */
 @Suppress("LongParameterList", "LargeClass")
@@ -28,7 +26,6 @@ internal class CastFeature(
     private val mediaServer: CastMediaServer,
     private val newController: (String, Int) -> CastController,
     private val picker: MediaPicker,
-    private val cache: CastCache,
     private val ports: ConnectionPorts,
     private val writeTimeoutMillis: () -> Long,
     private val notify: (text: String) -> Unit,
@@ -37,6 +34,7 @@ internal class CastFeature(
     private class ActiveMedia(
         val id: String,
         val coverId: String?,
+        val kind: MediaKind,
         var isUncertain: Boolean = false,
     )
 
@@ -50,22 +48,21 @@ internal class CastFeature(
 
         @Volatile
         var job: Job? = null
+        var committing = false
+        var registered: ActiveMedia? = null
     }
 
     private val controlMutex = Mutex()
     private val connectMutex = Mutex()
 
-    // A sealed reader can finish after app shutdown. Keep the IO dispatcher, but not the cancelled app job.
-    private val cacheCleanup = CoroutineScope(scope.coroutineContext.minusKey(Job))
-    private val cacheReady = CompletableDeferred<Unit>()
-    private var deleteFailureNotified = false
+    // The final HTTP read can outlive the app job. Never close a provider handle on a control turn.
+    private val readerCleanup = CoroutineScope(scope.coroutineContext.minusKey(Job))
 
     var view: CastView = CastView()
         private set
 
     @Volatile
     private var isClosed = false
-    private var isStarted = false
     private var trackedSelectionId = 0L
 
     @Volatile
@@ -84,7 +81,6 @@ internal class CastFeature(
     private var canHeal = true
 
     private var activeMedia: ActiveMedia? = null
-    private var isActivating = false
     private var buildJob: Job? = null
 
     @Volatile
@@ -92,8 +88,6 @@ internal class CastFeature(
     private var pollJob: Job? = null
     private var seekDeadlineJob: Job? = null
     private var preparation: Preparation? = null
-    private var preparingBytes: Long? = null
-    private var preparingTotalBytes: Long? = null
 
     private var serverInfo: CastServerInfo? = null
     private var title: String? = null
@@ -104,19 +98,6 @@ internal class CastFeature(
     private var volume = 0
     private var rate = 1
     private var pendingSeekTarget: Long? = null
-
-    fun onStart() {
-        control.requireTurn()
-        if (isStarted || isClosed) return
-        isStarted = true
-        scope.launch {
-            val cleared = runCatching { cache.clearOnStartup() }.getOrDefault(false)
-            cacheReady.complete(Unit)
-            if (!cleared) {
-                control.turn { if (!isClosed) notify(CACHE_CLEAR_FAILED_TEXT) }
-            }
-        }
-    }
 
     fun onSelectionState(
         selectionId: Long,
@@ -149,7 +130,6 @@ internal class CastFeature(
         if (oldController != null) scope.launch { oldController.disconnect() }
         retireActiveMedia()
         mediaServer.stop()
-        isActivating = false
         serverInfo = null
         volume = 0
         resetPlaybackState()
@@ -170,14 +150,12 @@ internal class CastFeature(
             notify(UNAVAILABLE_TEXT)
             return
         }
-        if (preparation != null || isActivating || activeMedia?.isUncertain == true) {
+        if (preparation != null || activeMedia?.isUncertain == true) {
             notify(BUSY_TEXT)
             return
         }
         val prep = Preparation(kind, trackedSelectionId, liveGeneration)
         preparation = prep
-        preparingBytes = 0L
-        preparingTotalBytes = null
         publish()
         prep.job = scope.launch { runPreparation(prep) }
     }
@@ -186,6 +164,7 @@ internal class CastFeature(
         control.requireTurn()
         if (isClosed) return
         val current = preparation ?: return
+        if (current.committing) return
         cancelCurrentPreparation()
         if (clearPreparation(current)) publish()
     }
@@ -304,7 +283,6 @@ internal class CastFeature(
         controller = null
         retireActiveMedia()
         mediaServer.shutdown()
-        isActivating = false
         old?.onEvent = null
         old?.onDisconnected = {}
         old?.disconnect()
@@ -313,135 +291,90 @@ internal class CastFeature(
 
     // ------------------------------------------------------------------ preparation
 
+    private class OpenFile(
+        val name: String,
+        val mime: String,
+        val input: MediaInput,
+    )
+
+    private fun openFile(source: MediaSource): OpenFile? {
+        val name = source.displayName
+        val mime = source.mimeType?.takeIf { it.isNotBlank() } ?: MediaHttp.mimeOf(name)
+        val input = source.open() ?: return null
+        if (input.size > 0) return OpenFile(name, mime, input)
+        input.close()
+        return null
+    }
+
     private suspend fun runPreparation(prep: Preparation) {
-        var committed: StoredMedia? = null
-        var coverCommitted: StoredMedia? = null
+        var media: OpenFile? = null
+        var cover: OpenFile? = null
         try {
-            cacheReady.await()
-            val source = picker.pick(prep.kind)
-            if (source == null || prep.isCancelled || !isPreparationLive(prep)) return
-            if (source.totalBytes != null && checkNotNull(source.totalBytes) > MAX_MEDIA_BYTES) {
-                notifyAfterTurn(TOO_LARGE_TEXT)
+            val source = picker.pick(prep.kind) ?: return
+            if (!isPreparationLive(prep)) return
+            // Validate the replacement before disturbing the current playback channel.
+            media = openFile(source)
+            if (media == null) {
+                reportPreparationError(prep, DIRECT_READ_TEXT)
                 return
             }
-            val stored = copySource(prep, source, MAX_MEDIA_BYTES, publishProgress = true) ?: return
-            committed = stored
-            val coverSource = source.cover
-            if (coverSource != null) {
-                coverCommitted = copySource(prep, coverSource, MAX_COVER_BYTES, publishProgress = false)
-                if (coverCommitted == null) {
-                    deleteCopies(stored, null)
-                    committed = null
-                    return
-                }
+            if (!isPreparationLive(prep)) return
+            cover = source.cover?.let(::openFile)
+            if ((cover?.input?.size ?: 0) > MAX_COVER_BYTES) {
+                reportPreparationError(prep, COVER_TOO_LARGE_TEXT)
+                return
             }
-            activate(prep, source, stored, coverCommitted, coverSource)
-            committed = null
-            coverCommitted = null
+            val channel = acquireActivationChannel(prep, prep.generation) ?: return
+            val name = media.name
+            val entry = registerForActivation(prep, media, cover) ?: return
+            // Registered handles now belong to the HTTP server until all readers drain.
+            media = null
+            cover = null
+            activate(prep, entry, channel, name)
         } catch (error: CancellationException) {
-            deleteCopies(committed, coverCommitted)
             throw error
         } catch (_: Exception) {
-            deleteCopies(committed, coverCommitted)
-            notifyAfterTurn(PREPARE_FAILED_TEXT)
+            reportPreparationError(prep, PREPARE_FAILED_TEXT)
         } finally {
+            runCatching { media?.input?.close() }
+            runCatching { cover?.input?.close() }
             control.turn {
                 if (clearPreparation(prep)) publish()
             }
         }
     }
 
-    private suspend fun copySource(
+    private fun reportPreparationError(
         prep: Preparation,
-        source: MediaSource,
-        budget: Long,
-        publishProgress: Boolean,
-    ): StoredMedia? =
-        source.open().use { input ->
-            cache.begin().use { writer ->
-                copyStreamToWriter(prep, input, writer, budget, source.totalBytes, publishProgress)
-            }
-        }
-
-    private suspend fun copyStreamToWriter(
-        prep: Preparation,
-        input: MediaInput,
-        writer: CastCacheWriter,
-        budget: Long,
-        totalBytes: Long?,
-        publishProgress: Boolean,
-    ): StoredMedia? {
-        val buffer = ByteArray(COPY_BUFFER_SIZE)
-        var copied = 0L
-        var count = input.read(buffer, 0, buffer.size)
-        while (count >= 0) {
-            currentCoroutineContext().ensureActive()
-            if (prep.isCancelled || !isPreparationLive(prep)) {
-                throw CancellationException("cast preparation cancelled")
-            }
-            if (count > 0) {
-                copied += count
-                if (copied > budget) {
-                    writer.discard()
-                    notifyAfterTurn(if (budget == MAX_COVER_BYTES) COVER_TOO_LARGE_TEXT else TOO_LARGE_TEXT)
-                    return null
-                }
-                writer.write(buffer, 0, count)
-                if (publishProgress) reportCopyProgress(prep, copied, totalBytes)
-            }
-            count = input.read(buffer, 0, buffer.size)
-        }
-        return writer.commit()
-    }
-
-    private fun reportCopyProgress(
-        prep: Preparation,
-        copied: Long,
-        totalBytes: Long?,
+        text: String,
     ) {
         control.turn {
-            if (preparation === prep) {
-                preparingBytes = copied
-                preparingTotalBytes = totalBytes
-                publish()
-            }
+            if (preparation === prep && isPreparationLive(prep)) notify(text)
         }
     }
 
-    private suspend fun activate(
+    private fun activate(
         prep: Preparation,
-        source: MediaSource,
-        stored: StoredMedia,
-        coverStored: StoredMedia?,
-        coverSource: MediaSource?,
+        entry: ActiveMedia,
+        channel: CastController,
+        name: String,
     ) {
         val gen = prep.generation
-        val channel = acquireActivationChannel(prep, gen)
-        if (channel == null) {
-            deleteCopies(stored, coverStored)
-            return
-        }
-        val entry = registerForActivation(prep, gen, source, stored, coverStored, coverSource)
-        if (entry == null) {
-            deleteCopies(stored, coverStored)
-            return
-        }
-        val wireType = wireTypeOf(prep.kind)
-        val mediaUrl = mediaServer.urlFor(entry.id)
-        val thumbUrl = entry.coverId?.let { mediaServer.urlFor(it) }
         val reply =
             runCatching {
-                channel.setMedia(wireType, mediaUrl, source.displayName, thumbUrl) {
+                val mediaUrl = mediaServer.urlFor(entry.id)
+                val thumbUrl = entry.coverId?.let(mediaServer::urlFor)
+                channel.setMedia(wireTypeOf(prep.kind), mediaUrl, name, thumbUrl) {
                     isGenerationLive(gen) && !prep.isCancelled
                 }
             }.getOrDefault(CastController.Reply.UNCERTAIN)
         control.turn {
-            isActivating = false
-            clearPreparation(prep)
-            if (!isGenerationLive(gen)) {
+            if (!isGenerationLive(gen) || preparation !== prep) {
                 retireMedia(entry)
-                publish()
-            } else if (settleActivation(entry, reply, source.displayName)) {
+                return@turn
+            }
+            clearPreparation(prep)
+            if (settleActivation(entry, reply, name)) {
                 playJob?.cancel()
                 val job = scope.launch(start = CoroutineStart.LAZY) { playConfirmed(channel, gen, entry) }
                 playJob = job
@@ -456,26 +389,13 @@ internal class CastFeature(
     ): CastController? {
         val route = liveRoute
         if (route == null || !isPreparationLive(prep)) return null
-        val retired =
-            control.turn {
-                if (activeMedia != null) {
-                    playJob?.cancel()
-                    playJob = null
-                    pollJob?.cancel()
-                    pollJob = null
-                    controller.also { controller = null }
-                } else {
-                    null
-                }
-            }
-        retired?.disconnect()
-        val channel = buildChannel(route, gen)
+        val channel = buildChannel(route, gen, replacing = prep)
         if (channel == null || !isPreparationLive(prep)) {
-            if (isGenerationLive(gen)) notifyAfterTurn(CHANNEL_NOT_READY_TEXT)
+            reportPreparationError(prep, CHANNEL_NOT_READY_TEXT)
             return null
         }
         if (!mediaServer.isRunning) {
-            notifyAfterTurn(CHANNEL_NOT_READY_TEXT)
+            reportPreparationError(prep, CHANNEL_NOT_READY_TEXT)
             return null
         }
         return channel
@@ -483,34 +403,27 @@ internal class CastFeature(
 
     private fun registerForActivation(
         prep: Preparation,
-        gen: Int,
-        source: MediaSource,
-        stored: StoredMedia,
-        coverStored: StoredMedia?,
-        coverSource: MediaSource?,
+        media: OpenFile,
+        cover: OpenFile?,
     ): ActiveMedia? =
         control.turn {
-            if (!isGenerationLive(gen) || prep.isCancelled || isActivating) return@turn null
-            val media = publishMedia(wireTypeOf(prep.kind), source, stored)
-            val cover = coverStored?.let { publishMedia("cover", checkNotNull(coverSource), it) }
-            isActivating = true
-            ActiveMedia(media, cover)
+            if (!isPreparationLive(prep) || preparation !== prep) return@turn null
+            val id = publishMedia(wireTypeOf(prep.kind), media)
+            val coverId = cover?.let { publishMedia("cover", it) }
+            val entry = ActiveMedia(id, coverId, prep.kind)
+            prep.registered = entry
+            prep.committing = true
+            publish()
+            entry
         }
 
     private fun publishMedia(
         kind: String,
-        source: MediaSource,
-        stored: StoredMedia,
-    ): String {
-        val mime = source.mimeType?.takeIf { it.isNotBlank() } ?: MediaHttp.mimeOf(source.displayName)
-        return mediaServer.register(
-            kind = kind,
-            mime = mime,
-            size = stored.size,
-            onDrained = { cacheCleanup.launch { deleteCopies(stored, null) } },
-            openReader = { cache.open(stored.id) },
-        )
-    }
+        file: OpenFile,
+    ): String =
+        mediaServer.register(kind, file.mime, file.input) {
+            readerCleanup.launch { runCatching { file.input.close() } }
+        }
 
     private fun wireTypeOf(kind: MediaKind): String =
         when (kind) {
@@ -539,6 +452,7 @@ internal class CastFeature(
 
             CastController.Reply.UNCERTAIN -> {
                 retireActiveMedia()
+                resetPlaybackState()
                 entry.isUncertain = true
                 activeMedia = entry
                 notice = UNCERTAIN_MEDIA_TEXT
@@ -556,6 +470,9 @@ internal class CastFeature(
                 notice = REJECTED_TEXT
                 accepted = false
             }
+        }
+        if (!accepted && activeMedia?.isUncertain == false) {
+            controller?.takeIf { it.isConnected }?.let(::startPolling)
         }
         notice?.let(notify)
         publish()
@@ -595,23 +512,36 @@ internal class CastFeature(
     private suspend fun buildChannel(
         route: EffectiveRoute,
         gen: Int,
+        replacing: Preparation? = null,
     ): CastController? =
         connectMutex.withLock {
             if (!isGenerationLive(gen)) return@withLock null
-            controller?.takeIf { it.isConnected }?.let { existing ->
+            // Keep the old session live while a replacement is still opening or dialing.
+            val replace = control.turn { replacing != null && activeMedia != null }
+            val existing = controller
+            if (!replace && existing != null && existing.isConnected) {
                 if (!mediaServer.isRunning) startMediaServer(route, gen)
                 return@withLock existing
             }
             val candidate = dialFirstPort(route, gen) ?: return@withLock null
+            var retired: CastController? = null
             val installed =
                 control.turn {
-                    if (!isGenerationLive(gen) || !candidate.isConnected) {
-                        false
-                    } else {
-                        controller = candidate
-                        true
+                    if (!isGenerationLive(gen) || !candidate.isConnected) return@turn false
+                    if (replacing != null && !isPreparationLive(replacing)) return@turn false
+                    if (replace) {
+                        playJob?.cancel()
+                        playJob = null
+                        pollJob?.cancel()
+                        pollJob = null
+                        retired = controller
+                        replacing?.committing = true
+                        publish()
                     }
+                    controller = candidate
+                    true
                 }
+            retired?.disconnect()
             if (!installed) {
                 candidate.disconnect()
                 return@withLock null
@@ -807,9 +737,10 @@ internal class CastFeature(
         pollJob = null
         seekDeadlineJob?.cancel()
         seekDeadlineJob = null
-        val wasActivating = isActivating
+        val wasActivating = preparation?.committing == true
+        cancelCurrentPreparation()
+        preparation = null
         val hadMedia = activeMedia != null || wasActivating
-        isActivating = false
         retireActiveMedia()
         resetPlaybackState()
         publish()
@@ -862,23 +793,6 @@ internal class CastFeature(
         entry.coverId?.let(mediaServer::unregister)
     }
 
-    private fun deleteCopies(
-        stored: StoredMedia?,
-        coverStored: StoredMedia?,
-    ) {
-        listOfNotNull(stored?.id, coverStored?.id).forEach { id ->
-            val deleted = runCatching { cache.delete(id) }.getOrDefault(false)
-            if (!deleted) {
-                control.turn {
-                    if (!deleteFailureNotified && !isClosed) {
-                        deleteFailureNotified = true
-                        notify(CACHE_DELETE_FAILED_TEXT)
-                    }
-                }
-            }
-        }
-    }
-
     private fun cancelJobsAndPreparation() {
         playJob?.cancel()
         playJob = null
@@ -890,21 +804,18 @@ internal class CastFeature(
         buildJob = null
         cancelCurrentPreparation()
         preparation = null
-        preparingBytes = null
-        preparingTotalBytes = null
     }
 
     private fun clearPreparation(prep: Preparation): Boolean {
         if (preparation !== prep) return false
         preparation = null
-        preparingBytes = null
-        preparingTotalBytes = null
         return true
     }
 
     private fun cancelCurrentPreparation() {
         val current = preparation ?: return
         current.isCancelled = true
+        current.registered?.let(::retireMedia)
         current.job?.cancel()
         picker.cancelPick()
     }
@@ -932,7 +843,7 @@ internal class CastFeature(
     private fun isGenerationLive(gen: Int): Boolean = !isClosed && liveGeneration == gen
 
     private fun isPreparationLive(prep: Preparation): Boolean =
-        isGenerationLive(prep.generation) && prep.selectionId == trackedSelectionId
+        !prep.isCancelled && isGenerationLive(prep.generation) && prep.selectionId == trackedSelectionId
 
     private fun controlRoute(): EffectiveRoute? = liveRoute ?: lastRoute
 
@@ -956,9 +867,10 @@ internal class CastFeature(
         control.requireTurn()
         view =
             CastView(
-                preparingBytes = if (preparation != null) preparingBytes else null,
-                preparingTotalBytes = if (preparation != null) preparingTotalBytes else null,
-                canCancelPreparation = preparation != null,
+                kind = activeMedia?.kind,
+                mediaUnconfirmed = activeMedia?.isUncertain == true,
+                preparing = preparation != null,
+                canCancelPreparation = preparation?.committing == false,
                 title = title,
                 playState = playState,
                 positionMs = viewPositionMs,
@@ -974,8 +886,7 @@ internal class CastFeature(
     private companion object {
         const val FALLBACK_PORT_1 = 13520
         const val FALLBACK_PORT_2 = 13521
-        const val COPY_BUFFER_SIZE = 64 * 1024
-        const val MAX_MEDIA_BYTES = 1024L * 1024L * 1024L
+
         const val MAX_COVER_BYTES = 16L * 1024L * 1024L
         const val POLL_INTERVAL_MS = 1_000L
         const val SEEK_CONFIRM_WINDOW_MS = 2_500L
@@ -988,13 +899,14 @@ internal class CastFeature(
         const val COMPLETED_STATE = "completed"
 
         const val UNAVAILABLE_TEXT = "电视控制通道不可用"
-        const val BUSY_TEXT = "投屏繁忙，请结算上一项媒体后重试"
+        const val BUSY_TEXT = "投屏繁忙，请稍后重试"
         const val NO_MEDIA_TEXT = "暂无投屏媒体"
         const val STALE_TEXT = "设备已切换，请重试"
         const val CHANNEL_NOT_READY_TEXT = "投屏通道未就绪，请稍后重试"
-        const val TOO_LARGE_TEXT = "媒体超过 1 GiB，已停止投屏"
+
         const val COVER_TOO_LARGE_TEXT = "封面超过 16 MiB，已停止投屏"
-        const val PREPARE_FAILED_TEXT = "无法准备所选媒体"
+        const val DIRECT_READ_TEXT = "无法直接读取这个文件，请保存到手机后重新选择"
+        const val PREPARE_FAILED_TEXT = "无法打开所选文件，请重新选择"
         const val UNCERTAIN_MEDIA_TEXT = "投屏结果未确认，可以退出投屏后重新选择"
         const val UNCERTAIN_BUSY_TEXT = "媒体正在切换或状态未确认"
         const val NOT_SENT_TEXT = "媒体指令未写出"
@@ -1004,7 +916,5 @@ internal class CastFeature(
         const val STOP_UNCONFIRMED_TEXT = "本地供片已结束，电视停止结果未确认"
         const val INVALID_RATE_TEXT = "倍速只能是 1、2 或 3"
         const val INVALID_VOLUME_TEXT = "音量须在 0 到 30 之间"
-        const val CACHE_DELETE_FAILED_TEXT = "投屏缓存删除失败，将在下次启动重试"
-        const val CACHE_CLEAR_FAILED_TEXT = "投屏缓存清理失败，将在下次启动重试"
     }
 }

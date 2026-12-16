@@ -11,8 +11,6 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import app.tvlink.app.CastCache
-import app.tvlink.app.FileCastCache
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.MediaPicker
 import app.tvlink.app.MonotonicClock
@@ -57,8 +55,6 @@ class AndroidPlatformServices(
     override val mediaPicker: MediaPicker
         get() = androidMediaPicker
 
-    /** Cast copies live under `cacheDir/cast/`, cleared on every app start by the app. */
-    override val castCache: CastCache = FileCastCache(File(appContext.cacheDir, "cast"))
     override val historyStorage: HistoryStorage =
         AndroidHistoryStorage { File(appContext.filesDir, "history.properties") }
 

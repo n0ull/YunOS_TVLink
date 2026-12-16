@@ -81,6 +81,9 @@ internal class ScriptedCastServer : AutoCloseable {
     @Volatile
     var playResponseGate: CountDownLatch? = null
 
+    @Volatile
+    var mediaResponseGate: CountDownLatch? = null
+
     val eventAckLatch = CountDownLatch(1)
 
     @Volatile
@@ -215,6 +218,7 @@ internal class ScriptedCastServer : AutoCloseable {
     private fun respond(recorded: RecordedRequest): Pair<Int, String> =
         when (recorded.target.substringBefore('?')) {
             "/setmedia" -> {
+                mediaResponseGate?.await(10, TimeUnit.SECONDS)
                 when (setMediaMode) {
                     SetMediaMode.ACCEPTED -> 200 to "{}"
                     SetMediaMode.REJECTED -> 500 to "{}"

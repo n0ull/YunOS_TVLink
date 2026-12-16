@@ -2,12 +2,9 @@ package app.tvlink.app
 
 import app.tvlink.link.EffectiveRoute
 import app.tvlink.protocol.IpAddresses
-import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.IOException
 import java.net.Inet6Address
 import java.net.NetworkInterface
-import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -38,88 +35,46 @@ class CastFeatureTest {
         }
     }
 
-    /** Source whose reads dribble, so preparation stays in flight long enough to cancel. */
-    private class SlowMediaSource(
-        private val bytes: ByteArray,
+    private class BlockingSource(
+        private val blockOpen: Boolean,
+        val entered: CountDownLatch = CountDownLatch(1),
+        val release: CompletableFuture<Unit> = CompletableFuture(),
     ) : MediaSource {
-        override val displayName: String = "slow.mp4"
-        override val mimeType: String? = "video/mp4"
-        override val totalBytes: Long = bytes.size.toLong()
+        override val displayName = "clip.mp4"
+        override val mimeType = "video/mp4"
+        val closed = AtomicBoolean()
 
-        override fun open(): MediaInput =
-            object : MediaInput {
-                private val stream = ByteArrayInputStream(bytes)
+        private fun block() {
+            entered.countDown()
+            release.get(15, TimeUnit.SECONDS)
+        }
 
-                override fun read(
+        override fun open(): MediaInput {
+            if (blockOpen) block()
+            return object : MediaInput {
+                override val size = 15L
+
+                override fun readAt(
+                    position: Long,
                     buffer: ByteArray,
                     offset: Int,
                     length: Int,
                 ): Int {
-                    Thread.sleep(25)
-                    return stream.read(buffer, offset, length)
+                    entered.countDown()
+                    // A provider may complete a blocking read even after the worker was interrupted.
+                    release.join()
+                    "blocked-payload".encodeToByteArray().copyInto(buffer, offset)
+                    return 15
                 }
 
-                override fun close() = stream.close()
+                override fun close() = closed.set(true)
             }
-    }
-
-    /** Cache wrapper whose startup clear blocks until released, holding `cacheReady` open. */
-    private class BlockingClearCache(
-        private val delegate: CastCache,
-        private val entered: CountDownLatch,
-        private val release: CountDownLatch,
-    ) : CastCache {
-        override suspend fun clearOnStartup(): Boolean {
-            entered.countDown()
-            release.await(10, TimeUnit.SECONDS)
-            return delegate.clearOnStartup()
         }
-
-        override fun begin(): CastCacheWriter = delegate.begin()
-
-        override fun open(entryId: String): CastCacheReader? = delegate.open(entryId)
-
-        override fun delete(entryId: String): Boolean = delegate.delete(entryId)
-    }
-
-    /** Cache wrapper whose first open blocks, parking a media handler mid-acquire. */
-    private class BlockingOpenCache(
-        private val delegate: CastCache,
-        private val entered: CountDownLatch,
-        private val release: CountDownLatch,
-    ) : CastCache {
-        private val opened = AtomicBoolean(false)
-
-        override suspend fun clearOnStartup(): Boolean = delegate.clearOnStartup()
-
-        override fun begin(): CastCacheWriter = delegate.begin()
-
-        override fun open(entryId: String): CastCacheReader? {
-            if (opened.compareAndSet(false, true)) {
-                entered.countDown()
-                release.await(10, TimeUnit.SECONDS)
-            }
-            return delegate.open(entryId)
-        }
-
-        override fun delete(entryId: String): Boolean = delegate.delete(entryId)
-    }
-
-    /** A cache whose writer creation fails, after the picker has already opened its input. */
-    private class ThrowingCache : CastCache {
-        override suspend fun clearOnStartup(): Boolean = true
-
-        override fun begin(): CastCacheWriter = throw IOException("disk full")
-
-        override fun open(entryId: String): CastCacheReader? = null
-
-        override fun delete(entryId: String): Boolean = true
     }
 
     private var scope: CoroutineScope? = null
     private var server: ScriptedCastServer? = null
     private var feature: CastFeature? = null
-    private var cacheDir: File? = null
     private val notices = CopyOnWriteArrayList<String>()
 
     @AfterTest
@@ -132,11 +87,9 @@ class CastFeatureTest {
         }
         scope?.cancel()
         server?.close()
-        cacheDir?.deleteRecursively()
         feature = null
         scope = null
         server = null
-        cacheDir = null
     }
 
     private val control = ControlLoop()
@@ -149,13 +102,10 @@ class CastFeatureTest {
     private fun createFeature(
         scriptedServer: ScriptedCastServer,
         picker: MediaPicker,
-        cache: CastCache? = null,
     ): CastFeature {
         val realScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = realScope
         server = scriptedServer
-        val dir = cacheDir ?: Files.createTempDirectory("cast-feature-test").toFile()
-        cacheDir = dir
         val created =
             CastFeature(
                 scope = realScope,
@@ -164,13 +114,11 @@ class CastFeatureTest {
                 mediaServer = MediaHttpServer(),
                 newController = ::SocketCastController,
                 picker = picker,
-                cache = cache ?: FileCastCache(dir),
                 ports = ConnectionPorts(castPort = scriptedServer.port),
                 writeTimeoutMillis = { 500L },
                 notify = { text -> notices += text },
             )
         feature = created
-        control.turn { created.onStart() }
         return created
     }
 
@@ -232,9 +180,6 @@ class CastFeatureTest {
         }
     }
 
-    private fun remainingCacheCopies(): List<File> =
-        cacheDir?.listFiles()?.filter { it.name.startsWith("cast-") }.orEmpty()
-
     @Test
     fun uncertainSetMediaOccupiesTheSlotUntilStop() {
         val scripted = ScriptedCastServer()
@@ -262,26 +207,21 @@ class CastFeatureTest {
     }
 
     @Test
-    fun cancellingPreparationStopsTheCopyAndFreesTheSlot() {
+    fun cancellationDuringOpenReleasesTheLateFileAndFreesTheSlot() {
         val scripted = ScriptedCastServer()
         val picker = FakePicker()
-        picker.next = SlowMediaSource(ByteArray(1024 * 1024) { 1 })
+        val slow = BlockingSource(blockOpen = true)
+        picker.next = slow
         val cast = newFeature(scripted, picker)
-
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { (cast.view.preparingBytes ?: 0) > 0 }
-        assertEquals(1024 * 1024L, cast.view.preparingTotalBytes)
-
+        assertTrue(slow.entered.await(5, TimeUnit.SECONDS))
         control.turn { cast.cancelPreparation() }
-        awaitCondition { cast.view.preparingBytes == null && !cast.view.canCancelPreparation }
-        awaitCondition {
-            remainingCacheCopies().none { it.name.endsWith(".cache") || it.name.endsWith(".tmp") }
-        }
-        assertEquals(0, scripted.setMediaCount())
-
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+        assertFalse(cast.view.preparing)
+        picker.next = BytesMediaSource("new.mp4", "video/mp4", "hello".toByteArray())
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "clip.mp4" }
+        slow.release.complete(Unit)
+        awaitCondition { slow.closed.get() && cast.view.title == "new.mp4" }
+        assertEquals(1, scripted.setMediaCount())
     }
 
     /** B1: stop must reach the TV, and the same channel must stay usable for the next pick. */
@@ -334,37 +274,27 @@ class CastFeatureTest {
         awaitCondition(timeoutMillis = 5_000) { cast.view.positionMs == 77_000L }
     }
 
-    /** B5: a failing cache.begin() after source.open() must still close the input. */
     @Test
-    fun aCacheBeginFailureStillClosesThePickedInput() {
+    fun failedCoverOpenClosesTheMainFileAndPreservesTheCurrentCast() {
         val scripted = ScriptedCastServer()
-        val closed = AtomicBoolean(false)
         val picker = FakePicker()
-        picker.next =
-            object : MediaSource {
-                override val displayName: String = "clip.mp4"
-                override val mimeType: String? = "video/mp4"
-                override val totalBytes: Long = 4L
-
-                override fun open(): MediaInput =
-                    object : MediaInput {
-                        override fun read(
-                            buffer: ByteArray,
-                            offset: Int,
-                            length: Int,
-                        ): Int = -1
-
-                        override fun close() {
-                            closed.set(true)
-                        }
-                    }
-            }
-        val cast = createFeature(scripted, picker, ThrowingCache())
-        selectRoute(cast)
-
+        val original = BytesMediaSource("original.mp4", "video/mp4", byteArrayOf(1))
+        picker.next = original
+        val cast = newFeature(scripted, picker)
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { notices.any { it.contains("无法准备所选媒体") } }
-        assertTrue(closed.get(), "the picked input leaked when the cache refused the writer")
+        awaitCondition { cast.view.playState == "playing" }
+        val broken =
+            object : MediaSource by original {
+                override fun open(): MediaInput = throw IOException("access revoked")
+            }
+        val replacement = BytesMediaSource("song.mp3", "audio/mpeg", byteArrayOf(2), broken)
+        picker.next = replacement
+        control.turn { cast.pickMedia(MediaKind.AUDIO, 1) }
+        awaitCondition { replacement.closed.get() && !cast.view.preparing }
+        assertTrue(notices.any { it.contains("无法打开") })
+        assertFalse(original.closed.get())
+        assertEquals("original.mp4", cast.view.title)
+        assertEquals(1, scripted.setMediaCount())
     }
 
     @Test
@@ -408,20 +338,81 @@ class CastFeatureTest {
     }
 
     @Test
-    fun acceptedReplacementDeletesThePreviousCopy() {
+    fun rejectedReplacementKeepsPollingThePreviousFile() {
+        val scripted = ScriptedCastServer()
+        val file = BytesMediaSource("first.mp4", "video/mp4", byteArrayOf(1))
+        val picker = FakePicker().apply { next = file }
+        val cast = newFeature(scripted, picker)
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { cast.view.playState == "playing" }
+        scripted.setMediaMode = ScriptedCastServer.SetMediaMode.REJECTED
+        val next = BytesMediaSource("second.mp4", "video/mp4", byteArrayOf(2))
+        picker.next = next
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { next.closed.get() && !cast.view.preparing }
+        assertEquals("first.mp4", cast.view.title)
+        assertFalse(file.closed.get())
+        scripted.playbackState = "completed"
+        awaitCondition { file.closed.get() && cast.view.playState == "completed" }
+    }
+
+    @Test
+    fun uncertainReplacementDoesNotShowPreviousTitleOrProgress() {
+        val scripted = ScriptedCastServer()
+        scripted.playbackPositionMs = 7000
+        val picker = FakePicker().apply { next = BytesMediaSource("first.mp4", "video/mp4", byteArrayOf(1)) }
+        val cast = newFeature(scripted, picker)
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { cast.view.positionMs == 7000L }
+        scripted.setMediaMode = ScriptedCastServer.SetMediaMode.CLOSE_NO_RESPONSE
+        picker.next = BytesMediaSource("new.mp3", "audio/mpeg", byteArrayOf(2))
+        control.turn { cast.pickMedia(MediaKind.AUDIO, 1) }
+        awaitCondition { cast.view.mediaUnconfirmed }
+        assertEquals(null, cast.view.title)
+        assertEquals(null, cast.view.playState)
+        assertEquals(0L, cast.view.positionMs)
+    }
+
+    @Test
+    fun stopRevokesTheUrlBeforeSetMediaResponds() {
+        val scripted = ScriptedCastServer()
+        val gate = CountDownLatch(1)
+        scripted.mediaResponseGate = gate
+        val file = BytesMediaSource("clip.mp4", "video/mp4", byteArrayOf(1))
+        val cast = newFeature(scripted, FakePicker().apply { next = file })
+        try {
+            control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+            awaitCondition { scripted.setMediaCount() == 1 }
+            val uri = mediaUri(scripted)
+            control.turn { cast.cast(CastAction.STOP, 1) }
+            java.net.Socket(uri.host, uri.port).use { socket ->
+                socket.soTimeout = 5000
+                socket.getOutputStream().write("GET ${uri.path} HTTP/1.1\r\nHost: x\r\n\r\n".encodeToByteArray())
+                val response = socket.getInputStream().readBytes().decodeToString()
+                assertTrue(response.startsWith("HTTP/1.1 404"), response)
+            }
+            awaitCondition { file.closed.get() }
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun acceptedReplacementReleasesThePreviousFile() {
         val scripted = ScriptedCastServer()
         val picker = FakePicker()
-        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        val original = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        picker.next = original
         val cast = newFeature(scripted, picker)
 
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "first.mp4" }
-        awaitCondition { remainingCacheCopies().count { it.name.endsWith(".cache") } == 1 }
+        assertFalse(original.closed.get())
 
         picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "second.mp4" }
-        awaitCondition { remainingCacheCopies().count { it.name.endsWith(".cache") } == 1 }
+        awaitCondition { original.closed.get() }
     }
 
     /**
@@ -435,20 +426,21 @@ class CastFeatureTest {
         val playGate = CountDownLatch(1)
         scripted.playResponseGate = playGate
         val picker = FakePicker()
-        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        val original = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        picker.next = original
         val cast = newFeature(scripted, picker)
 
         try {
             control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
             awaitCondition { cast.view.title == "first.mp4" }
             assertFalse(cast.view.canCancelPreparation, "preparation stayed open after setMedia settled")
-            assertEquals(null, cast.view.preparingBytes)
+            assertFalse(cast.view.preparing)
 
             scripted.playResponseGate = null
             picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
             control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
             awaitCondition(timeoutMillis = 3_000) { cast.view.title == "second.mp4" }
-            awaitCondition { remainingCacheCopies().count { it.name.endsWith(".cache") } == 1 }
+            awaitCondition { original.closed.get() }
             assertTrue(notices.none { it.contains("繁忙") }, notices.toString())
             assertTrue(notices.none { it.contains("播放结果未确认") }, notices.toString())
         } finally {
@@ -457,76 +449,45 @@ class CastFeatureTest {
     }
 
     @Test
-    fun appCancellationDoesNotLoseCleanupWhenTheLastReaderClosesLater() {
+    fun appCancellationDoesNotLoseCleanupWhenTheLastReadFinishesLater() {
         val scripted = ScriptedCastServer()
-        val dir = Files.createTempDirectory("cast-feature-test").toFile()
-        cacheDir = dir
-        val files = FileCastCache(dir)
-        val closing = CountDownLatch(1)
-        val release = CompletableFuture<Unit>()
-        val events = CopyOnWriteArrayList<String>()
-        val cache =
-            object : CastCache by files {
-                override fun open(entryId: String): CastCacheReader? {
-                    val reader = files.open(entryId) ?: return null
-                    return object : CastCacheReader by reader {
-                        override fun close() {
-                            closing.countDown()
-                            // A real file close can outlive the HTTP worker pool's interrupt.
-                            release.join()
-                            reader.close()
-                            events += "closed"
-                        }
-                    }
-                }
-
-                override fun delete(entryId: String): Boolean {
-                    events += "delete"
-                    return files.delete(entryId)
-                }
-            }
-        val picker = FakePicker()
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
-        val cast = createFeature(scripted, picker, cache)
-        selectRoute(cast)
+        val source = BlockingSource(blockOpen = false)
+        val picker = FakePicker().apply { next = source }
+        val cast = newFeature(scripted, picker)
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "clip.mp4" }
-        val body = scripted.requests.single { it.target == "/setmedia" }.body
-        val uri = java.net.URI(checkNotNull(Regex(""""content_url":"([^"]+)"""").find(body)).groupValues[1])
-
+        val uri = mediaUri(scripted)
         try {
             java.net.Socket(uri.host, uri.port).use { client ->
-                val output = client.getOutputStream()
-                output.write("GET ${uri.path} HTTP/1.1\r\nHost: x\r\n\r\n".encodeToByteArray())
-                output.flush()
-                assertTrue(closing.await(5, TimeUnit.SECONDS), "no reader reached close, events=$events")
+                client.getOutputStream().write("GET ${uri.path} HTTP/1.1\r\nHost: x\r\n\r\n".encodeToByteArray())
+                assertTrue(source.entered.await(5, TimeUnit.SECONDS))
                 control.turn { cast.close() }
                 checkNotNull(scope).cancel()
-                assertTrue(events.isEmpty(), "deleted before reader drained: $events")
-                assertTrue(remainingCacheCopies().any { it.name.endsWith(".cache") })
+                assertFalse(source.closed.get())
             }
         } finally {
-            release.complete(Unit)
+            source.release.complete(Unit)
         }
-        awaitCondition { remainingCacheCopies().none { it.name.endsWith(".cache") } }
-        assertEquals(listOf("closed", "delete"), events.toList())
+        awaitCondition { source.closed.get() }
+    }
+
+    private fun mediaUri(scripted: ScriptedCastServer): java.net.URI {
+        val body = scripted.requests.single { it.target == "/setmedia" }.body
+        return java.net.URI(checkNotNull(Regex(""""content_url":"([^"]+)"""").find(body)).groupValues[1])
     }
 
     @Test
-    fun closeSettlesAndDeletesCopies() {
+    fun closeReleasesBothMediaAndCover() {
         val scripted = ScriptedCastServer()
-        val picker = FakePicker()
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+        val cover = BytesMediaSource("art.jpg", "image/jpeg", byteArrayOf(1))
+        val file = BytesMediaSource("song.mp3", "audio/mpeg", byteArrayOf(2), cover)
+        val picker = FakePicker().apply { next = file }
         val cast = newFeature(scripted, picker)
-
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "clip.mp4" }
-
+        control.turn { cast.pickMedia(MediaKind.AUDIO, 1) }
+        awaitCondition { cast.view.title == "song.mp3" }
+        assertFalse(cover.closed.get())
         control.turn { cast.close() }
-        awaitCondition(timeoutMillis = 5_000) {
-            remainingCacheCopies().none { it.name.endsWith(".cache") }
-        }
-        assertTrue(remainingCacheCopies().none { it.name.endsWith(".cache") }, remainingCacheCopies().toString())
+        awaitCondition { file.closed.get() && cover.closed.get() }
     }
 
     /**
@@ -538,7 +499,8 @@ class CastFeatureTest {
     fun sameSelectionEndpointChangeRetiresTheOldChannelAndRoute() {
         val scripted = ScriptedCastServer()
         val picker = FakePicker()
-        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        val original = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        picker.next = original
         val cast = newFeature(scripted, picker)
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "first.mp4" }
@@ -548,7 +510,7 @@ class CastFeatureTest {
         selectRoute(cast, idcSessionId = 2, projectionPort = 13521)
         awaitCondition { cast.view.title == null }
         awaitCondition { scripted.connections.get() == 2 }
-        awaitCondition { remainingCacheCopies().none { it.name.endsWith(".cache") } }
+        awaitCondition { original.closed.get() }
         // The old channel retires and only the new route's channel stays active.
         awaitCondition { scripted.activeConnections.get() == 1 }
 
@@ -610,72 +572,94 @@ class CastFeatureTest {
         awaitCondition { scripted.activeConnections.get() == 1 }
     }
 
-    /** Natural completion stops polling AND retires the finished copy's cache. */
+    /** Natural completion stops polling AND retires the finished file. */
     @Test
-    fun naturalCompletionAlsoDeletesTheFinishedCacheCopy() {
+    fun naturalCompletionReleasesTheFinishedFile() {
         val scripted = ScriptedCastServer()
         val picker = FakePicker()
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+        val original = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+        picker.next = original
         val cast = newFeature(scripted, picker)
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "clip.mp4" }
-        awaitCondition { remainingCacheCopies().count { it.name.endsWith(".cache") } == 1 }
+        assertFalse(original.closed.get())
 
         scripted.playbackState = "completed"
         awaitCondition { cast.view.playState == "completed" }
-        awaitCondition { remainingCacheCopies().none { it.name.endsWith(".cache") } }
+        awaitCondition { original.closed.get() }
     }
 
-    /** A cancel while the preparation still waits for the startup clear frees the slot. */
     @Test
-    fun cancellingWhileWaitingForCacheReadyReleasesThePreparationSlot() {
+    fun largeFileIsNotReadUntilTheTvRequestsARange() {
         val scripted = ScriptedCastServer()
-        val dir = Files.createTempDirectory("cast-feature-test").toFile()
-        cacheDir = dir
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val picker = FakePicker()
-        val cast = createFeature(scripted, picker, BlockingClearCache(FileCastCache(dir), entered, release))
-        selectRoute(cast)
-        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        val start = 3_000_000_000L
+        val positions = CopyOnWriteArrayList<Long>()
+        val file =
+            object : MediaSource {
+                override val displayName = "large.mp4"
+                override val mimeType = "video/mp4"
 
-        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.canCancelPreparation }
-        control.turn { cast.cancelPreparation() }
-        awaitCondition { !cast.view.canCancelPreparation && cast.view.preparingBytes == null }
-        assertEquals(0, picker.calls)
+                override fun open(): MediaInput =
+                    object : MediaInput {
+                        override val size = start + 4
 
-        release.countDown()
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "hello".toByteArray())
+                        override fun readAt(
+                            position: Long,
+                            buffer: ByteArray,
+                            offset: Int,
+                            length: Int,
+                        ): Int {
+                            positions += position
+                            if (position != start || length != 4) return -1
+                            "tail".encodeToByteArray().copyInto(buffer, offset)
+                            return 4
+                        }
+
+                        override fun close() = Unit
+                    }
+            }
+        val cast = newFeature(scripted, FakePicker().apply { next = file })
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
-        awaitCondition { cast.view.title == "clip.mp4" }
+        awaitCondition { cast.view.title == "large.mp4" }
+        assertTrue(positions.isEmpty())
+        val uri = mediaUri(scripted)
+        java.net.Socket(uri.host, uri.port).use { socket ->
+            socket.soTimeout = 5000
+            val request = "GET ${uri.path} HTTP/1.1\r\nHost: x\r\nRange: bytes=$start-\r\n\r\n"
+            socket.getOutputStream().write(request.encodeToByteArray())
+            val reply = socket.getInputStream().readBytes().decodeToString()
+            assertTrue(reply.startsWith("HTTP/1.1 206") && reply.endsWith("tail"), reply)
+        }
+        assertEquals(listOf(start), positions.toList())
     }
 
-    /**
-     * A handler parked inside a blocking `cache.open` must not stall the control turn:
-     * STOP returns at once, and once the open returns the sealed entry refuses the read
-     * and the copy is deleted after the lease drains.
-     */
     @Test
-    fun stopDuringABlockedCacheOpenDoesNotBlockTheTurnAndRefusesTheRead() {
+    fun unsupportedFileNeverReachesTheTvAndAllowsReselection() {
         val scripted = ScriptedCastServer()
-        val dir = Files.createTempDirectory("cast-feature-test").toFile()
-        cacheDir = dir
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
         val picker = FakePicker()
-        picker.next = BytesMediaSource("clip.mp4", "video/mp4", "blocked-payload".toByteArray())
-        val cast = createFeature(scripted, picker, BlockingOpenCache(FileCastCache(dir), entered, release))
-        selectRoute(cast)
+        val file = BytesMediaSource("new.mp4", "video/mp4", byteArrayOf(1))
+        picker.next =
+            object : MediaSource by file {
+                override fun open(): MediaInput? = null
+            }
+        val cast = newFeature(scripted, picker)
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { !cast.view.preparing && notices.any { "直接读取" in it } }
+        assertEquals(0, scripted.setMediaCount())
+        picker.next = file
+        control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
+        awaitCondition { cast.view.title == "new.mp4" }
+    }
+
+    @Test
+    fun stopDuringABlockedReadDoesNotBlockTheTurnAndRefusesTheRead() {
+        val scripted = ScriptedCastServer()
+        val source = BlockingSource(blockOpen = false)
+        val picker = FakePicker().apply { next = source }
+        val cast = newFeature(scripted, picker)
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "clip.mp4" }
-        val mediaUrl =
-            Regex(""""content_url":"([^"]+)"""")
-                .find(scripted.requests.single { it.target == "/setmedia" }.body)
-                ?.groupValues
-                ?.get(1)
-                ?: error("no content_url recorded")
-        val uri = java.net.URI(mediaUrl)
+        val uri = mediaUri(scripted)
 
         val client = java.net.Socket()
         client.connect(java.net.InetSocketAddress(uri.host, uri.port))
@@ -684,19 +668,19 @@ class CastFeatureTest {
             "GET ${uri.path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1),
         )
         client.getOutputStream().flush()
-        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        assertTrue(source.entered.await(5, TimeUnit.SECONDS))
 
-        // STOP lands in a turn while cache.open is parked: it must return immediately.
+        // STOP lands in a turn while a file read is parked: it must return immediately.
         val stopThread =
             Thread({ control.turn { cast.cast(CastAction.STOP, 1) } }, "cast-stop-turn").apply {
                 isDaemon = true
                 start()
             }
         stopThread.join(2_000)
-        assertFalse(stopThread.isAlive, "the control turn blocked on cache.open")
-        assertTrue(dir.listFiles().orEmpty().any { it.name.endsWith(".cache") }, "cache deleted during open")
+        assertFalse(stopThread.isAlive, "the control turn blocked on a file read")
+        assertFalse(source.closed.get())
 
-        release.countDown()
+        source.release.complete(Unit)
         val response =
             try {
                 String(client.getInputStream().readBytes(), Charsets.ISO_8859_1)
@@ -705,9 +689,7 @@ class CastFeatureTest {
             }
         // The sealed entry refused the read: no payload bytes reached the client.
         assertFalse(response.contains("blocked-payload"), response)
-        awaitCondition {
-            dir.listFiles().orEmpty().none { it.name.startsWith("cast-") && it.name.endsWith(".cache") }
-        }
+        awaitCondition { source.closed.get() }
     }
 
     /** An audio cover over the 16 MiB budget is Cast's rejection (with notice), not a silent drop. */
@@ -773,7 +755,8 @@ class CastFeatureTest {
             isIpv6 = true,
         )
         awaitCondition { cast.view.mediaServerUrl != null }
-        picker.next = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        val original = BytesMediaSource("first.mp4", "video/mp4", "first".toByteArray())
+        picker.next = original
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }
         awaitCondition { cast.view.title == "first.mp4" }
         assertEquals(1, scripted.connections.get())
@@ -791,7 +774,7 @@ class CastFeatureTest {
         )
         awaitCondition { cast.view.title == null }
         awaitCondition { scripted.connections.get() == 2 }
-        awaitCondition { remainingCacheCopies().none { it.name.endsWith(".cache") } }
+        awaitCondition { original.closed.get() }
 
         picker.next = BytesMediaSource("second.mp4", "video/mp4", "second".toByteArray())
         control.turn { cast.pickMedia(MediaKind.VIDEO, 1) }

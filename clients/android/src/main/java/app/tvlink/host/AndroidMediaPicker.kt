@@ -1,15 +1,15 @@
 package app.tvlink.host
 
 import android.content.Context
+import android.content.res.AssetFileDescriptor
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.Os
 import app.tvlink.app.MediaInput
 import app.tvlink.app.MediaKind
 import app.tvlink.app.MediaPicker
 import app.tvlink.app.MediaSource
-import java.io.IOException
-import java.io.InputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -195,19 +195,14 @@ class AndroidMediaPicker(
         return picks.deliver(launched.requestId, source)
     }
 
-    /** Wraps a picked [uri] as a lazily-described streaming [MediaSource]. Host-only entry. */
+    /** Wraps a picked [uri] as a lazily-described [MediaSource]. Host-only entry. */
     fun sourceFor(
         uri: Uri,
         kind: MediaKind,
     ): MediaSource = UriMediaSource(appContext, uri, kind)
 }
 
-/**
- * A SAF [Uri] as a [MediaSource]. Metadata (display name, system MIME, size) is queried
- * lazily on the caller's IO thread; [open] streams via the content resolver. Audio picks
- * carry their embedded cover art (extracted lazily, bounded by the 16 MiB cover budget
- * the app enforces while copying).
- */
+/** Keep the chosen descriptor open for the cast, including subsequent HTTP range requests. */
 private class UriMediaSource(
     private val context: Context,
     private val uri: Uri,
@@ -217,15 +212,25 @@ private class UriMediaSource(
 
     override val mimeType: String? by lazy { runCatching { context.contentResolver.getType(uri) }.getOrNull() }
 
-    override val totalBytes: Long? by lazy { querySize() }
-
     override val cover: MediaSource? by lazy { if (kind == MediaKind.AUDIO) extractCover() else null }
 
-    override fun open(): MediaInput {
-        val stream =
-            context.contentResolver.openInputStream(uri)
-                ?: throw IOException("cannot open picked media")
-        return StreamMediaInput(stream)
+    override fun open(): MediaInput? {
+        val asset = context.contentResolver.openAssetFileDescriptor(uri, "r") ?: return null
+        var transferred = false
+        try {
+            val length = asset.length.takeIf { it >= 0 } ?: querySize() ?: return null
+            if (length <= 0 || asset.startOffset > Long.MAX_VALUE - length) return null
+            val file = UriInput(asset, length)
+            // A provider can report a size for a pipe. Probe the actual positional operation.
+            if (file.readAt(0, ByteArray(1), 0, 1) != 1) return null
+            transferred = true
+            return file
+        } catch (error: android.system.ErrnoException) {
+            if (error.errno != android.system.OsConstants.ESPIPE) throw error
+            return null
+        } finally {
+            if (!transferred) asset.close()
+        }
     }
 
     private fun queryDisplayName(): String? {
@@ -253,9 +258,6 @@ private class UriMediaSource(
         return try {
             retriever.setDataSource(context, uri)
             val art = retriever.embeddedPicture ?: return null
-            // Only emptiness is filtered here: the 16 MiB cover limit is Cast's decision
-            // (it copies under a budget and reports the rejection), so an oversized cover
-            // must reach it instead of being silently dropped here.
             if (art.isEmpty()) return null
             if (isPng(art)) {
                 BytesMediaSource("cover.png", "image/png", art)
@@ -281,53 +283,47 @@ private class UriMediaSource(
             bytes[7] == 0x0A.toByte()
 }
 
-/** In-memory [MediaSource] for extracted covers; each [open] starts over. Host-local copy. */
+private class UriInput(
+    private val asset: AssetFileDescriptor,
+    override val size: Long,
+) : MediaInput {
+    override fun readAt(
+        position: Long,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
+        if (position !in 0 until size) return -1
+        val count = minOf(length.toLong(), size - position).toInt()
+        return Os.pread(asset.fileDescriptor, buffer, offset, count, asset.startOffset + position)
+    }
+
+    override fun close() = asset.close()
+}
+
 internal class BytesMediaSource(
     override val displayName: String,
     override val mimeType: String?,
     private val bytes: ByteArray,
     override val cover: MediaSource? = null,
 ) : MediaSource {
-    override val totalBytes: Long = bytes.size.toLong()
-
     override fun open(): MediaInput =
         object : MediaInput {
-            private var position = 0
+            override val size = bytes.size.toLong()
 
-            @Synchronized
-            override fun read(
+            override fun readAt(
+                position: Long,
                 buffer: ByteArray,
                 offset: Int,
                 length: Int,
             ): Int {
-                require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
-                if (length == 0) return 0
-                if (position >= bytes.size) return -1
-                val count = minOf(length, bytes.size - position)
-                bytes.copyInto(buffer, destinationOffset = offset, startIndex = position, endIndex = position + count)
-                position += count
+                if (position !in 0 until size) return -1
+                val start = position.toInt()
+                val count = minOf(length, bytes.size - start)
+                bytes.copyInto(buffer, offset, start, start + count)
                 return count
             }
 
             override fun close() = Unit
         }
-}
-
-/** [MediaInput] over a blocking stream; [read] runs on the app's IO dispatcher. */
-private class StreamMediaInput(
-    private val stream: InputStream,
-) : MediaInput {
-    override fun read(
-        buffer: ByteArray,
-        offset: Int,
-        length: Int,
-    ): Int {
-        require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
-        if (length == 0) return 0
-        return stream.read(buffer, offset, length)
-    }
-
-    override fun close() {
-        runCatching { stream.close() }
-    }
 }

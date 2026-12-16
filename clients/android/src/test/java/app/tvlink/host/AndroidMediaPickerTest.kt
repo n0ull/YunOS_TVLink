@@ -154,4 +154,21 @@ class AndroidMediaPickerTest {
             assertTrue(picks.deliver(1, source))
             assertSame(source, withTimeout(5_000) { first.await() })
         }
+
+    @Test
+    fun onlyOldCastCopiesAreRemoved() {
+        val dir =
+            java.nio.file.Files
+                .createTempDirectory("cast-upgrade")
+                .toFile()
+        try {
+            val keep = dir.resolve("video.mp4").apply { writeText("video") }
+            dir.resolve("cast-test.tmp").writeText("partial")
+            dir.resolve("cast-test.cache").writeText("old")
+            clearLegacyCastFiles(dir)
+            assertEquals(listOf(keep), dir.listFiles()?.toList())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

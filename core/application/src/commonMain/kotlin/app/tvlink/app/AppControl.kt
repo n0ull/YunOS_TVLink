@@ -77,7 +77,6 @@ internal class AppControl(
             clock = services.clock,
             control = controlLoop,
             picker = services.mediaPicker,
-            cache = services.castCache,
             ports = services.ports,
             writeTimeoutMillis = { services.castWriteTimeoutMillis },
             notify = ::addNotice,
@@ -150,7 +149,6 @@ internal class AppControl(
             }
         }
         inTurn {
-            castFeature.onStart()
             history.loadOnce()
         }
     }

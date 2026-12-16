@@ -7,27 +7,27 @@ internal class BytesMediaSource(
     private val bytes: ByteArray,
     override val cover: MediaSource? = null,
 ) : MediaSource {
-    override val totalBytes: Long = bytes.size.toLong()
+    val closed =
+        java.util.concurrent.atomic
+            .AtomicBoolean()
 
     override fun open(): MediaInput =
         object : MediaInput {
-            private var position = 0
+            override val size = bytes.size.toLong()
 
-            @Synchronized
-            override fun read(
+            override fun readAt(
+                position: Long,
                 buffer: ByteArray,
                 offset: Int,
                 length: Int,
             ): Int {
-                require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
-                if (length == 0) return 0
-                if (position >= bytes.size) return -1
-                val count = minOf(length, bytes.size - position)
-                bytes.copyInto(buffer, destinationOffset = offset, startIndex = position, endIndex = position + count)
-                position += count
+                if (position !in 0 until size) return -1
+                val start = position.toInt()
+                val count = minOf(length, bytes.size - start)
+                bytes.copyInto(buffer, offset, start, start + count)
                 return count
             }
 
-            override fun close() = Unit
+            override fun close() = closed.set(true)
         }
 }

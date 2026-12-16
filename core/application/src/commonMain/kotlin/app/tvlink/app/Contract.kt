@@ -162,14 +162,6 @@ interface PlatformServices {
         get() = NoopMediaPicker
 
     /**
-     * Cast media cache: the on-disk copies the TV pulls from. Clearing, storing, opening
-     * segmented readers and deleting all stay behind this interface; no platform file type
-     * crosses the contract.
-     */
-    val castCache: CastCache
-        get() = NoopCastCache
-
-    /**
      * Per-write deadline for the embedded cast HTTP server: one header or body chunk that
      * cannot be written within this budget gets its connection closed (slow-client guard).
      */
@@ -181,29 +173,6 @@ internal const val DEFAULT_CAST_WRITE_TIMEOUT_MS = 3_000L
 
 internal object NoopMediaPicker : MediaPicker {
     override suspend fun pick(kind: MediaKind): MediaSource? = null
-}
-
-internal object NoopCastCache : CastCache {
-    override suspend fun clearOnStartup(): Boolean = true
-
-    override fun begin(): CastCacheWriter =
-        object : CastCacheWriter {
-            override fun write(
-                buffer: ByteArray,
-                offset: Int,
-                length: Int,
-            ) = Unit
-
-            override fun commit(): StoredMedia? = null
-
-            override fun discard() = Unit
-
-            override fun close() = discard()
-        }
-
-    override fun open(entryId: String): CastCacheReader? = null
-
-    override fun delete(entryId: String): Boolean = true
 }
 
 /** Outcome of writing one screenshot to platform storage; never inferred from a local cache. */
@@ -241,79 +210,8 @@ internal object MarkerOnlyScreenshotImages : ScreenshotImages {
     override suspend fun save(jpeg: ByteArray): ScreenshotSaveResult = ScreenshotSaveResult.Failed("Unavailable")
 }
 
-/**
- * One picked medium as a segmented, closeable byte stream. [read] copies into the caller's
- * buffer at [offset] and returns the count, or -1 at end of stream. Implementations block;
- * callers run them off the main thread. Pure Kotlin so the contract stays portable.
- */
+/** One open file. [readAt] may be called concurrently for independent HTTP ranges. */
 interface MediaInput : AutoCloseable {
-    fun read(
-        buffer: ByteArray,
-        offset: Int,
-        length: Int,
-    ): Int
-
-    override fun close()
-}
-
-/**
- * A picked medium that can be opened for segmented reading more than once. [mimeType] is
- * the system-provided type when known (preferred over extension inference); [totalBytes]
- * is the full size when known, for preparation progress. [cover] is an optional embedded
- * cover (audio art, still image), itself a [MediaSource] without a further cover.
- */
-interface MediaSource {
-    val displayName: String
-    val mimeType: String?
-    val totalBytes: Long?
-    val cover: MediaSource?
-        get() = null
-
-    fun open(): MediaInput
-}
-
-/** System media selection; see [PlatformServices.mediaPicker]. */
-interface MediaPicker {
-    suspend fun pick(kind: MediaKind): MediaSource?
-
-    /**
-     * Drops any in-flight [pick] (the suspended call returns null). The owner calls this
-     * on cancel/disconnect/reselection so a late system-picker result can never land on
-     * the next pick. Default is a no-op for pickers backed by plain suspension.
-     */
-    fun cancelPick() = Unit
-}
-
-/** One committed cache copy: an opaque entry id plus its exact byte size. */
-data class StoredMedia(
-    val id: String,
-    val size: Long,
-)
-
-/**
- * Streaming writer for one cache copy. [write] appends one chunk (blocking; call off the
- * main thread), [commit] settles the copy as servable, [discard] drops the partial file.
- * [close] without a prior settle discards.
- */
-interface CastCacheWriter : AutoCloseable {
-    fun write(
-        buffer: ByteArray,
-        offset: Int,
-        length: Int,
-    )
-
-    fun commit(): StoredMedia?
-
-    fun discard()
-
-    override fun close()
-}
-
-/**
- * Random-access reader over one committed cache copy, for HTTP range serving. Each handle
- * has its own positionless [readAt]; closing is idempotent. Blocking; call off main.
- */
-interface CastCacheReader : AutoCloseable {
     val size: Long
 
     /** Copies up to [length] bytes at [position] into [buffer]; -1 when [position] is at end. */
@@ -327,23 +225,27 @@ interface CastCacheReader : AutoCloseable {
     override fun close()
 }
 
-/**
- * The cast cache directory behind the contract: startup clearing, streaming store, on-demand
- * random-access readers and deletion of individual copies. All operations block on I/O and
- * must run off the main thread; ids are opaque and never expose a platform file type.
- */
-interface CastCache {
-    /** Deletes every leftover copy from a previous run. False when anything survived. */
-    suspend fun clearOnStartup(): Boolean
+/** Metadata and [open] are evaluated off the main thread. Only open a file with a known, seekable extent. */
+interface MediaSource {
+    val displayName: String
+    val mimeType: String?
+    val cover: MediaSource?
+        get() = null
 
-    /** Begins streaming one new copy towards [CastCacheWriter.commit]. */
-    fun begin(): CastCacheWriter
+    /** Returns null if the file cannot be served directly. Ownership passes to the caller. */
+    fun open(): MediaInput?
+}
 
-    /** Opens a random-access reader for a committed copy, or null when it is gone. */
-    fun open(entryId: String): CastCacheReader?
+/** System media selection; see [PlatformServices.mediaPicker]. */
+interface MediaPicker {
+    suspend fun pick(kind: MediaKind): MediaSource?
 
-    /** Deletes one copy; true when it is gone afterwards. */
-    fun delete(entryId: String): Boolean
+    /**
+     * Drops any in-flight [pick] (the suspended call returns null). The owner calls this
+     * on cancel/disconnect/reselection so a late system-picker result can never land on
+     * the next pick. Default is a no-op for pickers backed by plain suspension.
+     */
+    fun cancelPick() = Unit
 }
 
 /** Access to the single history file. The app serializes the calls and runs them off the UI thread. */
@@ -518,9 +420,9 @@ data class CastServerInfo(
 )
 
 data class CastView(
-    val preparingBytes: Long? = null,
-    /** Total bytes of the in-flight preparation when the source reported its size. */
-    val preparingTotalBytes: Long? = null,
+    val kind: MediaKind? = null,
+    val mediaUnconfirmed: Boolean = false,
+    val preparing: Boolean = false,
     val canCancelPreparation: Boolean = false,
     val title: String? = null,
     val playState: String? = null,

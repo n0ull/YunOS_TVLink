@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelProvider
 import app.tvlink.app.TvLinkApp
 import app.tvlink.app.createApp
 import app.tvlink.app.historyFailureMessage
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -73,7 +74,7 @@ internal class HostAppOwner(
 /**
  * Stable owner across rotations and unexpected Activity recreation: owns the platform
  * services, the [TvLinkApp], the media picker and the multicast lock for exactly the
- * ViewModel's lifetime, so starting (and clearing history/cast caches with it) happens
+ * ViewModel's lifetime, so startup happens
  * once instead of once per composition.
  */
 class TvLinkHostViewModel(
@@ -87,18 +88,24 @@ class TvLinkHostViewModel(
 
     // The owner scope is the host's own IO pool for blocking socket/file work (ADR 0001).
     @Suppress("InjectDispatcher")
+    private val ownerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val owner =
         HostAppOwner(
             app = app,
             acquireMulticastLock = { multicastLock.acquire() },
             releaseMulticastLock = { multicastLock.release() },
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            scope = ownerScope,
             showHistoryFailure = { message ->
                 withContext(Dispatchers.Main) {
                     Toast.makeText(application.applicationContext, message, Toast.LENGTH_LONG).show()
                 }
             },
         )
+
+    init {
+        // COMPAT(停止支持从复制投屏版本升级): 旧版本异常退出时可能留下大文件。
+        ownerScope.launch { clearLegacyCastFiles(File(application.cacheDir, "cast")) }
+    }
 
     /** Activity pause hook: releases held remote inputs without closing anything. */
     fun onHostPause() {
@@ -116,5 +123,11 @@ class TvLinkHostViewModel(
                 @Suppress("UNCHECKED_CAST") // Factory is only ever asked for this ViewModel.
                 override fun <T : ViewModel> create(modelClass: Class<T>): T = TvLinkHostViewModel(application) as T
             }
+    }
+}
+
+internal fun clearLegacyCastFiles(directory: File) {
+    directory.listFiles()?.forEach { file ->
+        if (file.name.startsWith("cast-") && file.extension in setOf("cache", "tmp")) file.delete()
     }
 }
