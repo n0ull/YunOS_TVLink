@@ -12,7 +12,6 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 | 遥控 | [按键与长按](#s7-遥控按键与长按)、[切换输入模式](#s8-触控板与手柄)、[发送文本指令](#s9-文本指令) | [遥控](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/RemoteAcceptanceTest.kt) |
 | 投屏 | [选择媒体、取消准备和控制播放](#s10-投屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
 | 更多 → 截屏 | [单帧、连拍、取消和保存当前预览](#s11-截屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
-| 更多 → 应用管理 | [刷新、打开、卸载、安装和取消等待](#s12-应用管理) | [应用与设置](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) |
 | 更多 → 设置 | [忘记设备](#s3-历史与冷启动)、[断开](#s4-连接与通道状态)、[重连](#s5-掉线与重连)、[查询系统属性](#s13-系统属性)、[关于](#s14-设置与关于) | [设置](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
 | 所有页面 | [提示](#s15-提示)、[返回和退出](#s16-关闭与返回) | [生命周期](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [退出时保存历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
 
@@ -135,14 +134,14 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 
 ### S12 应用管理
 
-IDC 已连接时进入应用管理，可刷新列表、打开应用、卸载或发起安装。
+**备用能力，Android 不提供入口。** [实测的 M638_ALI 固件](history/device-validation-2026-07.md#1-真机实测记录)没有广播 `com.yunos.idc.appstore`。共享层保留[应用管理协议](re/05-idc-modules.md)、业务逻辑和[回环验收](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt)。恢复入口前，需在提供该模块的电视上验证列表、打开、卸载和安装。
 
-1. 电视没有 appstore 模块时显示「电视不支持应用管理」。未就绪时禁用操作按钮并说明正在等待模块、等待系统信息或读取列表。
-2. 按显示名排序，展示名称、包名、版本名。名称缺失时用包名。
-3. 卸载确认框显示应用、来源设备和 30 秒倒计时。确认只能使用一次，过期或切换电视后失效。
-4. 安装需要包名和 HTTP 或 HTTPS 的 APK 地址。非法输入就地提示并保持对话框打开。电视应答下载开始后显示「下载已开始」，不得据此显示「已安装」。
-5. 状态区显示所有进行中的操作与最近 8 条已结束操作。安装状态按包名合并显示最新一条。
-6. 点「取消等待」后，提示电视端操作可能继续。
+以下约定供维护和验收备用实现时使用。
+
+- 普通连接不主动唤醒应用商店。显式进入 `MorePage.APPS` 时，若模块在 10 秒内未上线，状态变为不支持。离开后再次进入会重新等待，迟到的上线通知仍可恢复流程。
+- 列表按显示名排序，保留包名和版本名，名称缺失时用包名。卸载确认绑定应用和设备，30 秒内仅可使用一次，换电视后失效。
+- 安装需要包名和 HTTP 或 HTTPS 的 APK 地址。输入无效时保留输入并给出原因。下载开始和安装完成是不同结果。
+- 保留进行中的操作和最近 8 条已结束操作，安装状态按包名合并。取消本地等待后，电视端操作可能继续。
 
 ### S13 系统属性
 
@@ -168,7 +167,7 @@ IDC 已连接时，在设置页输入属性键并查询。只读，一次只允�
 
 | 按返回键时所在页面 | 结果 |
 |---|---|
-| 截屏、应用管理、设置 | 返回「更多」根页 |
+| 截屏、设置 | 返回「更多」根页 |
 | 投屏或更多的根页 | 返回「遥控」根页 |
 | 手动输入 IP | 结束此次尝试，返回设备列表 |
 | 遥控根页或设备页 | 交给系统处理退出 |
@@ -224,7 +223,7 @@ Android 宿主使用系统网络标识识别 Wi-Fi 切换，不读取 SSID，也
 ### 3.5 错误与确认
 
 - 输入不合法时按对应场景就地指出原因。连接或操作失败时通过 [S15](#s15-提示) 反馈，不能静默丢弃。
-- 电源待机与卸载需要二次确认。系统权限和选媒由 Android 处理。
+- 电源待机需要二次确认。系统权限和选媒由 Android 处理。
 - 超时后区分「确定未发送」与「可能已发送但未确认」。后者不得自动重放，避免电视重复执行。
 
 ## 4. 数据兼容

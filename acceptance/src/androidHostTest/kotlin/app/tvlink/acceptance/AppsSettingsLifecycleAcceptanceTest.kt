@@ -609,12 +609,14 @@ class AppsSettingsLifecycleAcceptanceTest {
         runTest {
             withAcceptanceApp { env, app ->
                 connect(app, env, ib = false)
-                app.openMore(MorePage.APPS)
-
-                app.back()
-                assertEquals(Main(Tab.MORE), app.state.value.screen)
-                app.back()
-                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+                for (page in MorePage.entries) {
+                    app.openMore(page)
+                    assertEquals(Main(Tab.MORE, page), app.state.value.screen)
+                    app.back()
+                    assertEquals(Main(Tab.MORE), app.state.value.screen)
+                    app.back()
+                    assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+                }
             }
         }
 

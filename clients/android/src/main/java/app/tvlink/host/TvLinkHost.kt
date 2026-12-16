@@ -169,7 +169,6 @@ private fun ConnectedScreen(
     app: TvLinkApp,
     clock: MonotonicClock,
 ) {
-    val settings = snapshot.settings
     val mainScreen = snapshot.screen as Screen.Main
     var leftHand by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BackPosition.FOLLOW) }
@@ -204,15 +203,6 @@ private fun ConnectedScreen(
                 ScreenshotPanel(app = app, screenshot = snapshot.screenshot)
             }
 
-            mainScreen.more == MorePage.APPS -> {
-                AppsPanel(
-                    app = app,
-                    apps = snapshot.apps,
-                    deviceName = settings.deviceName,
-                    selectionId = snapshot.idc.selectionId,
-                )
-            }
-
             mainScreen.tab == Tab.CAST && mainScreen.more == null -> {
                 CastHostPanel(
                     app = app,
@@ -226,7 +216,6 @@ private fun ConnectedScreen(
     }
 }
 
-/** More-tab subpage entry row (spec §3.1): screenshot / app management / settings. */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
 private fun MorePageRow(
@@ -237,14 +226,6 @@ private fun MorePageRow(
         NavMoreButton(
             label = "截屏",
             target = MorePage.SCREENSHOT,
-            current = currentPage,
-            app = app,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        NavMoreButton(
-            label = "应用管理",
-            target = MorePage.APPS,
             current = currentPage,
             app = app,
             modifier = Modifier.weight(1f),

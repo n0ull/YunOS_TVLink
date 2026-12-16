@@ -37,7 +37,7 @@ IDC 模块线上名为 **`com.yunos.idc.appstore`**（`IdcConstant`、`RpmObserv
 - `GetListResponse (5)` 的 `apps` 字段在**单应用场景是 JSON 对象而非数组**（需兼容对象与数组两种形态）。
 - 嵌套 `AppInfo` 使用 `size`/`status`（区别于顶层 `apkSize`/`appStatus`），另含 `versionName`/`versionCode`/`time`/`canRemove`/`canShow`/`iconType`。
 - `SystemInfo (41)` 包含 `uuid`/`productId`/`productVer`/`productVerName`/`OSInfo`/`model`/`sysVer`/`frameVer`，原 App 存在将 `lang` 序列化在 `"packageName"` 键下的 bug，解码须容忍。
-- 原 App 无原生应用管理 UI（仅 H5 桥 `common.installTvApk` 调用推装），列表／打开／卸载的电视端可用性取决于固件是否内置 `com.yunos.idc.appstore`（见[设备验证记录](../history/device-validation-2026-07.md)）。
+- 在原版 5.2.2 和 5.3.1 中，查到的界面调用是 H5 桥 `common.installTvApk` 通过 `WindVaneFragment` 发起 URL 推装。未找到原生应用列表、打开或卸载入口。协议类的存在不能证明电视端实现了这些操作，见[设备验证记录](../history/device-validation-2026-07.md)。
 
 ## 2. ASR（语音文本转发，VConn）
 
@@ -86,6 +86,7 @@ IDC 模块线上名为 **`com.yunos.tv.asr:etao`**（`AsrDef.ASR_MODULE_NAME`）
 
 ## 5. 关键反编译出处与未确认项
 
+- RPM 复核使用 `com.yunos.tvhelper` 5.3.1（`versionCode=2100500301`，APK SHA-256 为 `8b092745915a108404c3957f38facee1296d431674a0ca0697de2ee09d91c773`）。`RpmObserver` 使用的模块名、空类别和服务唤醒动作与 5.2.2 一致。
 - RPM：`rpm/biz/main/{RPM,RpmVConn}.java`、`rpm/biz/observer/RpmObserver.java`、`com/yunos/tv/appstore/idc/IdcConstant.java`、`datapacket/{AbsIdcDataPacket,IdcPacket_InstallRequest,IdcPacket_ContinueDownloadRequest,IdcPacket_AppStatus,pojo/AppInfo,pojo/SystemInfo}.java`、`ui/h5/fragment/WindVaneFragment.java`
 - ASR：`asr/biz/AsrDef.java`、`asr/biz/main/{ASR,AsrVConn}.java`、`asr/biz/main/packet/{BaseAsrPacket,AsrPacket_out_asrStreaming,AsrPacket_out_startRecord}.java`、`asr/biz/observer/AsrObserver.java`
 - IDC 模块与 Cmd：`idc/biz/main/{IDC,IdcRemoteModule}.java`、`ali_tvidclib/packet/IdcPacket_Cmd_LaunchSth.java`
