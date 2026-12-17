@@ -54,7 +54,7 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 
 ### 改界面
 
-- 按[导航与操作](docs/spec.md#1-导航与操作)保留三个主标签与「更多」子页，核对[返回规则](docs/spec.md#s16-关闭与返回)。
+- 按[导航与操作](docs/spec.md#1-导航与操作)保留「遥控」「投屏」「设置」三个主标签，核对[返回规则](docs/spec.md#s16-关闭与返回)。
 - 改界面先核对[界面设计](DESIGN.md)的交互语义、状态反馈和视觉基准。
 - 使用本地 Material Symbols Rounded 向量。旧版 [AppIcons](https://github.com/n0ull/YunOS_TVLink/blob/99e0984266999385dfc7adb228fbebbb94cc8a5d/clients/shared/src/jvmCommonMain/kotlin/app/tvlink/ui/icons/AppIcons.kt) 已随旧宿主移除，当前宿主没有该组件。
 - 不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`。

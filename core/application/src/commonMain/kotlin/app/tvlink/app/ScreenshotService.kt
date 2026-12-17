@@ -94,6 +94,8 @@ internal class ScreenshotService(
     private var latestArrivalSeq = 0L
 
     private var saveJob: Job? = null
+    private var savedId: Long? = null
+    private var saveError: String? = null
     private var saveDeadlineJob: Job? = null
     private var saveTimedOut = false
 
@@ -135,6 +137,7 @@ internal class ScreenshotService(
         val group =
             Group(trackedSelectionId, trackedIdcSessionId, frames, if (burst) BURST_TIMEOUT_MS else SINGLE_TIMEOUT_MS)
         groups += group
+        saveError = null
         foregroundGroup = group
         group.deadlineJob =
             scope.launch {
@@ -175,9 +178,10 @@ internal class ScreenshotService(
         }
         val jpeg = images[imageId]
         if (jpeg == null) {
-            notify(EXPIRED_TEXT)
+            reportSaveError(EXPIRED_TEXT)
             return
         }
+        saveError = null
         saveTimedOut = false
         saveDeadlineJob?.cancel()
         saveDeadlineJob =
@@ -186,7 +190,7 @@ internal class ScreenshotService(
                 control.turn {
                     if (saveJob?.isActive == true && !saveTimedOut && !isClosed) {
                         saveTimedOut = true
-                        notify(UNCONFIRMED_SAVE_TEXT)
+                        reportSaveError(UNCONFIRMED_SAVE_TEXT)
                     }
                 }
             }
@@ -204,14 +208,37 @@ internal class ScreenshotService(
                     saveDeadlineJob?.cancel()
                     saveDeadlineJob = null
                     saveJob = null
-                    if (isClosed || saveTimedOut) return@turn
-                    when (result) {
-                        ScreenshotSaveResult.Saved -> notify(SAVED_TEXT)
-                        ScreenshotSaveResult.PermissionDenied -> notify(PERMISSION_TEXT)
-                        is ScreenshotSaveResult.Failed -> notify(UNCONFIRMED_SAVE_TEXT)
-                    }
+                    if (isClosed) return@turn
+                    if (saveTimedOut) publish() else reportSave(imageId, result)
                 }
             }
+        publish()
+    }
+
+    private fun reportSave(
+        imageId: Long,
+        result: ScreenshotSaveResult,
+    ) {
+        when (result) {
+            ScreenshotSaveResult.Saved -> {
+                savedId = imageId
+                publish()
+            }
+
+            ScreenshotSaveResult.PermissionDenied -> {
+                reportSaveError(PERMISSION_TEXT)
+            }
+
+            is ScreenshotSaveResult.Failed -> {
+                reportSaveError(UNCONFIRMED_SAVE_TEXT)
+            }
+        }
+    }
+
+    private fun reportSaveError(message: String) {
+        saveError = message
+        notify(message)
+        publish()
     }
 
     fun onSelectionState(
@@ -249,6 +276,8 @@ internal class ScreenshotService(
         residentBytes = 0
         latestId = null
         displayedId = null
+        savedId = null
+        saveError = null
         publish()
     }
 
@@ -435,6 +464,9 @@ internal class ScreenshotService(
                 availability = availability(),
                 latestId = latestId,
                 displayedId = displayedId,
+                savedId = savedId,
+                saving = saveJob?.isActive == true,
+                saveError = saveError,
                 planned = shown?.frames?.size ?: 0,
                 received = shown?.receivedCount() ?: 0,
                 running = groups.isNotEmpty(),
@@ -461,7 +493,6 @@ internal class ScreenshotService(
         const val TARGET_CHANGED_TEXT = "设备已切换，请重新截取"
         const val EXPIRED_TEXT = "截图已失效，无法保存"
         const val SAVE_BUSY_TEXT = "上一保存仍在结束"
-        const val SAVED_TEXT = "截图已保存"
         const val PERMISSION_TEXT = "未获得写外部存储权限，截图未保存"
         const val UNCONFIRMED_SAVE_TEXT = "截图保存结果未确认"
 

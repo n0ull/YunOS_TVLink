@@ -4,15 +4,15 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 
 ## 1. 导航与操作
 
-首次连通后进入「遥控」。主界面有「遥控」「投屏」「更多」三个标签。改某个页面时，先找到对应场景，再看同行的验收用例。
+首次连通后进入「遥控」。主界面有「遥控」「投屏」「设置」三个标签。改某个页面时，先找到对应场景，再看同行的验收用例。
 
 | 页面 | 操作与预期行为 | 验收用例 |
 |---|---|---|
 | 设备页 | [搜索与停止](#s1-发现设备)、[手动输入 IP](#s2-手动-ip-连接)、[恢复上次设备](#s3-历史与冷启动)、[连接与重试](#s4-连接与通道状态)、[切换网络](#s6-wi-fi-变化) | [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) · [Wi-Fi](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/WifiAcceptanceTest.kt) |
 | 遥控 | [按键与长按](#s7-遥控按键与长按)、[切换输入模式](#s8-触控板与手柄)、[发送文本指令](#s9-文本指令) | [遥控](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/RemoteAcceptanceTest.kt) |
 | 投屏 | [选择媒体、取消准备和控制播放](#s10-投屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
-| 更多 → 截屏 | [单帧、连拍、取消和保存当前预览](#s11-截屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
-| 更多 → 设置 | [忘记设备](#s3-历史与冷启动)、[断开](#s4-连接与通道状态)、[重连](#s5-掉线与重连)、[查询系统属性](#s13-系统属性)、[关于](#s14-设置与关于) | [设置](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
+| 遥控 → 扩展操作 → 截屏 | [单帧、连拍、取消和保存当前预览](#s11-截屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
+| 设置 | [忘记设备](#s3-历史与冷启动)、[断开](#s4-连接与通道状态)、[重连](#s5-掉线与重连)、[查询系统属性](#s13-系统属性)、[关于](#s14-设置与关于) | [设置](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
 | 所有页面 | [提示](#s15-提示)、[返回和退出](#s16-关闭与返回) | [生命周期](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [退出时保存历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
 
 验收用例按 S1–S16 编号。回环测试能检查操作结果和状态变化。改 UI 还要在设备上检查[界面约束](../AGENTS.md#实现约束与陷阱)、控件能否操作、系统弹窗和返回路径。具体机型的表现见[真机记录](history/device-validation-2026-07.md)。
@@ -55,7 +55,7 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 | 只有 IB 连通 | 进入遥控页。依赖 IDC 的页面显示「电视控制通道不可用」 |
 | IDC 连通 | 进入主界面。可用按键取决于 [IB 状态与版本](#s7-遥控按键与长按)，其他功能还要看电视提供的服务 |
 
-点遥控、投屏或更多页顶部的设备名，查看 IP 地址和两条通道的状态。等待重试或连接失败的通道旁显示「重连」，单独重连不影响另一条通道。设置页的「设备信息」也提供这些操作。正在连接时提示「连接正在进行，请稍候」，目标已变时提示「设备已切换，请重试」。「断开当前设备」返回设备页，保留历史。
+点遥控或投屏页顶部的设备名，查看 IP 地址和两条通道的状态。等待重试或连接失败的通道旁显示「重连」，单独重连不影响另一条通道。设置页的「设备信息」也提供这些操作。正在连接时提示「连接正在进行，请稍候」，目标已变时提示「设备已切换，请重试」。「断开当前设备」返回设备页，保留历史。
 
 ### S5 掉线与重连
 
@@ -86,7 +86,7 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 4. 电源键先弹出确认框，确认后才发送。每次按键或长按重复触发一次短震动。
 5. 待发送的输入过多时提示「输入正忙，请稍后重试」。
 
-按键模式默认右手操作。换手时方向区与音量键对调，底排的返回键跟随到拇指一侧，主页始终居中。可在「更多 → 设置」将返回固定在左侧或右侧。电源独立显示，魔键和[文本指令](#s9-文本指令)收在「扩展操作」里。
+按键模式默认右手操作。换手时方向区与音量键对调，底排的返回键跟随到拇指一侧，主页始终居中。可在「设置」将返回固定在左侧或右侧。电源独立显示，魔键、[文本指令](#s9-文本指令)和[截屏](#s11-截屏)收在「扩展操作」里。
 
 ### S8 触控板与手柄
 
@@ -127,9 +127,11 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 
 ### S11 截屏
 
+按键模式和触控板下，点「扩展操作」→「截屏」立即请求一张，在底部面板预览。首次等待时不显示上次打开面板留下的画面。点图可放大，点「再截一张」或「连拍 5 张」重新取图。关闭面板会停止未完成的截取，保留遥控模式。只有点「保存」才写入相册。
+
 1. IDC 已连接时，按 [IDC 登录版本](re/04-local-projection-screenshot.md#5-电视截屏走-idc-命令通道)判断截屏能力。低于 2100200800 时不支持，未知时提示「能力未知，可尝试」。
-2. 支持单帧和 5 帧连拍，连拍间隔 300 ms。最多同时截取 2 组，超出时提示稍后重试。显示已收到和计划帧数，超时或取消时显示摘要与原因。
-3. 预览跟随最新收到的帧。「保存」写入用户当前看到的预览帧。后台收到更新帧或通道断开后，已固定的预览帧仍可保存。
+2. 支持单帧和 5 帧连拍，连拍间隔 300 ms。面板一次执行一组，截取中可以取消。共享层最多同时截取 2 组，超出时提示稍后重试。显示已收到和计划帧数，超时或取消时显示摘要与原因。
+3. 预览跟随最新收到的帧，放大时保持当前画面。「保存」写入用户当前看到的预览帧。后台收到更新帧或通道断开后，已固定的预览帧仍可保存。写入成功后，仅对应画面的按钮显示「已保存」，不弹出遮挡遥控键的提示。
 4. Android 10 及以上直接写入 `Pictures/TVLink`。Android 6–9 先申请写外部存储权限，再写入同一目录。拒绝权限时提示不保存。保存结果区分成功、失败和未确认。
 
 ### S12 应用管理
@@ -138,7 +140,7 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 
 以下约定供维护和验收备用实现时使用。
 
-- 普通连接不主动唤醒应用商店。显式进入 `MorePage.APPS` 时，若模块在 10 秒内未上线，状态变为不支持。离开后再次进入会重新等待，迟到的上线通知仍可恢复流程。
+- 普通连接不主动唤醒应用商店。显式启用应用管理后，若模块在 10 秒内未上线，状态变为不支持。离开后再次进入会重新等待，迟到的上线通知仍可恢复流程。
 - 列表按显示名排序，保留包名和版本名，名称缺失时用包名。卸载确认绑定应用和设备，30 秒内仅可使用一次，换电视后失效。
 - 安装需要包名和 HTTP 或 HTTPS 的 APK 地址。输入无效时保留输入并给出原因。下载开始和安装完成是不同结果。
 - 保留进行中的操作和最近 8 条已结束操作，安装状态按包名合并。取消本地等待后，电视端操作可能继续。
@@ -167,8 +169,9 @@ IDC 已连接时，在设置页输入属性键并查询。只读，一次只允�
 
 | 按返回键时所在页面 | 结果 |
 |---|---|
-| 截屏、设置 | 返回「更多」根页 |
-| 投屏或更多的根页 | 返回「遥控」根页 |
+| 截屏大图 | 回到截屏预览 |
+| 截屏预览 | 关闭面板，回到原来的遥控模式 |
+| 投屏或设置 | 返回「遥控」根页 |
 | 手动输入 IP | 结束此次尝试，返回设备列表 |
 | 遥控根页或设备页 | 交给系统处理退出 |
 

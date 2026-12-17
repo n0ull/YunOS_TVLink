@@ -6,8 +6,9 @@ package app.tvlink.acceptance
 import app.tvlink.app.CaptureAvailability
 import app.tvlink.app.CastAction
 import app.tvlink.app.MediaKind
-import app.tvlink.app.MorePage
+import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen.DevicePicker
+import app.tvlink.app.Screen.Main
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
 import java.net.HttpURLConnection
@@ -383,7 +384,7 @@ class CastAndScreenshotAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
                 host.queueScreenshot(jpeg(0xFF0000))
-                app.openMore(MorePage.SCREENSHOT)
+                app.setRemoteMode(RemoteMode.TOUCHPAD)
 
                 app.capture()
                 awaitCondition {
@@ -392,6 +393,8 @@ class CastAndScreenshotAcceptanceTest {
                 }
 
                 assertEquals(1, host.received.count { it is TvMessage.ScreenshotRequest })
+                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+                assertEquals(RemoteMode.TOUCHPAD, app.state.value.remote.mode)
                 assertNotNull(app.state.value.screenshot.latestId)
                 assertEquals(1, app.state.value.screenshot.received)
                 assertEquals(1, app.state.value.screenshot.planned)
@@ -405,7 +408,6 @@ class CastAndScreenshotAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
                 repeat(5) { host.queueScreenshot(jpeg(0xFF0000)) }
-                app.openMore(MorePage.SCREENSHOT)
 
                 app.capture(burst = true)
                 awaitConditionWithoutAdvancingTime {
@@ -431,7 +433,6 @@ class CastAndScreenshotAcceptanceTest {
         runTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { rcsVersion = 2_100_200_799L }
-                app.openMore(MorePage.SCREENSHOT)
                 advance(10)
 
                 assertEquals(CaptureAvailability.UNSUPPORTED, app.state.value.screenshot.availability)
@@ -442,7 +443,6 @@ class CastAndScreenshotAcceptanceTest {
                 // The version is a login fact: only a fresh IDC session can report a new one.
                 app.disconnect()
                 connect(app, env, ib = false) { rcsVersion = null }
-                app.openMore(MorePage.SCREENSHOT)
                 advance(10)
 
                 assertEquals(CaptureAvailability.UNKNOWN, app.state.value.screenshot.availability)
@@ -464,13 +464,13 @@ class CastAndScreenshotAcceptanceTest {
                 val host = connect(app, env, ib = false)
                 val frame = jpeg(0x0000FF)
                 host.queueScreenshot(frame)
-                app.openMore(MorePage.SCREENSHOT)
                 app.capture()
                 awaitCondition { app.state.value.screenshot.displayedId != null }
                 val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
 
                 app.saveScreenshot(displayedId)
-                awaitCondition { Files.list(env.picturesDir).use { it.count() } == 1L }
+                awaitCondition { app.state.value.screenshot.savedId == displayedId }
+                assertEquals(1L, Files.list(env.picturesDir).use { it.count() })
 
                 val saved = Files.list(env.picturesDir).use { it.toList() }.single()
                 assertContentEquals(frame, Files.readAllBytes(saved))
@@ -485,7 +485,6 @@ class CastAndScreenshotAcceptanceTest {
                 val host = connect(app, env, ib = false)
                 val previewFrame = jpeg(0xFF0000)
                 host.queueScreenshot(previewFrame)
-                app.openMore(MorePage.SCREENSHOT)
                 app.capture()
                 awaitCondition { app.state.value.screenshot.displayedId != null }
                 val displayedId = assertNotNull(app.state.value.screenshot.displayedId)
@@ -523,7 +522,6 @@ class CastAndScreenshotAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
                 repeat(5) { host.queueScreenshot(jpeg(0xFF0000)) }
-                app.openMore(MorePage.SCREENSHOT)
 
                 app.capture(burst = true)
                 awaitConditionWithoutAdvancingTime {
@@ -549,7 +547,6 @@ class CastAndScreenshotAcceptanceTest {
                 val host = connect(app, env, ib = false)
                 val frame = jpeg(0x0000FF)
                 host.queueScreenshot(frame)
-                app.openMore(MorePage.SCREENSHOT)
                 app.capture()
                 awaitCondition { app.state.value.screenshot.latestId != null }
                 val displayedId =
@@ -574,7 +571,6 @@ class CastAndScreenshotAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
                 repeat(2) { host.queueScreenshot(jpeg(0xFF0000)) }
-                app.openMore(MorePage.SCREENSHOT)
 
                 app.capture()
                 app.capture()

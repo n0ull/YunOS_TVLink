@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,11 +11,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,17 +37,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.MonotonicClock
-import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult
 import app.tvlink.app.PropertyView
 import app.tvlink.app.RemoteMode
@@ -99,9 +92,7 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
         app.acknowledgeNotice(notice.id)
     }
     val mainScreen = snapshot.screen as? Screen.Main
-    // 返回键：子页回上一级、非遥控根页回遥控页；遥控根页与设备页交给系统退出。
-    val canGoBack =
-        mainScreen != null && (mainScreen.more != null || mainScreen.tab != Tab.REMOTE)
+    val canGoBack = mainScreen != null && mainScreen.tab != Tab.REMOTE
     BackHandler(enabled = canGoBack) { app.back() }
     val dark = mainScreen?.tab == Tab.REMOTE || isSystemInDarkTheme()
     val colors = if (dark) RemoteColors else LightColors
@@ -172,95 +163,31 @@ private fun ConnectedScreen(
     val mainScreen = snapshot.screen as Screen.Main
     var leftHand by rememberSaveable { mutableStateOf(false) }
     var order by rememberSaveable { mutableStateOf(BackPosition.FOLLOW) }
-    if (mainScreen.tab == Tab.REMOTE) {
-        RemoteScreen(snapshot, app, clock, leftHand, order, onSwap = { leftHand = !leftHand })
-        return
-    }
-    val isSettings = mainScreen.more == MorePage.SETTINGS
-    // Settings and the screenshot page scroll as a whole so their controls stay
-    // reachable in compact windows; drag surfaces (remote panels) never scroll.
-    val isScrollablePage = isSettings || mainScreen.more == MorePage.SCREENSHOT
-    val modifier =
-        if (mainScreen.tab == Tab.CAST) {
-            Modifier.fillMaxSize().background(pageBackdrop()).padding(horizontal = 16.dp, vertical = 8.dp)
-        } else {
-            Modifier.fillMaxSize().padding(16.dp)
+    val page = Modifier.fillMaxSize().background(pageBackdrop()).padding(horizontal = 16.dp, vertical = 8.dp)
+    when (mainScreen.tab) {
+        Tab.REMOTE -> {
+            RemoteScreen(snapshot, app, clock, leftHand, order, onSwap = { leftHand = !leftHand })
         }
-    Column(modifier = if (isScrollablePage) modifier.verticalScroll(rememberScrollState()) else modifier) {
-        if (!isSettings) {
-            var showDevice by remember { mutableStateOf(false) }
-            DeviceButton(snapshot, Modifier.fillMaxWidth()) { showDevice = true }
-            if (showDevice) DeviceSheet(snapshot, app, clock) { showDevice = false }
-        }
-        if (mainScreen.tab == Tab.MORE) {
-            MorePageRow(app = app, currentPage = mainScreen.more)
-        }
-        if (isSettings) {
-            SettingsPanel(snapshot, app, clock, order) { order = it }
-        }
-        when {
-            mainScreen.more == MorePage.SCREENSHOT -> {
-                ScreenshotPanel(app = app, screenshot = snapshot.screenshot)
-            }
 
-            mainScreen.tab == Tab.CAST && mainScreen.more == null -> {
+        Tab.CAST -> {
+            Column(page) {
+                var showDevice by remember { mutableStateOf(false) }
+                DeviceButton(snapshot, Modifier.fillMaxWidth()) { showDevice = true }
+                if (showDevice) DeviceSheet(snapshot, app, clock) { showDevice = false }
                 CastHostPanel(
                     app = app,
                     cast = snapshot.cast,
                     canPick = snapshot.idc.phase == ChannelPhase.CONNECTED,
                 )
             }
-
-            else -> {}
         }
-    }
-}
 
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun MorePageRow(
-    app: TvLinkApp,
-    currentPage: MorePage?,
-) {
-    Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        NavMoreButton(
-            label = "截屏",
-            target = MorePage.SCREENSHOT,
-            current = currentPage,
-            app = app,
-            modifier = Modifier.weight(1f),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        NavMoreButton(
-            label = "设置",
-            target = MorePage.SETTINGS,
-            current = currentPage,
-            app = app,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun NavMoreButton(
-    label: String,
-    target: MorePage,
-    current: MorePage?,
-    app: TvLinkApp,
-    modifier: Modifier = Modifier,
-) {
-    val selected = target == current
-    val shape = RoundedCornerShape(16.dp)
-    val colors = MaterialTheme.colorScheme
-    val face =
-        if (selected) {
-            Modifier.background(colors.surfaceVariant, shape)
-        } else {
-            Modifier.deviceKey(shape).clickable(role = Role.Button) { app.openMore(target) }
+        Tab.SETTINGS -> {
+            Column(page.verticalScroll(rememberScrollState())) {
+                Text("设置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 8.dp))
+                SettingsPanel(snapshot, app, clock, order) { order = it }
+            }
         }
-    Box(modifier.heightIn(min = 50.dp).then(face), contentAlignment = Alignment.Center) {
-        Text(label, fontSize = 14.sp, color = if (selected) colors.primary else colors.onSurface)
     }
 }
 

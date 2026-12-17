@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,7 +102,7 @@ internal fun MainTabRow(
                     when (tab) {
                         Tab.REMOTE -> "遥控" to RemoteIcons.TvRemote
                         Tab.CAST -> "投屏" to RemoteIcons.Cast
-                        Tab.MORE -> "更多" to RemoteIcons.MoreHoriz
+                        Tab.SETTINGS -> "设置" to RemoteIcons.Settings
                     }
                 val active = tab == current
                 val tint = if (active) colors.primary else colors.onSurfaceVariant
@@ -159,7 +160,7 @@ internal fun BackPositionSetting(
     }
 }
 
-private enum class Panel { DEVICE, MODE, EXTRAS, TEXT }
+private enum class Panel { DEVICE, MODE, EXTRAS, TEXT, SCREENSHOT }
 
 private val RemoteMode.label: String
     get() =
@@ -186,7 +187,8 @@ internal fun RemoteScreen(
     order: BackPosition,
     onSwap: () -> Unit,
 ) {
-    var panel by remember { mutableStateOf<Panel?>(null) }
+    var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
+    var previousShot by rememberSaveable { mutableStateOf<Long?>(null) }
     val mode = snapshot.remote.mode
     if (mode == RemoteMode.JOYSTICK) {
         RemoteGamepad(snapshot, app, onDevice = { panel = Panel.DEVICE }, onMode = { panel = Panel.MODE })
@@ -211,11 +213,35 @@ internal fun RemoteScreen(
         }
     }
     when (panel) {
-        null -> Unit
-        Panel.TEXT -> TextCommandDialog(app) { panel = null }
-        Panel.DEVICE -> DeviceSheet(snapshot, app, clock) { panel = null }
-        Panel.MODE -> ModeSheet(mode, app) { panel = null }
-        Panel.EXTRAS -> ExtrasSheet(app, onClose = { panel = null }, onText = { panel = Panel.TEXT })
+        null -> {}
+
+        Panel.TEXT -> {
+            TextCommandDialog(app) { panel = null }
+        }
+
+        Panel.DEVICE -> {
+            DeviceSheet(snapshot, app, clock) { panel = null }
+        }
+
+        Panel.MODE -> {
+            ModeSheet(mode, app) { panel = null }
+        }
+
+        Panel.EXTRAS -> {
+            ExtrasSheet(app, onClose = { panel = null }, onText = { panel = Panel.TEXT }) {
+                // Only the tap fires the shutter. Restoring the sheet must never take a second picture.
+                previousShot = app.state.value.screenshot.latestId
+                app.capture()
+                panel = Panel.SCREENSHOT
+            }
+        }
+
+        Panel.SCREENSHOT -> {
+            ScreenshotSheet(app, snapshot.screenshot, previousShot) {
+                app.cancelCapture()
+                panel = null
+            }
+        }
     }
     if (snapshot.remote.pendingPowerConfirmation) {
         PowerConfirmDialog(app)
@@ -393,6 +419,7 @@ private fun ExtrasSheet(
     app: TvLinkApp,
     onClose: () -> Unit,
     onText: () -> Unit,
+    onScreenshot: () -> Unit,
 ) {
     MenuSheet("扩展操作", onClose) {
         MenuKey("魔键", RemoteIcons.AutoFixHigh) {
@@ -401,6 +428,7 @@ private fun ExtrasSheet(
             app.keyUp(RemoteKey.MAGIC)
         }
         MenuKey("文本指令", RemoteIcons.Keyboard, onClick = onText)
+        MenuKey("截屏", RemoteIcons.CenterFocusStrong, onClick = onScreenshot)
     }
 }
 
@@ -421,6 +449,7 @@ private fun MenuSheet(
 internal fun RemoteSheet(
     title: String,
     onClose: () -> Unit,
+    status: String? = null,
     content: @Composable () -> Unit,
 ) {
     ModalBottomSheet(
@@ -446,12 +475,20 @@ internal fun RemoteSheet(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     title,
-                    Modifier.weight(1f),
+                    if (status == null) Modifier.weight(1f) else Modifier,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (status != null) {
+                    Text(
+                        status,
+                        Modifier.weight(1f).padding(start = 12.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                    )
+                }
                 IconButton(onClick = onClose, modifier = Modifier.offset(x = 10.dp)) {
                     Icon(
                         RemoteIcons.Close,
@@ -468,25 +505,37 @@ internal fun RemoteSheet(
 }
 
 @Composable
-private fun RowScope.MenuKey(
+internal fun RowScope.MenuKey(
     label: String,
     icon: ImageVector,
     selected: Boolean? = null,
+    enabled: Boolean = true,
+    primary: Boolean = false,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(22.dp)
     val active = selected == true
-    val ink = if (active) RemoteColors.primary else RemoteColors.onSurface
+    val ink =
+        when {
+            !enabled -> RemoteColors.onSurface.copy(alpha = 0.48f)
+            primary -> RemoteColors.onPrimary
+            active -> RemoteColors.primary
+            else -> RemoteColors.onSurface
+        }
     val face =
         if (active) {
             val inset = Brush.verticalGradient(listOf(Color(0xFF1B1918), Color(0xFF302B28)))
             Modifier.clip(shape).background(inset).border(1.dp, ink.copy(alpha = 0.45f), shape)
+        } else if (!enabled) {
+            Modifier.clip(shape).background(Seam)
+        } else if (primary) {
+            Modifier.keyCap(shape, brush = Amber)
         } else {
             Modifier.keyCap(shape)
         }
     val action =
         if (selected == null) {
-            face.clickable(role = Role.Button, onClick = onClick)
+            face.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         } else {
             face.selectable(selected, role = Role.RadioButton, onClick = onClick)
         }

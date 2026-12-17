@@ -229,30 +229,12 @@ internal class AppControl(
 
     override fun openTab(tab: Tab) =
         inTurn {
-            if (draft.screen is Screen.Main) setScreen(Screen.Main(tab))
+            if (draft.screen !is Screen.Main) return@inTurn
+            apps.setPageActive(false)
+            draft = draft.copy(screen = Screen.Main(tab))
         }
 
-    override fun openMore(page: MorePage) =
-        inTurn {
-            if (draft.screen is Screen.Main) setScreen(Screen.Main(Tab.MORE, page))
-        }
-
-    override fun back() =
-        inTurn {
-            val main = draft.screen as? Screen.Main ?: return@inTurn
-            val next =
-                when {
-                    main.more != null -> Screen.Main(Tab.MORE)
-                    main.tab != Tab.REMOTE -> Screen.Main(Tab.REMOTE)
-                    else -> return@inTurn
-                }
-            setScreen(next)
-        }
-
-    private fun setScreen(nextScreen: Screen) {
-        draft = draft.copy(screen = nextScreen)
-        apps.setPageActive((nextScreen as? Screen.Main)?.more == MorePage.APPS)
-    }
+    override fun back() = openTab(Tab.REMOTE)
 
     // ------------------------------------------------------------------ remote, cast, screenshot, apps, property
 
@@ -306,6 +288,11 @@ internal class AppControl(
         controlLoop.turn { if (isClosed) null else screenshot.screenshotBytes(imageId) }
 
     override fun displayScreenshot(imageId: Long) = inTurn { screenshot.displayScreenshot(imageId) }
+
+    override fun setAppsPageActive(active: Boolean) =
+        inTurn {
+            if (draft.screen is Screen.Main) apps.setPageActive(active)
+        }
 
     override fun apps(action: AppsAction) = inTurn { apps.action(action) }
 
@@ -376,6 +363,7 @@ internal class AppControl(
     }
 
     private fun applyDisconnected(settled: DeviceSelection.State) {
+        apps.setPageActive(false)
         applySelection(settled, screenOverride = Screen.DevicePicker)
         draft =
             draft.copy(
@@ -438,7 +426,6 @@ internal class AppControl(
             selectionId = settled.selectionId,
             idcSessionId = settled.idcSessionId,
             connected = idcConnected,
-            pageActive = (nextScreen as? Screen.Main)?.more == MorePage.APPS,
         )
 
         if (settled.failure == LaneFailure.RETRIES_EXHAUSTED &&

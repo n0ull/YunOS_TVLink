@@ -8,7 +8,6 @@ import app.tvlink.app.CloseReport
 import app.tvlink.app.DeviceCard
 import app.tvlink.app.GamepadAxes
 import app.tvlink.app.MediaKind
-import app.tvlink.app.MorePage
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Tab
@@ -75,7 +74,7 @@ class TvLinkHostViewModelTest {
 
         override fun openTab(tab: Tab) = Unit
 
-        override fun openMore(page: MorePage) = Unit
+        override fun setAppsPageActive(active: Boolean) = Unit
 
         override fun back() = Unit
 

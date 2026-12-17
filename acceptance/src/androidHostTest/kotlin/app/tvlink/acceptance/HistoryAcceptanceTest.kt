@@ -8,7 +8,6 @@ import app.tvlink.app.ChannelPhase
 import app.tvlink.app.DeviceTarget
 import app.tvlink.app.HistoryRead
 import app.tvlink.app.HistoryStorage
-import app.tvlink.app.MorePage
 import app.tvlink.app.Screen.DevicePicker
 import app.tvlink.app.Screen.Main
 import app.tvlink.app.Severity
@@ -71,13 +70,13 @@ class HistoryAcceptanceTest {
                     awaitCondition { env.readHistory().getProperty("ip") == host.ip }
                     assertEquals("2", env.readHistory().getProperty("schema"))
 
-                    app.openMore(MorePage.SETTINGS)
+                    app.openTab(Tab.SETTINGS)
                     val shownHistory = app.state.value.history
                     assertEquals(host.ip, shownHistory?.ip)
                     app.forgetHistory()
                     awaitCondition { env.readHistory().stringPropertyNames() == setOf("schema") }
                     assertNull(app.state.value.history)
-                    assertEquals(Main(Tab.MORE, MorePage.SETTINGS), app.state.value.screen)
+                    assertEquals(Main(Tab.SETTINGS), app.state.value.screen)
                     assertEquals("2", env.readHistory().getProperty("schema"))
                 } finally {
                     assertTrue(app.close().closed)
@@ -122,13 +121,13 @@ class HistoryAcceptanceTest {
                     assertEquals("0", env.readHistory().getProperty("projectionPort"))
                     assertEquals("", env.readHistory().getProperty("uuid"))
                     val selectionId = app.state.value.idc.selectionId
-                    app.openMore(MorePage.SETTINGS)
+                    app.openTab(Tab.SETTINGS)
 
                     login.countDown()
 
                     awaitCondition { env.readHistory().getProperty("uuid") == "tv-42" }
                     assertEquals(selectionId, app.state.value.idc.selectionId)
-                    assertEquals(Main(Tab.MORE, MorePage.SETTINGS), app.state.value.screen)
+                    assertEquals(Main(Tab.SETTINGS), app.state.value.screen)
                     val enriched = DeviceTarget(host.ip, "客厅电视", "YunOS TV", "tv-42", projectionPort = 13521)
                     assertEquals(enriched, app.state.value.history)
                     val record = env.readHistory()

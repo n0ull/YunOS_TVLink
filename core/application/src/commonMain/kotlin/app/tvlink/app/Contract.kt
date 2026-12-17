@@ -276,9 +276,7 @@ internal const val HISTORY_SAVE_FAILED = "设备历史尚未保存，下次启�
 val CloseReport.historyFailureMessage: String?
     get() = HISTORY_SAVE_FAILED.takeIf { !historySaved }
 
-enum class Tab { REMOTE, CAST, MORE }
-
-enum class MorePage { SCREENSHOT, APPS, SETTINGS }
+enum class Tab { REMOTE, CAST, SETTINGS }
 
 enum class RemoteMode { KEYPAD, TOUCHPAD, JOYSTICK }
 
@@ -393,7 +391,6 @@ sealed interface Screen {
 
     data class Main(
         val tab: Tab,
-        val more: MorePage? = null,
     ) : Screen
 }
 
@@ -443,6 +440,9 @@ data class ScreenshotView(
     val availability: CaptureAvailability = CaptureAvailability.NO_CONNECTION,
     val latestId: Long? = null,
     val displayedId: Long? = null,
+    val savedId: Long? = null,
+    val saving: Boolean = false,
+    val saveError: String? = null,
     val planned: Int = 0,
     val received: Int = 0,
     val running: Boolean = false,
@@ -608,8 +608,6 @@ interface TvLinkApp {
     // Navigation
     fun openTab(tab: Tab)
 
-    fun openMore(page: MorePage)
-
     fun back()
 
     // Remote
@@ -681,6 +679,8 @@ interface TvLinkApp {
     fun displayScreenshot(imageId: Long)
 
     // Apps and properties
+    fun setAppsPageActive(active: Boolean)
+
     fun apps(action: AppsAction)
 
     fun openInstallDialog()
