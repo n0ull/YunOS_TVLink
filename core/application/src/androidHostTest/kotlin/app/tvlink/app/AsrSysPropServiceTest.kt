@@ -517,6 +517,68 @@ class AsrSysPropServiceTest {
     // ------------------------------------------------------------------ SysProp
 
     @Test
+    fun explicitReadReusesTheMatchingDetailAndCancelsOtherBackgroundReads() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val props = fixture.sysProp
+            val brand = DeviceProperty.BRAND
+            fixture.control.turn {
+                props.loadDetails(SELECTION_ID)
+                props.query(brand.key, SELECTION_ID)
+            }
+            runCurrent()
+            assertTrue(props.view.pending)
+            assertEquals(1, fixture.commandWriter.bodies.size)
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = brand.key, value = "TV"))
+            runCurrent()
+            assertEquals("TV", props.details[brand])
+            assertEquals(PropertyResult.Value(brand.key, "TV"), props.view.result)
+            assertTrue(!props.view.pending && props.loadingDetails)
+
+            fixture.control.turn { props.query("ro.custom", SELECTION_ID) }
+            runCurrent()
+            assertTrue(fixture.commandWriter.handles[1].revoked)
+            fixture.emit(sysPropResponseEvent(cmdReqId = 2, key = DeviceProperty.SYSTEM_VERSION.key, value = "old"))
+            runCurrent()
+            assertNull(props.view.result)
+            assertNull(props.details[DeviceProperty.SYSTEM_VERSION])
+            fixture.emit(sysPropResponseEvent(cmdReqId = 3, key = "ro.custom", value = "new"))
+            runCurrent()
+            assertEquals(PropertyResult.Value("ro.custom", "new"), props.view.result)
+            assertTrue(lpStringsOf(fixture.commandWriter.bodies.last())[1].contains(DeviceProperty.SYSTEM_VERSION.key))
+
+            fixture.control.turn { props.onSelectionState(SELECTION_ID, IDC_SESSION_ID + 1, connected = true) }
+            runCurrent()
+            assertTrue(props.details.isEmpty())
+            assertTrue(!props.loadingDetails)
+            assertEquals(PropertyView(), props.view)
+            assertTrue(fixture.notices.isEmpty())
+        }
+
+    @Test
+    fun missingDetailsTimeOutSilentlyAndOnlyMissingValuesAreRetried() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val props = fixture.sysProp
+            fixture.control.turn { props.loadDetails(SELECTION_ID + 1) }
+            assertTrue(fixture.commandWriter.bodies.isEmpty())
+            fixture.control.turn { props.loadDetails(SELECTION_ID) }
+            runCurrent()
+            fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = DeviceProperty.BRAND.key, value = "brand"))
+            runCurrent()
+            advanceTimeBy(10_000)
+            runCurrent()
+            assertTrue(!props.loadingDetails)
+            assertEquals(PropertyView(), props.view)
+            assertTrue(fixture.notices.isEmpty())
+            fixture.control.turn { props.loadDetails(SELECTION_ID) }
+            runCurrent()
+            assertTrue(lpStringsOf(fixture.commandWriter.bodies.last())[1].contains(DeviceProperty.SYSTEM_VERSION.key))
+        }
+
+    @Test
     fun propertyQueryReturnsTheTVValueUnderTheRequestedKey() =
         runTest {
             val fixture = Fixture(this)
@@ -529,16 +591,16 @@ class AsrSysPropServiceTest {
             val request = lpStringsOf(fixture.commandWriter.bodies.single())
             assertEquals("""{"cmdReqID":1}""", request[0])
             assertTrue(request[1].contains("\"prop_key\":\"ro.product.model\""), request[1])
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
 
             fixture.emit(sysPropResponseEvent(cmdReqId = 999, key = "ro.product.model", value = "WRONG"))
             runCurrent()
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
 
             // The echoed key is not trusted; the value is published under the requested key.
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "some.other.key", value = "M638_ALI"))
             runCurrent()
-            assertEquals(PropertyResult.Value("ro.product.model", "M638_ALI"), fixture.sysProp.result)
+            assertEquals(PropertyResult.Value("ro.product.model", "M638_ALI"), fixture.sysProp.view.result)
         }
 
     @Test
@@ -552,7 +614,7 @@ class AsrSysPropServiceTest {
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.empty", value = ""))
             runCurrent()
 
-            assertEquals(PropertyResult.Value("ro.empty", ""), fixture.sysProp.result)
+            assertEquals(PropertyResult.Value("ro.empty", ""), fixture.sysProp.view.result)
         }
 
     @Test
@@ -571,7 +633,7 @@ class AsrSysPropServiceTest {
             advanceTimeBy(5_000)
             runCurrent()
 
-            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.view.result)
             assertTrue(writeHandle.revoked)
         }
 
@@ -589,14 +651,14 @@ class AsrSysPropServiceTest {
 
             assertEquals(List(invalidKeys.size) { "属性键无效" }, fixture.notices)
             assertTrue(fixture.commandWriter.bodies.isEmpty())
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
             // The rejection is also published inline for the settings card.
-            assertEquals("属性键无效", fixture.sysProp.errorText)
+            assertEquals("属性键无效", fixture.sysProp.view.errorText)
 
             // A valid query clears the inline error again.
             fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
-            assertNull(fixture.sysProp.errorText)
+            assertNull(fixture.sysProp.view.errorText)
         }
 
     @Test
@@ -616,10 +678,10 @@ class AsrSysPropServiceTest {
             val stale = sysPropResponseEvent(cmdReqId = 1, key = key, value = "stale", selectionId = SELECTION_ID + 1)
             fixture.emit(stale)
             runCurrent()
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = key, value = "current"))
             runCurrent()
-            assertEquals(PropertyResult.Value(key, "current"), fixture.sysProp.result)
+            assertEquals(PropertyResult.Value(key, "current"), fixture.sysProp.view.result)
         }
 
     @Test
@@ -634,10 +696,10 @@ class AsrSysPropServiceTest {
             val handle = fixture.commandWriter.handles.single()
             handle.completeWritten()
             runCurrent()
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
             advanceTimeBy(1)
             runCurrent()
-            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.view.result)
             assertTrue(handle.released)
         }
 
@@ -659,7 +721,7 @@ class AsrSysPropServiceTest {
             runCurrent()
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.one", value = "one"))
             runCurrent()
-            assertEquals(PropertyResult.Value("ro.one", "one"), fixture.sysProp.result)
+            assertEquals(PropertyResult.Value("ro.one", "one"), fixture.sysProp.view.result)
 
             fixture.control.turn { fixture.sysProp.query("ro.two", SELECTION_ID) }
             runCurrent()
@@ -679,11 +741,11 @@ class AsrSysPropServiceTest {
                 sysPropResponseEvent(cmdReqId = 1, key = "ro.product.model", value = "STALE", idcSessionId = 999L),
             )
             runCurrent()
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
 
             advanceTimeBy(5_000)
             runCurrent()
-            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.view.result)
         }
 
     @Test
@@ -703,12 +765,12 @@ class AsrSysPropServiceTest {
             }
             runCurrent()
 
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
             assertTrue(writeHandle.revoked)
 
             fixture.emit(sysPropResponseEvent(cmdReqId = 1, key = "ro.product.model", value = "LATE"))
             runCurrent()
-            assertNull(fixture.sysProp.result)
+            assertNull(fixture.sysProp.view.result)
         }
 
     @Test
@@ -721,7 +783,7 @@ class AsrSysPropServiceTest {
             fixture.control.turn { fixture.sysProp.query("ro.product.model", SELECTION_ID) }
             runCurrent()
 
-            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.result)
+            assertEquals(PropertyResult.Unconfirmed, fixture.sysProp.view.result)
         }
 
     private fun sysPropResponseEvent(

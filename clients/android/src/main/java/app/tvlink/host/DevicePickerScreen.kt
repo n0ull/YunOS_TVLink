@@ -182,9 +182,9 @@ private fun Discovery(
             Spacer(Modifier.height(12.dp))
         }
         if (searching) {
-            PickerAction("停止搜索", busy = true, onClick = app::stopSearch)
+            ActionKey("停止搜索", busy = true, onClick = app::stopSearch)
         } else {
-            PickerAction(
+            ActionKey(
                 if (first) "搜索设备" else "重新搜索",
                 primary = results.isEmpty(),
                 icon = RemoteIcons.Search,
@@ -201,12 +201,13 @@ private fun Discovery(
 }
 
 @Composable
-private fun PickerAction(
+internal fun ActionKey(
     label: String,
     primary: Boolean = false,
     enabled: Boolean = true,
     busy: Boolean = false,
     icon: ImageVector? = null,
+    danger: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -223,6 +224,7 @@ private fun PickerAction(
         when {
             !enabled -> colors.onSurfaceVariant
             primary -> RemoteColors.onPrimary
+            danger -> colors.error
             else -> colors.onSurface
         }
     Row(
@@ -264,7 +266,7 @@ private fun SelectedDevice(
         DeviceHeading(name, if (name == settings.ip) "" else settings.ip)
         Spacer(Modifier.height(24.dp))
         if (snapshot.connecting) {
-            PickerAction("正在连接…", enabled = false, busy = true, onClick = {})
+            ActionKey("正在连接…", enabled = false, busy = true, onClick = {})
         } else {
             Text("未能连接电视", fontSize = 16.sp, fontWeight = FontWeight.Medium)
             Text(
@@ -273,7 +275,7 @@ private fun SelectedDevice(
                 color = colors.onSurfaceVariant,
                 fontSize = 14.sp,
             )
-            PickerAction("重新连接", primary = true, icon = RemoteIcons.Refresh) {
+            ActionKey("重新连接", primary = true, icon = RemoteIcons.Refresh) {
                 if (snapshot.idc.canRetry) app.retry(Channel.IDC, snapshot.idc.selectionId)
                 if (snapshot.ib.canRetry) app.retry(Channel.IB, snapshot.ib.selectionId)
             }
@@ -425,7 +427,7 @@ private fun ManualAddress(
             color = if (error == null) colors.onSurfaceVariant else colors.error,
             fontSize = 14.sp,
         )
-        PickerAction(label, primary = true, enabled = enabled, busy = pending, onClick = { connect() })
+        ActionKey(label, primary = true, enabled = enabled, busy = pending, onClick = { connect() })
         TextButton(
             onClick = {
                 if (pending) {

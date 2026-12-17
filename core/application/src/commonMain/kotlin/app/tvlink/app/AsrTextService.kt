@@ -58,26 +58,27 @@ internal class AsrTextService(
     fun send(
         text: String,
         selectionId: Long,
-    ) {
+    ): Boolean {
         control.requireTurn()
-        if (isClosed) return
+        if (isClosed) return false
         val streamingPayload = streamingJson(text).encodeToByteArray()
         if (text.isBlank() || streamingPayload.size > IdcConst.MAX_VCONN_PAYLOAD_BYTES) {
             notify(INVALID_TEXT)
-            return
+            return false
         }
         val currentModule = module
         if (selectionId != trackedSelectionId || !isConnected || currentModule == null) {
             notify(UNAVAILABLE_TEXT)
-            return
+            return false
         }
         if (active != null) {
             notify(BUSY_TEXT)
-            return
+            return false
         }
         val operation = Operation(currentModule)
         active = operation
         operation.job = scope.launch { execute(operation, streamingPayload) }
+        return true
     }
 
     fun onSelectionState(

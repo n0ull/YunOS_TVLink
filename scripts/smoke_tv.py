@@ -194,6 +194,14 @@ class SmokeTv:
     def _idc(self, peer):
         write_lock = threading.Lock()
         state = {"announced": False, "open": False}
+        properties = {
+            "ro.product.model": "Local fixture",
+            "ro.product.brand": "TVLink",
+            "ro.product.manufacturer": "Example",
+            "ro.build.version.release": "4.4.4",
+            "ro.build.display.id": "smoke-1",
+            "ro.product.name": "smoke",
+        }
         apps = {
             "com.example.alpha": {"packageName": "com.example.alpha", "appName": "示例 {应用}", "versionCode": 1},
             "com.example.beta": {"packageName": "com.example.beta", "appName": "第二个应用", "versionCode": 2},
@@ -237,6 +245,16 @@ class SmokeTv:
                 self._record("package_info")
                 reply = {"pkg": name, "existed": name == "com.yunos.tv.alitvasr"}
                 send(IDC.ID_CMD_PACKAGE_INFO_RESP, lp(command) + lp(json_bytes(reply)))
+            elif kind == IDC.ID_CMD_SYSPROP_REQ:
+                command, params = split_lp(body)
+                request, _ = split_lp(params)
+                query = json.loads(request)
+                if query.get("is_get_prop") is not True:
+                    raise ValueError("Only property reads are supported")
+                key = query["prop_key"]
+                self._record("property")
+                reply = {"prop_key": key, "prop_val": properties.get(key, "")}
+                send(IDC.ID_CMD_SYSPROP_RESP, lp(command) + lp(json_bytes(reply)))
             elif kind == IDC.ID_CMD_LAUNCH_STH:
                 command, _ = split_lp(body)
                 if json.loads(command).get("action") != WAKE_ACTION:

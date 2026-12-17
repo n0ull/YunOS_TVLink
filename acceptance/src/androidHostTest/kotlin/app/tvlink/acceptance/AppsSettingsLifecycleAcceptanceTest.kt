@@ -13,6 +13,7 @@ import app.tvlink.app.AppsStage
 import app.tvlink.app.Channel
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.DeviceCard
+import app.tvlink.app.DeviceProperty
 import app.tvlink.app.DeviceSource
 import app.tvlink.app.MediaKind
 import app.tvlink.app.PropertyResult.Unconfirmed
@@ -423,6 +424,40 @@ class AppsSettingsLifecycleAcceptanceTest {
         }
 
     // ------------------------------------------------------------------ S14
+
+    @Test
+    fun `S14 expanding the television loads details once without replacing the manual result`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val expected =
+                    mapOf(
+                        DeviceProperty.BRAND to "TV",
+                        DeviceProperty.SYSTEM_VERSION to "4.4.4",
+                        DeviceProperty.BUILD_ID to "build",
+                    )
+                connect(app, env, ib = false) {
+                    for ((field, value) in expected) queueProperty(field.key, value)
+                    queueProperty("ro.custom", "user")
+                }
+                app.queryProperty("ro.custom")
+                awaitConditionWithoutAdvancingTime { app.state.value.property == Value("ro.custom", "user") }
+                assertTrue(
+                    app.state.value.settings.details
+                        .isEmpty(),
+                )
+                val selection = app.state.value.idc.selectionId
+                app.loadDeviceDetails(selection)
+                awaitConditionWithoutAdvancingTime { app.state.value.settings.details == expected }
+                app.loadDeviceDetails(selection)
+                assertTrue(!app.state.value.settings.loadingDetails)
+                assertEquals(Value("ro.custom", "user"), app.state.value.property)
+                app.disconnect()
+                assertTrue(
+                    app.state.value.settings.details
+                        .isEmpty(),
+                )
+            }
+        }
 
     /** S14 设置与关于：版本来自构建配置，MAC 未知时为空并由 UI 显示占位。 */
     @Test

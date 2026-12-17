@@ -31,7 +31,6 @@ internal class SysPropService(
         body: ByteArray,
     ) -> IdcFrameAdmission,
     private val notify: (text: String) -> Unit,
-    private val onStateChanged: () -> Unit = {},
 ) {
     private class Request(
         val selectionId: Long,
@@ -39,6 +38,7 @@ internal class SysPropService(
         val wireId: Int,
         val key: String,
         val handle: IdcFrameWriterHandle,
+        var background: Boolean,
         val reply: CompletableDeferred<String> = CompletableDeferred(),
     ) {
         var job: Job? = null
@@ -49,11 +49,13 @@ internal class SysPropService(
             onInbound(event)
         }
 
-    var result: PropertyResult? = null
+    var view = PropertyView()
         private set
 
-    var errorText: String? = null
+    var details: Map<DeviceProperty, String> = emptyMap()
         private set
+    private val remaining = mutableSetOf<DeviceProperty>()
+    val loadingDetails: Boolean get() = remaining.isNotEmpty()
 
     private var trackedSelectionId = 0L
     private var trackedIdcSessionId = 0L
@@ -62,56 +64,65 @@ internal class SysPropService(
     private var nextWireId = 1
     private var isClosed = false
 
+    fun loadDetails(selectionId: Long) {
+        control.requireTurn()
+        if (isClosed || !isConnected || selectionId != trackedSelectionId) return
+        remaining.addAll(DETAIL_FIELDS - details.keys)
+        readNextDetail()
+    }
+
+    private fun readNextDetail() {
+        if (pending != null) return
+        val field = remaining.firstOrNull() ?: return
+        if (!start(field.key, background = true)) remaining.clear()
+    }
+
     fun query(
         key: String,
         selectionId: Long,
     ) {
         control.requireTurn()
         if (isClosed) return
-        if (!key.isValidKey()) {
-            errorText = INVALID_KEY_TEXT
-            onStateChanged()
-            notify(INVALID_KEY_TEXT)
-            return
-        }
-        if (errorText != null) {
-            errorText = null
-            onStateChanged()
-        }
         if (selectionId != trackedSelectionId || !isConnected || trackedIdcSessionId == 0L) {
             notify(UNAVAILABLE_TEXT)
             return
         }
-        if (pending != null) {
+        val current = pending
+        if (current != null && !current.background) {
             notify(BUSY_TEXT)
             return
         }
+        if (!key.isValidKey()) {
+            view = PropertyView(key = key, errorText = INVALID_KEY_TEXT)
+            notify(INVALID_KEY_TEXT)
+            return
+        }
+        view = PropertyView(key = key, pending = true)
+        // Reuse an identical read. A different explicit query takes priority over the remaining details.
+        if (current != null && current.key == key) {
+            current.background = false
+        } else {
+            cancelPending()
+            if (!start(key, background = false)) {
+                remaining.clear()
+                view = PropertyView(key = key, errorText = UNAVAILABLE_TEXT)
+                notify(UNAVAILABLE_TEXT)
+            }
+        }
+    }
+
+    private fun start(
+        key: String,
+        background: Boolean,
+    ): Boolean {
         val wireId = nextWireId++
         val body = IdcCodec.encodeSysPropRequestBody(key, wireId)
-        val handle =
-            when (
-                val admission =
-                    writeFrame(
-                        trackedSelectionId,
-                        trackedIdcSessionId,
-                        IdcConst.ID_CMD_SYSPROP_REQ,
-                        body,
-                    )
-            ) {
-                is IdcFrameAdmission.Accepted -> {
-                    admission.handle
-                }
-
-                IdcFrameAdmission.Unavailable -> {
-                    notify(UNAVAILABLE_TEXT)
-                    return
-                }
-            }
-        val request = Request(trackedSelectionId, trackedIdcSessionId, wireId, key, handle)
+        val admission = writeFrame(trackedSelectionId, trackedIdcSessionId, IdcConst.ID_CMD_SYSPROP_REQ, body)
+        if (admission !is IdcFrameAdmission.Accepted) return false
+        val request = Request(trackedSelectionId, trackedIdcSessionId, wireId, key, admission.handle, background)
         pending = request
-        result = null
-        onStateChanged()
         request.job = scope.launch { execute(request) }
+        return true
     }
 
     fun onSelectionState(
@@ -126,24 +137,21 @@ internal class SysPropService(
         trackedSelectionId = selectionId
         trackedIdcSessionId = idcSessionId
         isConnected = connected
-        if (changed || dropped) {
-            cancelPending()
-            if (result != null || errorText != null) {
-                result = null
-                errorText = null
-                onStateChanged()
-            }
-        }
+        if (changed || dropped) clearSession()
     }
 
     fun reset() {
         control.requireTurn()
         isClosed = true
-        cancelPending()
-        result = null
-        errorText = null
         subscription.close()
-        onStateChanged()
+        clearSession()
+    }
+
+    private fun clearSession() {
+        cancelPending()
+        remaining.clear()
+        details = emptyMap()
+        view = PropertyView()
     }
 
     private fun String.isValidKey(): Boolean =
@@ -173,14 +181,26 @@ internal class SysPropService(
             request.handle.revoke()
             request.handle.release()
         }
-        control.turn {
-            if (pending === request) {
-                pending = null
-                result = if (value != null) PropertyResult.Value(request.key, value) else PropertyResult.Unconfirmed
-                onStateChanged()
-            }
-        }
+        control.turn { finish(request, value) }
         if (cancellation != null) throw cancellation
+    }
+
+    private fun finish(
+        request: Request,
+        value: String?,
+    ) {
+        if (pending !== request) return
+        pending = null
+        val detail = DETAIL_FIELDS.firstOrNull { it.key == request.key }
+        if (detail != null) {
+            remaining.remove(detail)
+            if (value != null) details = details + (detail to value)
+        }
+        if (!request.background) {
+            val result = value?.let { PropertyResult.Value(request.key, it) } ?: PropertyResult.Unconfirmed
+            view = PropertyView(key = request.key, result = result)
+        }
+        readNextDetail()
     }
 
     private fun onInbound(event: IdcInboundEvent) {
@@ -204,6 +224,7 @@ internal class SysPropService(
     }
 
     private companion object {
+        val DETAIL_FIELDS = listOf(DeviceProperty.BRAND, DeviceProperty.SYSTEM_VERSION, DeviceProperty.BUILD_ID)
         const val MAX_KEY_BYTES = 1024
         const val QUERY_TIMEOUT_MS = 5_000L
         const val INVALID_KEY_TEXT = "属性键无效"

@@ -524,7 +524,7 @@ class RemoteAcceptanceTest {
                 val host = connect(app, env, ib = false) { modules += asrModule }
 
                 awaitConditionWithoutAdvancingTime { app.state.value.remote.textCommandAvailable }
-                app.textCommand("打开优酷")
+                assertTrue(app.textCommand("打开优酷"))
                 // The first frame lands on real socket threads; wait deterministically for
                 // its recording itself, without consuming any virtual time, so the 149ms+1ms
                 // gap assertions below measure the ASR session gaps exactly.
@@ -588,7 +588,7 @@ class RemoteAcceptanceTest {
                 val host = connect(app, env, ib = false)
 
                 assertFalse(app.state.value.remote.textCommandAvailable)
-                app.textCommand("打开优酷")
+                assertFalse(app.textCommand("打开优酷"))
 
                 assertTrue(
                     app.state.value.notices

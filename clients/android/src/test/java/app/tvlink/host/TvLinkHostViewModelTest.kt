@@ -106,7 +106,7 @@ class TvLinkHostViewModelTest {
             modeEpoch: Long,
         ) = Unit
 
-        override fun textCommand(text: String) = Unit
+        override fun textCommand(text: String) = true
 
         override fun pickMedia(kind: MediaKind) = Unit
 
@@ -141,6 +141,8 @@ class TvLinkHostViewModelTest {
         ) = Unit
 
         override fun dismissInstallDialog() = Unit
+
+        override fun loadDeviceDetails(selectionId: Long) = Unit
 
         override fun queryProperty(key: String) = Unit
 

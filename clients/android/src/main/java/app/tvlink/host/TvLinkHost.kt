@@ -7,26 +7,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,8 +32,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.MonotonicClock
-import app.tvlink.app.PropertyResult
-import app.tvlink.app.PropertyView
 import app.tvlink.app.RemoteMode
 import app.tvlink.app.Screen
 import app.tvlink.app.Severity
@@ -183,176 +169,7 @@ private fun ConnectedScreen(
         }
 
         Tab.SETTINGS -> {
-            Column(page.verticalScroll(rememberScrollState())) {
-                Text("设置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 8.dp))
-                SettingsPanel(snapshot, app, clock, order) { order = it }
-            }
-        }
-    }
-}
-
-/**
- * Text-command dialog: the entered text is forwarded to the TV's ASR module as-is;
- * no recording or local speech recognition happens on the phone.
- */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-internal fun TextCommandDialog(
-    app: TvLinkApp,
-    available: Boolean,
-    onDismiss: () -> Unit,
-) {
-    var text by rememberSaveable { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("文本指令") },
-        text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                label = { Text("输入指令文本，如“打开优酷”") },
-                supportingText =
-                    if (available) {
-                        null
-                    } else {
-                        { Text("电视语音助手暂不可用") }
-                    },
-                singleLine = true,
-            )
-        },
-        confirmButton = {
-            TextButton(
-                enabled = available && text.isNotBlank(),
-                onClick = {
-                    if (!app.state.value.remote.textCommandAvailable) return@TextButton
-                    app.textCommand(text)
-                    onDismiss()
-                },
-            ) { Text("发送") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
-
-/** Settings-page system-property card: one read-only query at a time, result shown inline. */
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun SystemPropertyCard(
-    app: TvLinkApp,
-    propertyView: PropertyView,
-    idcAvailable: Boolean,
-) {
-    var key by remember { mutableStateOf("") }
-    val property = propertyView.result
-    Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text("系统属性")
-            if (!idcAvailable) {
-                Text("电视控制通道不可用", modifier = Modifier.padding(top = 4.dp))
-            }
-            Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                OutlinedTextField(
-                    value = key,
-                    onValueChange = { key = it },
-                    label = { Text("属性键，如 ro.product.model") },
-                    singleLine = true,
-                    isError = propertyView.errorText != null,
-                    enabled = idcAvailable,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Button(onClick = { app.queryProperty(key) }, enabled = idcAvailable) {
-                    Text("查询")
-                }
-            }
-            // A locally rejected key is reported here in the card, not only via Snackbar.
-            propertyView.errorText?.let { errorText ->
-                Text(
-                    text = errorText,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-            }
-            when (property) {
-                is PropertyResult.Value -> {
-                    Text(
-                        text = "${property.key} = ${property.value.ifEmpty { "(空)" }}",
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
-
-                PropertyResult.Unconfirmed -> {
-                    Text(text = "查询结果未确认", modifier = Modifier.padding(top = 8.dp))
-                }
-
-                null -> {}
-            }
-        }
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
-@Composable
-private fun SettingsPanel(
-    snapshot: AppSnapshot,
-    app: TvLinkApp,
-    clock: MonotonicClock,
-    order: BackPosition,
-    onChange: (BackPosition) -> Unit,
-) {
-    val settings = snapshot.settings
-    DeviceInformation(snapshot, app, clock)
-    BackPositionSetting(order, onChange = onChange)
-    Card(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text("已保存的设备", style = MaterialTheme.typography.titleMedium)
-            val savedDevice = snapshot.history
-            if (savedDevice == null) {
-                Text("暂无历史设备")
-            } else {
-                val name = savedDevice.name.ifBlank { savedDevice.ip }
-                Text(name)
-                if (name != savedDevice.ip) Text(savedDevice.ip)
-                TextButton(onClick = app::forgetHistory) { Text("忘记此设备") }
-            }
-        }
-    }
-    SystemPropertyCard(
-        app = app,
-        propertyView = snapshot.propertyView,
-        idcAvailable = snapshot.idc.phase == ChannelPhase.CONNECTED,
-    )
-    Card(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Column(Modifier.padding(16.dp)) {
-            Text("关于 TVLink", style = MaterialTheme.typography.titleMedium)
-            InfoLine("应用版本", settings.appVersion)
-            CastServerInfoLines(serverInfo = settings.serverInfo)
-        }
-    }
-}
-
-@Suppress("FunctionNaming", "ktlint:standard:function-naming")
-@Composable
-private fun DeviceInformation(
-    snapshot: AppSnapshot,
-    app: TvLinkApp,
-    clock: MonotonicClock,
-) {
-    val device = snapshot.settings
-    Card(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Column(Modifier.padding(16.dp)) {
-            Text("设备信息", style = MaterialTheme.typography.titleMedium)
-            InfoLine("名称", device.deviceName.ifBlank { device.ip })
-            InfoLine("IP 地址", device.ip)
-            InfoLine("型号", device.deviceModel.orEmpty().ifBlank { "未知" })
-            InfoLine("MAC 地址", device.mac ?: "仅通过 mDNS 发现时可用")
-            InfoLine("IB 版本", device.ibVersion ?: "未知")
-            InfoLine("媒体服务", device.mediaServerUrl ?: "不可用")
-            HorizontalDivider(Modifier.padding(top = 8.dp))
-            ConnectionChannels(snapshot, app, clock)
-            TextButton(onClick = app::disconnect, modifier = Modifier.fillMaxWidth()) { Text("断开当前设备") }
+            SettingsScreen(snapshot, app, clock, leftHand, order) { order = it }
         }
     }
 }

@@ -269,7 +269,8 @@ internal class AppControl(
         modeEpoch: Long,
     ) = inTurn { remote.joystick(axes, release, draft.idc.selectionId, modeEpoch) }
 
-    override fun textCommand(text: String) = inTurn { asrText.send(text, draft.idc.selectionId) }
+    override fun textCommand(text: String): Boolean =
+        controlLoop.turn { !isClosed && asrText.send(text, draft.idc.selectionId) }
 
     override fun pickMedia(kind: MediaKind) = inTurn { castFeature.pickMedia(kind, draft.idc.selectionId) }
 
@@ -310,6 +311,8 @@ internal class AppControl(
     ) = inTurn { apps.submitInstall(packageName, url, selectionId) }
 
     override fun dismissInstallDialog() = inTurn { apps.dismissInstallDialog() }
+
+    override fun loadDeviceDetails(selectionId: Long) = inTurn { sysProp.loadDetails(selectionId) }
 
     override fun queryProperty(key: String) = inTurn { sysProp.query(key, draft.idc.selectionId) }
 
@@ -461,6 +464,7 @@ internal class AppControl(
                         deviceModel = settled.deviceModel.ifBlank { target?.model.orEmpty() }.ifBlank { null },
                         mac = target?.mac?.ifBlank { null },
                         ibVersion = settled.ibVersionText,
+                        idcVersion = settled.rcsVersion,
                     ),
             )
     }
@@ -478,13 +482,15 @@ internal class AppControl(
                 cast = castView,
                 screenshot = screenshot.view,
                 apps = apps.view,
-                propertyView = PropertyView(result = sysProp.result, errorText = sysProp.errorText),
+                propertyView = sysProp.view,
                 history = history.record,
                 notices = noticeQueue.snapshot(),
                 settings =
                     draft.settings.copy(
                         mediaServerUrl = castView.mediaServerUrl,
                         serverInfo = castView.serverInfo,
+                        details = sysProp.details,
+                        loadingDetails = sysProp.loadingDetails,
                     ),
             )
         draft = next

@@ -409,7 +409,7 @@ data class RemoteView(
     val textCommandAvailable: Boolean = false,
 )
 
-/** The TV cast service's self-description from `GET /server-info`, shown on the about page. */
+/** The TV cast service's self-description from `GET /server-info`. */
 data class CastServerInfo(
     val features: String = "",
     val protocolVers: String = "",
@@ -495,14 +495,23 @@ sealed interface PropertyResult {
     data object Unconfirmed : PropertyResult
 }
 
-/**
- * The settings-page property card's published state: the last query [result] plus an inline
- * [errorText] for a locally rejected key, shown in the card itself instead of only as a
- * transient notice.
- */
+enum class DeviceProperty(
+    val key: String,
+) {
+    MODEL("ro.product.model"),
+    BRAND("ro.product.brand"),
+    MANUFACTURER("ro.product.manufacturer"),
+    SYSTEM_VERSION("ro.build.version.release"),
+    BUILD_ID("ro.build.display.id"),
+    PRODUCT("ro.product.name"),
+}
+
+/** Only explicit queries appear here. Reading device details leaves this view untouched. */
 data class PropertyView(
     val result: PropertyResult? = null,
     val errorText: String? = null,
+    val key: String = "",
+    val pending: Boolean = false,
 )
 
 data class SettingsView(
@@ -513,8 +522,10 @@ data class SettingsView(
     val ibVersion: String? = null,
     val mediaServerUrl: String? = null,
     val appVersion: String = "",
-    /** Cast server description mirrored from the cast view for the about page. */
     val serverInfo: CastServerInfo? = null,
+    val idcVersion: Int? = null,
+    val details: Map<DeviceProperty, String> = emptyMap(),
+    val loadingDetails: Boolean = false,
 )
 
 data class GamepadAxes(
@@ -651,7 +662,8 @@ interface TvLinkApp {
         modeEpoch: Long,
     )
 
-    fun textCommand(text: String)
+    /** True when accepted for sending. The TV's execution cannot be inferred from this. */
+    fun textCommand(text: String): Boolean
 
     // Cast
     fun pickMedia(kind: MediaKind)
@@ -695,6 +707,8 @@ interface TvLinkApp {
     )
 
     fun dismissInstallDialog()
+
+    fun loadDeviceDetails(selectionId: Long)
 
     fun queryProperty(key: String)
 

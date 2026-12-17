@@ -52,7 +52,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.tvlink.app.CastAction
-import app.tvlink.app.CastServerInfo
 import app.tvlink.app.CastView
 import app.tvlink.app.MAX_CAST_VOLUME
 import app.tvlink.app.MediaKind
@@ -539,21 +538,6 @@ private fun RateOptions(
                 Text(if (speed == 1) "1×　正常速度" else "$speed×", Modifier.weight(1f))
                 if (selected) Icon(RemoteIcons.Check, null, Modifier.size(20.dp), tint = colors.primary)
             }
-        }
-    }
-}
-
-@Composable
-internal fun CastServerInfoLines(serverInfo: CastServerInfo?) {
-    Column(modifier = Modifier.padding(top = 8.dp)) {
-        Text("投屏服务信息")
-        if (serverInfo == null) {
-            Text("不可用")
-        } else {
-            Text("服务器版本：${serverInfo.serverVers.ifBlank { "未知" }}")
-            Text("协议版本：${serverInfo.protocolVers.ifBlank { "未知" }}")
-            Text("显示名：${serverInfo.displayName.ifBlank { "未知" }}")
-            Text("能力：${serverInfo.features.ifBlank { "未知" }}")
         }
     }
 }

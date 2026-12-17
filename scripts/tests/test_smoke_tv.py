@@ -61,6 +61,19 @@ class SmokePeerTest(unittest.TestCase):
                     self.assertEqual(command + lp(json_bytes(reply)), read_exact(peer, total - 16))
                 self.assertEqual(2, fixture.facts["package_info"])
 
+    def test_property_reads_return_values_or_empty_with_the_original_command(self):
+        with SmokeTv() as fixture:
+            with socket.create_connection(("127.0.0.1", fixture.idc_port), timeout=2) as peer:
+                for number, (key, value) in enumerate((("ro.product.brand", "TVLink"), ("unknown", "")), 1):
+                    command = lp(json_bytes({"cmdReqID": number}))
+                    body = command + lp(json_bytes({"is_get_prop": True, "prop_key": key, "prop_val": ""}))
+                    peer.sendall(struct.pack(">iiii", IDC.MAGIC, 4242, 21100, 16 + len(body)) + body)
+                    magic, _, kind, total = struct.unpack(">iiii", read_exact(peer, 16))
+                    self.assertEqual((IDC.MAGIC, 21200), (magic, kind))
+                    reply = {"prop_key": key, "prop_val": value}
+                    self.assertEqual(command + lp(json_bytes(reply)), read_exact(peer, total - 16))
+                self.assertEqual(2, fixture.facts["property"])
+
     def test_module_info_pushes_current_app_and_keeps_ib_open(self):
         with SmokeTv() as fixture:
             with socket.create_connection(("127.0.0.1", fixture.ib_port), timeout=2) as peer:

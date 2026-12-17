@@ -66,16 +66,31 @@ internal fun AppSnapshot.connectionSummary(): String {
 internal fun DeviceButton(
     snapshot: AppSnapshot,
     modifier: Modifier,
+    expanded: Boolean? = null,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val connected = snapshot.idc.phase == ChannelPhase.CONNECTED && snapshot.ib.phase == ChannelPhase.CONNECTED
     Row(
-        modifier.clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp).padding(vertical = 4.dp),
+        modifier
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(
+                horizontal =
+                    if (expanded ==
+                        null
+                    ) {
+                        0.dp
+                    } else {
+                        16.dp
+                    },
+                vertical = if (expanded == null) 4.dp else 14.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(RemoteIcons.Tv, null, Modifier.size(26.dp), tint = colors.primary)
-        Column(Modifier.padding(horizontal = 10.dp)) {
+        val title = if (expanded == null) Modifier else Modifier.weight(1f)
+        Column(title.padding(horizontal = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     snapshot.settings.deviceName.ifBlank { snapshot.settings.ip },
@@ -85,7 +100,7 @@ internal fun DeviceButton(
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                 )
-                Icon(RemoteIcons.KeyboardArrowRight, null, Modifier.size(16.dp).rotate(90f))
+                if (expanded == null) Icon(RemoteIcons.KeyboardArrowRight, null, Modifier.size(16.dp).rotate(90f))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val dot = if (connected) connectedColor() else colors.primary
@@ -96,10 +111,18 @@ internal fun DeviceButton(
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
-                    maxLines = 1,
+                    maxLines = if (expanded == null) 1 else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+        if (expanded != null) {
+            Icon(
+                RemoteIcons.KeyboardArrowRight,
+                if (expanded) "收起设备信息" else "展开设备信息",
+                Modifier.size(20.dp).rotate(if (expanded) -90f else 90f),
+                tint = colors.onSurfaceVariant,
+            )
         }
     }
 }

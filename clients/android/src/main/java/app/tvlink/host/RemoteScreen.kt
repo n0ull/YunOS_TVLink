@@ -41,7 +41,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -127,37 +126,14 @@ internal enum class BackPosition(
     val label: String,
 ) {
     FOLLOW("跟随换手"),
-    LEFT("返回固定在左"),
-    RIGHT("返回固定在右"),
+    LEFT("固定左侧"),
+    RIGHT("固定右侧"),
     ;
 
     fun keys(leftHand: Boolean): List<RemoteKey> {
         val backFirst = this == LEFT || (this == FOLLOW && leftHand)
         val keys = listOf(RemoteKey.BACK, RemoteKey.HOME, RemoteKey.MENU)
         return if (backFirst) keys else keys.reversed()
-    }
-}
-
-@Composable
-internal fun BackPositionSetting(
-    order: BackPosition,
-    onChange: (BackPosition) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().selectableGroup().padding(top = 12.dp)) {
-        Text("遥控底排按键顺序", fontWeight = FontWeight.Bold)
-        for (position in BackPosition.entries) {
-            Row(
-                Modifier.fillMaxWidth().height(48.dp).selectable(
-                    selected = position == order,
-                    role = Role.RadioButton,
-                    onClick = { onChange(position) },
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RadioButton(position == order, onClick = null, modifier = Modifier.padding(end = 12.dp))
-                Text(position.label)
-            }
-        }
     }
 }
 
@@ -217,7 +193,7 @@ internal fun RemoteScreen(
         null -> {}
 
         Panel.TEXT -> {
-            TextCommandDialog(app, snapshot.remote.textCommandAvailable) { panel = null }
+            TextCommandSheet(snapshot, app) { panel = null }
         }
 
         Panel.DEVICE -> {
@@ -297,7 +273,7 @@ private fun DeviceHeader(
     onPower: () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().height(if (compact) 52.dp else 72.dp), verticalAlignment = Alignment.CenterVertically) {
-        DeviceButton(snapshot, Modifier.weight(1f), onDevice)
+        DeviceButton(snapshot, Modifier.weight(1f), onClick = onDevice)
         Box(
             Modifier.size(48.dp).keyCap(CircleShape).clickable(role = Role.Button, onClick = onPower),
             Alignment.Center,
