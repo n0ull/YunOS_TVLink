@@ -46,12 +46,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -134,18 +136,36 @@ internal fun Keypad(
     hintText: String,
     pad: @Composable (Modifier) -> Unit,
 ) {
+    val swapLabel = if (leftHand) "切换到右手" else "切换到左手"
+    val available = layout.panelWidth - layout.sidePadding * 2
+    val showHint =
+        with(LocalDensity.current) {
+            val swapWidth = 24.dp + 13.sp.toDp() * swapLabel.length
+            12.sp.toDp() * hintText.length + 8.dp + swapWidth <= available
+        }
     Row(
         Modifier.fillMaxWidth().offset(y = -layout.hintLift).height(48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(hintText, Modifier.weight(1f), color = RemoteColors.onSurfaceVariant, fontSize = 12.sp)
+        if (showHint) {
+            Text(
+                hintText,
+                Modifier.weight(1f),
+                color = RemoteColors.onSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
         Row(
             Modifier.fillMaxHeight().clickable(role = Role.Button, onClick = onSwap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(RemoteIcons.SwapHoriz, null, Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text(if (leftHand) "切换到右手" else "切换到左手", fontSize = 13.sp)
+            Text(swapLabel, fontSize = 13.sp)
         }
     }
     if (layout.hasArc) Spacer(Modifier.height(14.dp))

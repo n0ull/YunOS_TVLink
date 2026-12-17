@@ -52,6 +52,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -75,7 +76,7 @@ internal fun pageBackdrop(): Brush = if (isSystemInDarkTheme()) RemoteBackdrop e
 
 @Composable
 internal fun Modifier.deviceKey(shape: Shape): Modifier =
-    if (isSystemInDarkTheme()) {
+    if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
         keyCap(shape, raised = false)
     } else {
         keyCap(shape, raised = false, brush = LightCap)

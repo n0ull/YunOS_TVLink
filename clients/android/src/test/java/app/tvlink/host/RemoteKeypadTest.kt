@@ -12,6 +12,15 @@ import kotlin.test.assertTrue
 
 class RemoteKeypadTest {
     @Test
+    fun backPositionRestoresThePreferenceAndDefaultsToFollowingTheThumb() {
+        assertEquals(BackPosition.FOLLOW, savedBackPosition(null))
+        assertEquals(BackPosition.FOLLOW, savedBackPosition("unknown"))
+        assertEquals(BackPosition.LEFT, savedBackPosition("LEFT"))
+        assertEquals(BackPosition.RIGHT, savedBackPosition("RIGHT"))
+        assertEquals(BackPosition.FOLLOW, savedBackPosition("FOLLOW"))
+    }
+
+    @Test
     fun compactScreenKeepsTheOriginalKeyPositions() {
         val layout = KeypadLayout(width = 320.dp, height = 417.dp)
         assertFalse(layout.hasArc)

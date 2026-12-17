@@ -427,7 +427,7 @@ class RcControllerTest {
             fixture.turn { rc.keyDown(RemoteKey.B, SELECTION_ID) }
             assertEquals(2, fixture.writer.batches.size)
             assertTrue(fixture.idcKeyCalls.isEmpty())
-            assertTrue(fixture.notices.contains("未连接电视，按键未发送"))
+            assertTrue(fixture.notices.contains("当前连接不可用"))
         }
 
     private fun TestScope.gamepad(): Fixture {
@@ -574,7 +574,7 @@ class RcControllerTest {
 
             fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             assertEquals(RemoteMode.KEYPAD, rc.view.mode)
-            assertEquals(listOf("手柄需要 IB 通道"), fixture.notices)
+            assertEquals(listOf("请先重连遥控通道"), fixture.notices)
 
             fixture.turn { rc.setMode(RemoteMode.TOUCHPAD, SELECTION_ID) }
             assertEquals(RemoteMode.TOUCHPAD, rc.view.mode)
@@ -767,6 +767,32 @@ class RcControllerTest {
             assertEquals(1, fixture.writer.batches.size)
 
             // Retrying setMode(JOYSTICK) sends a fresh CHANGETYPE [1].
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
+            assertEquals(2, fixture.writer.batches.size)
+            assertEquals("[1]", fixture.writer.bodies()[1])
+            fixture.writer.handles[1].completeWritten(atMillis = testScheduler.currentTime)
+            runCurrent()
+            assertEquals(RemoteMode.JOYSTICK, rc.view.mode)
+        }
+
+    @Test
+    fun uncertainChangeTypeFailureNotifiesUnconfirmedAndKeepsPublishedMode() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            val rc = fixture.controller
+
+            fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
+            // A Failed outcome (unlike NotWritten) may already have (partly) reached
+            // the TV, so the notice must not claim the switch was never sent.
+            fixture.writer.handles[0].outcome.complete(
+                IbWriteResult.Failed(0, "SocketClosed"),
+            )
+            runCurrent()
+            assertEquals(RemoteMode.KEYPAD, rc.view.mode)
+            assertEquals(listOf("操作结果未确认"), fixture.notices)
+
+            // The transition is cleared, so retrying sends a fresh CHANGETYPE [1].
             fixture.turn { rc.setMode(RemoteMode.JOYSTICK, SELECTION_ID) }
             assertEquals(2, fixture.writer.batches.size)
             assertEquals("[1]", fixture.writer.bodies()[1])

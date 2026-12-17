@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 标记为预发布
+        type: boolean
+        default: false
+      release_notes:
+        description: 发布说明（留空则自动生成，草稿中仍可编辑）
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build.yml
+    with:
+      release: true
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: build-tools;37.0.0
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: unsigned-release
+
+      - name: Read the built version and check for duplicate releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          apk=androidApp-release-unsigned.apk
+          "$tools/aapt" dump badging "$apk" > badging.txt
+          grep -q "^package: name='app[.]tvlink' versionCode='[1-9][0-9]*' " badging.txt
+          if grep -q '^application-debuggable' badging.txt; then exit 1; fi
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" badging.txt)
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "Invalid APK versionName: $version" >&2
+            exit 1
+          fi
+          tag="v$version"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > releases.txt
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref' > refs.txt
+          if grep -Fxq "$tag" releases.txt || grep -Fxq "refs/tags/$tag" refs.txt; then
+            echo "Release, draft or tag already exists for $tag" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+
+      # Only this step can read signing credentials. This job never checks out the project.
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          TVLINK_KEYSTORE_BASE64: ${{ secrets.TVLINK_KEYSTORE_BASE64 }}
+          TVLINK_STORE_PASSWORD: ${{ secrets.TVLINK_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${TVLINK_KEYSTORE_BASE64:?Missing signing key}" "${TVLINK_STORE_PASSWORD:?Missing signing password}"
+          key=$(mktemp "$RUNNER_TEMP/tvlink.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$TVLINK_KEYSTORE_BASE64" | base64 --decode > "$key"
+          unset TVLINK_KEYSTORE_BASE64
+          signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          out="TVLink-$RELEASE_TAG.apk"
+          "$signer" sign --ks "$key" --ks-key-alias tvlink --ks-pass env:TVLINK_STORE_PASSWORD \
+            --out "$out" androidApp-release-unsigned.apk
+          unset TVLINK_STORE_PASSWORD
+          "$signer" verify --verbose --print-certs "$out" | tee certificate.txt
+          fingerprint=$(awk '/certificate SHA-256 digest:/ { print $NF }' certificate.txt | sort -u)
+          test "$fingerprint" = 'abd87b9735f48e221a4ed610982659badc86bfee2937ab330640dae0643be7c8'
+          sha256sum "$out" > "$out.sha256"
+
+      - name: Create editable GitHub Release draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "TVLink $RELEASE_TAG")
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            printf '%s' "$RELEASE_NOTES" > "$RUNNER_TEMP/notes.md"
+            args+=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            args+=(--generate-notes)
+          fi
+          gh release create "$RELEASE_TAG" "${args[@]}" "TVLink-$RELEASE_TAG.apk" "TVLink-$RELEASE_TAG.apk.sha256"

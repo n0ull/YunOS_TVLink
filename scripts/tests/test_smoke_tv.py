@@ -3,8 +3,9 @@ import socket
 import struct
 import time
 import unittest
+import zlib
 
-from scripts.smoke_tv import IB, IDC, MODULE_ID, RPM, SID, SmokeTv, json_bytes, lp
+from scripts.smoke_tv import IB, IDC, MODULE_ID, PNG, RPM, SID, SmokeTv, json_bytes, lp
 
 
 def read_exact(peer, size):
@@ -18,6 +19,20 @@ def read_exact(peer, size):
 
 
 class SmokePeerTest(unittest.TestCase):
+    def test_screenshot_has_valid_png_chunks_and_pixels(self):
+        self.assertEqual(b"\x89PNG\r\n\x1a\n", PNG[:8])
+        offset = 8
+        pixels = b""
+        while offset < len(PNG):
+            size = struct.unpack_from(">I", PNG, offset)[0]
+            chunk = PNG[offset + 4:offset + 8 + size]
+            checksum = struct.unpack_from(">I", PNG, offset + 8 + size)[0]
+            self.assertEqual(checksum, zlib.crc32(chunk), chunk[:4])
+            if chunk[:4] == b"IDAT":
+                pixels += chunk[4:]
+            offset += 12 + size
+        self.assertEqual(3, len(zlib.decompress(pixels)))  # One filter byte, grayscale and alpha.
+
     def read_ib_body(self, peer, expected_kind):
         magic, size, kind, _, _ = struct.unpack(">iiiii", read_exact(peer, 20))
         self.assertEqual((IB.MAGIC, expected_kind), (magic, kind))

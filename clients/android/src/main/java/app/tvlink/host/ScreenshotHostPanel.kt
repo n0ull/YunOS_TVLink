@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -67,6 +68,7 @@ internal fun ScreenshotSheet(
 ) {
     val context = LocalContext.current
     var frame by remember { mutableStateOf<PresentedFrame?>(null) }
+    var failedPreview by remember { mutableStateOf<Long?>(null) }
     var enlarged by remember { mutableStateOf(false) }
     var permissionDenied by remember { mutableStateOf(false) }
     var pendingSaveId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -86,13 +88,17 @@ internal fun ScreenshotSheet(
             withContext(Dispatchers.IO) {
                 val bytes = app.screenshotBytes(latest) ?: return@withContext null
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            } ?: return@LaunchedEffect
+            }
+        if (bitmap == null) {
+            failedPreview = latest
+            return@LaunchedEffect
+        }
         frame = PresentedFrame(latest, bitmap.asImageBitmap())
         app.displayScreenshot(latest)
     }
 
     val shown = frame
-    RemoteSheet("电视截屏", onClose, status = shot.progressLabel()) {
+    RemoteSheet("电视截屏", onClose, status = shot.progressLabel(failedPreview)) {
         ScreenshotPreview(shown?.bitmap, shot.running) { enlarged = true }
         val problem = shot.problemText(permissionDenied)
         if (problem != null) {
@@ -136,12 +142,13 @@ private fun ScreenshotView.problemText(permissionDenied: Boolean): String? =
         else -> null
     }
 
-internal fun ScreenshotView.progressLabel(): String? {
+internal fun ScreenshotView.progressLabel(failedPreviewId: Long? = null): String? {
     val count = "$received / $planned"
     return when {
         planned == 0 -> null
         running && planned == 1 -> "正在截取…"
         running -> "连拍 $count"
+        failedPreviewId != null && failedPreviewId == latestId -> "画面无法读取，请重新截屏"
         received < planned -> "$count · ${endReason ?: "未收到画面"}"
         planned > 1 -> "连拍完成 $count"
         else -> null
@@ -198,7 +205,7 @@ private fun CaptureActions(
         shot.availability == CaptureAvailability.AVAILABLE || shot.availability == CaptureAvailability.UNKNOWN
     val single = shot.running && shot.planned == 1
     val burst = shot.running && shot.planned > 1
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         if (single) {
             MenuKey("取消", RemoteIcons.Stop, onClick = app::cancelCapture)
         } else {

@@ -7,6 +7,15 @@ import kotlin.test.assertNull
 
 class ScreenshotHostPanelTest {
     @Test
+    fun unreadablePreviewOverridesTheReceivedCount() {
+        for (count in listOf(1, 5)) {
+            val shot = ScreenshotView(planned = count, received = count, latestId = 42L)
+            assertEquals("画面无法读取，请重新截屏", shot.progressLabel(failedPreviewId = 42L))
+            assertEquals(shot.progressLabel(), shot.progressLabel(failedPreviewId = 41L))
+        }
+    }
+
+    @Test
     fun singleShotLeavesThePictureUnclutteredWhenItArrives() {
         val pending = ScreenshotView(planned = 1, running = true)
         assertEquals("正在截取…", pending.progressLabel())

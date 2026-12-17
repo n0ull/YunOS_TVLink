@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -35,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
@@ -47,12 +50,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.tvlink.app.AppSnapshot
@@ -91,13 +96,14 @@ internal fun RemoteGamepad(
             Modifier.requiredSize(width, height).rotate(if (portrait) 90f else 0f).gamepadShell(),
             contentAlignment = Alignment.Center,
         ) {
+            val enabled = snapshot.remote.ibReady
             GamepadHeader(snapshot, u, Modifier.absoluteOffset(y = top), onDevice, onMode)
-            key(app, snapshot.remote.modeEpoch, snapshot.remote.ibReady) {
-                Shoulders(app, u, side, top)
-                GamepadCenter(app, u, height)
-                CrossPad(app, u, Modifier.absoluteOffset(-side, middle))
-                ActionButtons(app, u, Modifier.absoluteOffset(side, middle))
-                Sticks(app, snapshot.remote.modeEpoch, u, stick, bottom)
+            key(app, snapshot.remote.modeEpoch, enabled) {
+                Shoulders(app, u, side, top, enabled)
+                GamepadCenter(app, u, height, enabled)
+                CrossPad(app, u, Modifier.absoluteOffset(-side, middle), enabled)
+                ActionButtons(app, u, Modifier.absoluteOffset(side, middle), enabled)
+                Sticks(app, snapshot.remote.modeEpoch, u, stick, bottom, enabled)
             }
         }
     }
@@ -127,14 +133,28 @@ private fun GamepadHeader(
     onDevice: () -> Unit,
     onMode: () -> Unit,
 ) {
-    val dot = if (snapshot.remote.ibReady) Color(0xFF96D9B6) else RemoteColors.primary
+    val ready = snapshot.remote.ibReady
+    val dot = if (ready) Color(0xFF96D9B6) else RemoteColors.primary
     val name = snapshot.settings.deviceName.ifBlank { snapshot.settings.ip }
     val font = (u.value * 3.6f).coerceIn(12f, 18f).sp
-    Row(modifier.height(u * 18), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.clickable(onClick = onDevice).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier.heightIn(min = u * 18), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .clickable(
+                    onClickLabel = if (ready) null else "查看连接并重连",
+                    onClick = onDevice,
+                ).padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Box(Modifier.size(6.dp).background(dot, CircleShape))
             Spacer(Modifier.width(6.dp))
-            Text(name, Modifier.widthIn(max = u * 32), fontSize = font, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                if (ready) name else "遥控断开",
+                Modifier.widthIn(max = u * 32),
+                fontSize = font,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         Box(Modifier.width(1.dp).height(14.dp).background(Color(0x33FFFFFF)))
         Row(Modifier.clickable(onClick = onMode).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -153,32 +173,40 @@ private fun PadButton(
     modifier: Modifier,
     shape: Shape = CircleShape,
     label: String = button.name,
+    enabled: Boolean,
     content: @Composable () -> Unit,
 ) {
     var pressed by remember { mutableStateOf(false) }
     Box(
         modifier
+            .alpha(if (enabled) 1f else 0.45f)
             .semantics {
                 contentDescription = label
                 role = Role.Button
-                onClick {
-                    app.keyDown(button)
-                    app.keyUp(button)
-                    true
+                if (enabled) {
+                    onClick {
+                        app.keyDown(button)
+                        app.keyUp(button)
+                        true
+                    }
+                } else {
+                    disabled()
                 }
             }.gamepadPointer(
                 onPoint = {
-                    if (!pressed) {
+                    if (enabled && !pressed) {
                         pressed = true
                         app.keyDown(button)
                     }
                 },
                 onRelease = {
-                    pressed = false
-                    app.keyUp(button)
+                    if (pressed) {
+                        pressed = false
+                        app.keyUp(button)
+                    }
                 },
-            ).absoluteOffset(y = if (pressed) 2.dp else 0.dp)
-            .keyCap(shape, raised = !pressed),
+            ).offset { IntOffset(0, if (pressed) 2.dp.roundToPx() else 0) }
+            .keyCap(shape, raised = enabled && !pressed),
         contentAlignment = Alignment.Center,
     ) {
         content()
@@ -191,6 +219,7 @@ private fun Shoulders(
     u: Dp,
     side: Dp,
     top: Dp,
+    enabled: Boolean,
 ) {
     for (left in listOf(true, false)) {
         val outer = if (left) RemoteKey.LT else RemoteKey.RT
@@ -209,7 +238,7 @@ private fun Shoulders(
                         bottomStart = corner,
                         bottomEnd = corner,
                     )
-                PadButton(app, button, Modifier.size(u * 21, u * 13), shape) {
+                PadButton(app, button, Modifier.size(u * 21, u * 13), shape, enabled = enabled) {
                     Text(button.name, fontSize = (u.value * 4).sp, fontWeight = FontWeight.Bold)
                     if (button == outer) {
                         Box(Modifier.absoluteOffset(y = u * 4.5f).size(u * 5, 1.5.dp).background(RemoteColors.primary))
@@ -225,6 +254,7 @@ private fun ActionButtons(
     app: TvLinkApp,
     u: Dp,
     modifier: Modifier,
+    enabled: Boolean,
 ) {
     Box(modifier.size(u * 45), contentAlignment = Alignment.Center) {
         @Composable
@@ -234,7 +264,7 @@ private fun ActionButtons(
             y: Int,
             ink: Color,
         ) {
-            PadButton(app, button, Modifier.absoluteOffset(u * x, u * y).size(u * 15)) {
+            PadButton(app, button, Modifier.absoluteOffset(u * x, u * y).size(u * 15), enabled = enabled) {
                 Text(button.name, color = ink, fontSize = (u.value * 6.5f).sp, fontWeight = FontWeight.Bold)
             }
         }
@@ -250,18 +280,19 @@ private fun GamepadCenter(
     app: TvLinkApp,
     u: Dp,
     height: Dp,
+    enabled: Boolean,
 ) {
     Row(Modifier.absoluteOffset(y = height * -0.2f), horizontalArrangement = Arrangement.spacedBy(u * 2)) {
         val size = Modifier.size(u * 11)
         val icon = Modifier.size(u * 5)
-        PadButton(app, RemoteKey.HOME, size, label = "主页") { Icon(RemoteIcons.Home, null, icon) }
-        PadButton(app, RemoteKey.BACK, size, label = "返回") { Icon(RemoteIcons.Undo, null, icon) }
-        PadButton(app, RemoteKey.MENU, size, label = "菜单") { Icon(RemoteIcons.Menu, null, icon) }
+        PadButton(app, RemoteKey.HOME, size, label = "主页", enabled = enabled) { Icon(RemoteIcons.Home, null, icon) }
+        PadButton(app, RemoteKey.BACK, size, label = "返回", enabled = enabled) { Icon(RemoteIcons.Undo, null, icon) }
+        PadButton(app, RemoteKey.MENU, size, label = "菜单", enabled = enabled) { Icon(RemoteIcons.Menu, null, icon) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(u * 3)) {
         for (button in listOf(RemoteKey.SELECT, RemoteKey.START)) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                PadButton(app, button, Modifier.size(u * 15, u * 9)) {
+                PadButton(app, button, Modifier.size(u * 15, u * 9), enabled = enabled) {
                     Canvas(Modifier.size(u * 3)) {
                         val edge = size.width
                         val stroke = Stroke(edge * 0.12f)
@@ -284,7 +315,17 @@ private fun GamepadCenter(
                     }
                 }
                 val font = (u.value * 2.8f).coerceAtLeast(9f).sp
-                Text(button.name, color = RemoteColors.onSurfaceVariant, fontSize = font, lineHeight = font)
+                Text(
+                    button.name,
+                    color =
+                        if (enabled) {
+                            RemoteColors.onSurfaceVariant
+                        } else {
+                            RemoteColors.onSurfaceVariant.copy(alpha = 0.45f)
+                        },
+                    fontSize = font,
+                    lineHeight = font,
+                )
             }
         }
     }
@@ -325,21 +366,25 @@ private fun CrossPad(
     app: TvLinkApp,
     u: Dp,
     modifier: Modifier,
+    enabled: Boolean,
 ) {
     var held by remember { mutableStateOf(emptySet<RemoteKey>()) }
 
     fun change(next: Set<RemoteKey>) {
-        if (held == next) return
+        if (!enabled || held == next) return
         (held - next).forEach(app::keyUp)
         (next - held).forEach(app::keyDown)
         held = next
     }
     Box(
-        modifier.size(u * 43).gamepadPointer({ change(gamepadDirections(it)) }, { change(emptySet()) }),
+        modifier
+            .size(u * 43)
+            .alpha(if (enabled) 1f else 0.45f)
+            .gamepadPointer({ change(gamepadDirections(it)) }, { change(emptySet()) }),
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.fillMaxSize().keyCap(Cross, raised = false).background(Color(0xFF141519)))
-        Box(Modifier.size(u * 40).keyCap(Cross, raised = held.isEmpty()))
+        Box(Modifier.size(u * 40).keyCap(Cross, raised = enabled && held.isEmpty()))
         Box(Modifier.size(u * 10).background(Brush.verticalGradient(listOf(Seam, Color(0xFF3B3C41))), CircleShape))
 
         @Composable
@@ -357,14 +402,23 @@ private fun CrossPad(
                 position
                     .semantics {
                         role = Role.Button
-                        onClick {
-                            app.keyDown(button)
-                            app.keyUp(button)
-                            true
+                        if (enabled) {
+                            onClick {
+                                app.keyDown(button)
+                                app.keyUp(button)
+                                true
+                            }
+                        } else {
+                            disabled()
                         }
                     }.padding(u * 2)
                     .rotate(angle),
-                tint = if (button in held) RemoteColors.primary else RemoteColors.onBackground,
+                tint =
+                    when {
+                        button in held -> RemoteColors.primary
+                        enabled -> RemoteColors.onBackground
+                        else -> RemoteColors.onSurfaceVariant
+                    },
             )
         }
         Arrow(RemoteKey.UP, "上", -90f, 0, -13)
@@ -381,6 +435,7 @@ private fun Sticks(
     u: Dp,
     x: Dp,
     y: Dp,
+    enabled: Boolean,
 ) {
     var left by remember { mutableStateOf(Offset.Zero) }
     var right by remember { mutableStateOf(Offset.Zero) }
@@ -388,11 +443,11 @@ private fun Sticks(
     fun emit(release: Boolean) {
         app.joystick(GamepadAxes(left.x, left.y, right.x, right.y), release = release, modeEpoch = epoch)
     }
-    Stick("左摇杆", left, Modifier.absoluteOffset(-x, y).size(u * 36)) { point ->
+    Stick("左摇杆", left, Modifier.absoluteOffset(-x, y).size(u * 36), enabled) { point ->
         left = point ?: Offset.Zero
         emit(point == null)
     }
-    Stick("右摇杆", right, Modifier.absoluteOffset(x, y).size(u * 36)) { point ->
+    Stick("右摇杆", right, Modifier.absoluteOffset(x, y).size(u * 36), enabled) { point ->
         right = point ?: Offset.Zero
         emit(point == null)
     }
@@ -403,12 +458,19 @@ private fun Stick(
     label: String,
     axis: Offset,
     modifier: Modifier,
+    enabled: Boolean,
     onMove: (Offset?) -> Unit,
 ) {
     Canvas(
         modifier
-            .semantics { contentDescription = label }
-            .gamepadPointer({ onMove(stickPosition(it)) }, { onMove(null) }),
+            .alpha(if (enabled) 1f else 0.45f)
+            .semantics {
+                contentDescription = label
+                if (!enabled) disabled()
+            }.gamepadPointer(
+                { if (enabled) onMove(stickPosition(it)) },
+                { if (enabled) onMove(null) },
+            ),
     ) {
         val radius = size.width / 2
         drawCircle(Brush.verticalGradient(listOf(Color(0xFF111216), Color(0xFF404146))))

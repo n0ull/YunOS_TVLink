@@ -2,7 +2,7 @@
 
 用 Android 手机或平板遥控 **YunOS 电视或盒子**，也可以把手机里的照片、视频和音乐投到电视上播放。手机和电视通过家里的局域网直接连接，无需注册账号。
 
-支持 Android 6.0 及以上版本。想试用可以直接[下载调试版并连接电视](#下载与使用)。
+支持 Android 6.0 及以上版本。[下载应用并连接电视](#下载与使用)。
 
 ## 能做什么
 
@@ -15,10 +15,12 @@
 
 ## 下载与使用
 
-1. 登录 GitHub，打开[构建记录](https://github.com/n0ull/YunOS_TVLink/actions/workflows/build.yml?query=branch%3Amain)，选择最近一次成功的构建。在 **Artifacts** 中下载 `androidApp-debug.apk`，解压后把 APK 安装到手机上。
+1. 从 [GitHub Releases](https://github.com/n0ull/YunOS_TVLink/releases) 下载对应版本的 `.apk` 文件，安装到手机上。没有正式版时可以[下载调试版](#开发与构建)。若之前装过调试版，请先卸载。两者签名不同，卸载会清除已保存的电视和返回键偏好。
 2. 将手机和电视连到同一个家庭网络。电视可以插网线，手机连同一路由器的 Wi-Fi。
 3. 打开 TVLink，点「搜索设备」并选择电视。搜不到时，在「手动输入 IP」中填入电视的 IP 地址，点「连接」。连不上时可以直接修改地址后重试。
 4. 连上后直接用「遥控」。播放手机里的文件请切换到「投屏」。要截取电视画面，点「扩展操作」→「截屏」，确认画面后点「保存」。
+
+习惯用另一只手操作时，点「切换到左手」或「切换到右手」。默认情况下返回键跟着换边，也可以在「设置」中把它固定在一侧。应用会记住这个选择。
 
 要换一台电视，点顶部设备名 →「断开当前设备」，再选择其他电视。在「设置」里点电视名称，可以查看型号、系统版本和连接详情。
 
@@ -38,7 +40,9 @@
 ./gradlew check
 ```
 
-APK 输出到 `clients/android/build/outputs/apk/debug/androidApp-debug.apk`。分模块检查、Python 工具测试和 Git 钩子见[工程约定](AGENTS.md#构建检查与工具)。
+调试版也可以登录 GitHub 后从[主分支构建记录](https://github.com/n0ull/YunOS_TVLink/actions/workflows/build.yml?query=branch%3Amain)的 **Artifacts** 下载，解压后安装。本机签名可使用[配置模板](keystore.properties.example)，手动生成 GitHub Release 草稿见[签名与发布](AGENTS.md#正式版签名与发布)。
+
+本地调试 APK 输出到 `clients/android/build/outputs/apk/debug/androidApp-debug.apk`。分模块检查、Python 工具测试和 Git 钩子见[工程约定](AGENTS.md#构建检查与工具)。
 
 想了解一次按键怎样送到电视，读[架构说明](docs/architecture.md)。改界面或功能时，按[页面查找验收场景](docs/spec.md#1-导航与操作)。排查机型差异时，查[协议与真机证据](docs/re/README.md)。
 

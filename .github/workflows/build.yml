@@ -1,6 +1,11 @@
 name: Build & Test
 
 on:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -128,12 +133,27 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       - name: Build debug APK
+        if: ${{ !inputs.release }}
         run: ./gradlew :androidApp:assembleDebug --console=plain --stacktrace
 
       - name: Upload APK
+        if: ${{ !inputs.release }}
         uses: actions/upload-artifact@v7
         with:
           name: androidApp-debug.apk
           path: clients/android/build/outputs/apk/debug/androidApp-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Build release APK
+        if: inputs.release
+        run: ./gradlew :androidApp:assembleRelease --console=plain --stacktrace
+
+      - name: Pass unsigned APK to the signing job
+        if: inputs.release
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-release
+          path: clients/android/build/outputs/apk/release/androidApp-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1

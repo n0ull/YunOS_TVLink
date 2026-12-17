@@ -1,5 +1,6 @@
 package app.tvlink.host
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,9 +26,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tvlink.app.AppSnapshot
 import app.tvlink.app.ChannelPhase
@@ -54,8 +58,7 @@ private val LightColors =
 /**
  * Host entry mounted by MainActivity. The ViewModel is the stable owner of the app,
  * platform services, media picker and multicast lock; this composition only renders
- * the current snapshot, launches SAF picks and presents notices. One root
- * [SnackbarHost] serves both the device page and the main screen (S15).
+ * the current snapshot, launches SAF picks and presents notices. One [SnackbarHostState] follows the user across screens (S15).
  */
 @Suppress("FunctionNaming", "ktlint:standard:function-naming") // Compose 约定可组合函数为 PascalCase
 @Composable
@@ -80,12 +83,13 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
     val mainScreen = snapshot.screen as? Screen.Main
     val canGoBack = mainScreen != null && mainScreen.tab != Tab.REMOTE
     BackHandler(enabled = canGoBack) { app.back() }
-    val dark = mainScreen?.tab == Tab.REMOTE || isSystemInDarkTheme()
+    val remote = mainScreen?.tab == Tab.REMOTE
+    val dark = remote || isSystemInDarkTheme()
     val colors = if (dark) RemoteColors else LightColors
-    val gamepad = mainScreen?.tab == Tab.REMOTE && snapshot.remote.mode == RemoteMode.JOYSTICK
+    val gamepad = remote && snapshot.remote.mode == RemoteMode.JOYSTICK
     MaterialTheme(colorScheme = colors) {
         Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = { if (!remote) SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (mainScreen != null && !gamepad) MainTabRow(mainScreen.tab, app::openTab)
             },
@@ -100,6 +104,8 @@ fun TvLinkHost(viewModel: TvLinkHostViewModel) {
                 } else {
                     DevicePickerScreen(snapshot, app, services.clock)
                 }
+                // The scaffold's bottom snackbar intercepts Back, Home and Menu on the remote.
+                if (remote) SnackbarHost(snackbarHostState, Modifier.align(Alignment.TopCenter))
             }
         }
     }
@@ -148,7 +154,11 @@ private fun ConnectedScreen(
 ) {
     val mainScreen = snapshot.screen as Screen.Main
     var leftHand by rememberSaveable { mutableStateOf(false) }
-    var order by rememberSaveable { mutableStateOf(BackPosition.FOLLOW) }
+    val context = LocalContext.current
+    val preferences = remember(context) { context.getSharedPreferences("remote", Context.MODE_PRIVATE) }
+    var order by remember(preferences) {
+        mutableStateOf(savedBackPosition(preferences.getString(BACK_POSITION, null)))
+    }
     val page = Modifier.fillMaxSize().background(pageBackdrop()).padding(horizontal = 16.dp, vertical = 8.dp)
     when (mainScreen.tab) {
         Tab.REMOTE -> {
@@ -169,7 +179,15 @@ private fun ConnectedScreen(
         }
 
         Tab.SETTINGS -> {
-            SettingsScreen(snapshot, app, clock, leftHand, order) { order = it }
+            SettingsScreen(snapshot, app, clock, leftHand, order) {
+                order = it
+                preferences.edit { putString(BACK_POSITION, it.name) }
+            }
         }
     }
 }
+
+private const val BACK_POSITION = "back_position"
+
+internal fun savedBackPosition(value: String?): BackPosition =
+    BackPosition.entries.firstOrNull { it.name == value } ?: BackPosition.FOLLOW

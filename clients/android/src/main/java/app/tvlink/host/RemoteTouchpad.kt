@@ -256,45 +256,35 @@ private fun WellHint(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
     ) {
-        val badgeBg = if (pointerEnabled) Color(0x0DFFFFFF) else RemoteColors.primary.copy(alpha = 0.10f)
-        val badgeBorder = if (pointerEnabled) Color(0x20FFFFFF) else RemoteColors.primary.copy(alpha = 0.26f)
-        val dotTint = if (pointerEnabled) RemoteColors.onSurfaceVariant else RemoteColors.primary
-        Box(
-            Modifier
-                .size(if (compact) 28.dp else 34.dp)
-                .background(badgeBg, CircleShape)
-                .border(1.dp, badgeBorder, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
+        if (pointerEnabled) {
             Box(
                 Modifier
-                    .size(if (compact) 12.dp else 14.dp)
-                    .border(1.5.dp, dotTint, CircleShape),
+                    .size(if (compact) 28.dp else 34.dp)
+                    .background(Color(0x0DFFFFFF), CircleShape)
+                    .border(1.dp, Color(0x20FFFFFF), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(Modifier.size(4.dp).background(dotTint, CircleShape))
+                Box(
+                    Modifier
+                        .size(if (compact) 12.dp else 14.dp)
+                        .border(1.5.dp, RemoteColors.onSurfaceVariant, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.size(4.dp).background(RemoteColors.onSurfaceVariant, CircleShape))
+                }
             }
         }
         Text(
-            text = if (pointerEnabled) "触控板" else "鼠标区域需要 IB 通道",
+            text = if (pointerEnabled) "触控板" else "指针不可用",
             color = if (pointerEnabled) Color(0xFFD6D5D2) else RemoteColors.primary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
             lineHeight = 16.sp,
         )
-        if (pointerEnabled && !compact) {
-            Text(
-                text = "拖动移动 · 轻点左键",
-                color = RemoteColors.onSurfaceVariant,
-                fontSize = 11.sp,
-                textAlign = TextAlign.Center,
-                lineHeight = 15.sp,
-            )
-        }
         if (!pointerEnabled) {
             Text(
-                text = "切回按键模式",
+                text = "切回按键",
                 color = RemoteColors.primary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,

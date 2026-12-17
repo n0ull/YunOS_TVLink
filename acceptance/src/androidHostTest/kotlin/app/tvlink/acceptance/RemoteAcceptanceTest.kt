@@ -303,7 +303,7 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 connect(app, env, ib = false)
 
-                val message = "手柄需要 IB 通道"
+                val message = "请先重连遥控通道"
                 for (mode in listOf(RemoteMode.KEYPAD, RemoteMode.TOUCHPAD)) {
                     app.setRemoteMode(mode)
                     awaitCondition { app.state.value.remote.mode == mode }

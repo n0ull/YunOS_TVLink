@@ -313,7 +313,7 @@ internal class RcController(
         control.requireTurn()
         val ctx = laneContext(selectionId)
         if (mode == RemoteMode.JOYSTICK && !ctx.ibReady) {
-            notify("手柄需要 IB 通道")
+            notify("请先重连遥控通道")
             return
         }
         if (mode == desiredMode && mode == publishedMode && transition == null) return
@@ -425,6 +425,10 @@ internal class RcController(
                 notify(BUSY_TEXT)
             }
 
+            outcome is IbWriteResult.Failed -> {
+                notify(UNCONFIRMED_TEXT)
+            }
+
             else -> {
                 notify(UNAVAILABLE_TEXT)
             }
@@ -512,7 +516,8 @@ internal class RcController(
                 flushKeyUps()
                 when (settlement.failure) {
                     InputFailureReason.BUSY -> notify(BUSY_TEXT)
-                    InputFailureReason.UNAVAILABLE, InputFailureReason.UNCONFIRMED -> notify(UNAVAILABLE_TEXT)
+                    InputFailureReason.UNAVAILABLE -> notify(UNAVAILABLE_TEXT)
+                    InputFailureReason.UNCONFIRMED -> notify(UNCONFIRMED_TEXT)
                     null -> Unit
                 }
                 onStateChanged()
@@ -731,7 +736,8 @@ internal class RcController(
         const val REPEAT_INTERVAL_MS = 100L
         const val WRITE_TIMEOUT_MS = 3_000L
         const val TRANSITION_TIMEOUT_MS = 3_000L
-        const val UNAVAILABLE_TEXT = "未连接电视，按键未发送"
+        const val UNAVAILABLE_TEXT = "当前连接不可用"
+        const val UNCONFIRMED_TEXT = "操作结果未确认"
         const val BUSY_TEXT = "输入正忙，请稍后重试"
 
         val REPEATABLE_KEYS =

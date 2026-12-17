@@ -9,11 +9,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -60,6 +62,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -221,7 +225,7 @@ internal fun RemoteScreen(
         }
     }
     if (snapshot.remote.pendingPowerConfirmation) {
-        PowerConfirmDialog(app)
+        PowerConfirmDialog(snapshot, app)
     }
 }
 
@@ -247,14 +251,18 @@ private fun RemoteDeck(
 }
 
 @Composable
-private fun PowerConfirmDialog(app: TvLinkApp) {
+private fun PowerConfirmDialog(
+    snapshot: AppSnapshot,
+    app: TvLinkApp,
+) {
+    val name = snapshot.settings.deviceName.ifBlank { snapshot.settings.ip }
     AlertDialog(
         onDismissRequest = { app.dismissPower() },
-        title = { Text("电源") },
-        text = { Text("确定要关闭电源吗？") },
+        title = { Text("关闭电源") },
+        text = { Text("确定要关闭「$name」的电源吗？") },
         confirmButton = {
             Button(onClick = { app.confirmPower() }) {
-                Text("确认")
+                Text("确认关闭")
             }
         },
         dismissButton = {
@@ -272,7 +280,10 @@ private fun DeviceHeader(
     onDevice: () -> Unit,
     onPower: () -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().height(if (compact) 52.dp else 72.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = if (compact) 52.dp else 72.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         DeviceButton(snapshot, Modifier.weight(1f), onClick = onDevice)
         Box(
             Modifier.size(48.dp).keyCap(CircleShape).clickable(role = Role.Button, onClick = onPower),
@@ -344,32 +355,19 @@ internal fun DeviceSheet(
 ) {
     val settings = snapshot.settings
     val title = settings.deviceName.takeUnless { it.isBlank() || it == settings.ip } ?: "当前设备"
-    MaterialTheme(colorScheme = RemoteColors) {
-        RemoteSheet(title, onClose) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(RemoteColors.background, RoundedCornerShape(20.dp))
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-            ) {
-                InfoLine("IP 地址", settings.ip)
-                HorizontalDivider(color = RemoteColors.onSurface.copy(alpha = 0.08f))
-                ConnectionChannels(snapshot, app, clock)
-            }
-            Spacer(Modifier.height(16.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .keyCap(RoundedCornerShape(18.dp), raised = false)
-                    .clickable(role = Role.Button) { app.disconnect() },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            ) {
-                Icon(RemoteIcons.LinkOff, null, Modifier.size(20.dp))
-                Text("断开当前设备", fontSize = 15.sp)
-            }
+    RemoteSheet(title, onClose) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.background, RoundedCornerShape(20.dp))
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        ) {
+            InfoLine("IP 地址", settings.ip)
+            HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+            ConnectionChannels(snapshot, app, clock)
         }
+        Spacer(Modifier.height(16.dp))
+        ActionKey("断开当前设备", icon = RemoteIcons.LinkOff, onClick = app::disconnect)
     }
 }
 
@@ -418,11 +416,15 @@ private fun ExtrasSheet(
 private fun MenuSheet(
     title: String,
     onClose: () -> Unit,
-    rowModifier: Modifier = Modifier,
+    modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
     RemoteSheet(title, onClose) {
-        Row(rowModifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
+        Row(
+            modifier.fillMaxWidth().height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            content = content,
+        )
     }
 }
 
@@ -467,6 +469,7 @@ internal fun RemoteSheet(
                     Text(
                         status,
                         Modifier.weight(1f).padding(start = 12.dp),
+                        style = MaterialTheme.typography.bodySmall.copy(lineBreak = LineBreak.Heading),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp,
                     )
@@ -521,14 +524,28 @@ internal fun RowScope.MenuKey(
         } else {
             face.selectable(selected, role = Role.RadioButton, onClick = onClick)
         }
-    Box(Modifier.weight(1f).heightIn(min = 96.dp).then(action), contentAlignment = Alignment.Center) {
+    Box(
+        Modifier
+            .weight(1f)
+            .fillMaxHeight()
+            .heightIn(min = 96.dp)
+            .then(action),
+        contentAlignment = Alignment.Center,
+    ) {
         Column(
-            Modifier.padding(vertical = 12.dp),
+            Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Icon(icon, null, Modifier.size(27.dp), tint = ink)
-            Text(label, color = ink, fontSize = 15.sp, lineHeight = 20.sp)
+            Text(
+                label,
+                color = ink,
+                fontSize = 15.sp,
+                lineHeight = 20.sp,
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium.copy(lineBreak = LineBreak.Heading),
+            )
         }
         if (active) {
             Icon(RemoteIcons.Check, null, Modifier.align(Alignment.TopEnd).padding(9.dp).size(16.dp), tint = ink)
