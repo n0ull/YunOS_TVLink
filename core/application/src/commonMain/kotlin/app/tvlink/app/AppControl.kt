@@ -40,6 +40,7 @@ internal class AppControl(
     parseUrl: (String) -> UrlAuthority?,
 ) : TvLinkApp {
     private val noticeQueue = NoticeQueue()
+    private val magicKey = MagicKeyAvailability(selection)
 
     private val asrText =
         AsrTextService(
@@ -242,7 +243,11 @@ internal class AppControl(
 
     override fun setRemoteMode(mode: RemoteMode) = inTurn { remote.setMode(mode, draft.idc.selectionId) }
 
-    override fun keyDown(key: RemoteKey) = inTurn { remote.keyDown(key, draft.idc.selectionId) }
+    override fun keyDown(key: RemoteKey) =
+        inTurn {
+            if (key == RemoteKey.MAGIC && !draft.remote.magicAvailable) return@inTurn
+            remote.keyDown(key, draft.idc.selectionId)
+        }
 
     override fun keyUp(key: RemoteKey) = inTurn { remote.keyUp(key) }
 
@@ -325,6 +330,7 @@ internal class AppControl(
         discovery.close()
         selection.close()
         remote.reset()
+        magicKey.close()
         asrText.reset()
         sysProp.reset()
         screenshot.close()
@@ -418,6 +424,7 @@ internal class AppControl(
         val idcConnected = settled.phase == LanePhase.CONNECTED
 
         remote.onSelectionState(settled.selectionId)
+        magicKey.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected)
         asrText.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected)
         sysProp.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected)
         screenshot.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected, settled.rcsVersion)
@@ -460,9 +467,14 @@ internal class AppControl(
 
     private fun flushSnapshot() {
         val castView = castFeature.view
+        val remoteView = remote.view
         val next =
             draft.copy(
-                remote = remote.view,
+                remote =
+                    remoteView.copy(
+                        magicAvailable = magicKey.confirmed && remoteView.ibReady,
+                        textCommandAvailable = asrText.available,
+                    ),
                 cast = castView,
                 screenshot = screenshot.view,
                 apps = apps.view,

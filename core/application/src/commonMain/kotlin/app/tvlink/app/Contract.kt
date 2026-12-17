@@ -405,6 +405,8 @@ data class RemoteView(
      * were captured under; a stale epoch is dropped instead of landing on a new session.
      */
     val modeEpoch: Long = 0,
+    val magicAvailable: Boolean = false,
+    val textCommandAvailable: Boolean = false,
 )
 
 /** The TV cast service's self-description from `GET /server-info`, shown on the about page. */

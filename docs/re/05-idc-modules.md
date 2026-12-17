@@ -72,12 +72,18 @@ IDC 模块线上名为 **`com.yunos.tv.asr:etao`**（`AsrDef.ASR_MODULE_NAME`）
 |---|---|---|
 | `Cmd_LaunchSth (20400)` | **单 `LPString`**（非 `CmdReqBase` 子类）：`{"launch_type":N,"action":...,"extra_str":...}` | `launch_type`：`activity=0`、`service=1`、`activity_new=2`（`activity_new` 需 `mVer >= 2100200600`，`service` 唤醒无版本门）。`extra_str` 被 TV 当 intent data URI，无任意包名拉起能力；打开应用须走 RPM `OpenAppRequest (14)` |
 | `Cmd_SysProp` Req/Resp (`21100`/`21200`) | Req：`CmdReqBase` 双 `LPString`（含 `prop_key`）；Resp：`LPString(cmdReqID)` + `LPString(属性值)`，**无 dummy 段** | 系统属性读写；TVLink 仅暴露只读查询 |
-| `Cmd_PackageInfo` Req/Resp (`20500`/`20600`) | `CmdReqBase` 双 `LPString`；Resp 键名 **`appIsExist`**（非 `existed`） | 查询包是否存在及版本 |
+| `Cmd_PackageInfo` Req/Resp (`20500`/`20600`) | 双 `LPString`。首段均为 `{"cmdReqID":N}`，第二段请求传 `pkg`，应答含 `pkg`、`existed`，已安装时可带 `vercode`、`vername` | 查询电视端安装包，不依赖 RPM 模块 |
 | `Cmd_PathInfo` Req/Resp (`20700`/`20800`) | `CmdReqBase` 双 `LPString` | 路径信息查询，原 App 无 UI 消费方 |
 | `VConnFin (20300)`（TV → 手机） | VConn 终止通知 | 模块下线双路径之一（另一为 `ModuleAvailability` `isOnline=false`）；收到即须移除模块并置 offline |
 | `DevInfoUpdate_DevName (11000)`（TV → 手机） | `LPString({"dev_name":"..."})` | 设备名更新推送（体为 JSON，非裸串） |
 | `DevInfoUpdateDdhParam (11100)`（TV → 手机） | `LPString({"ddhparamkey":K})` + `LPBytes(param)` | DDH 参数更新推送 |
 | `OpCmdMultitouch (11200)` / `OpCmdMouseClick (10400)` | 预留 / 已废弃空包 | 无 UI 调用方 |
+
+### 魔键的显示条件
+
+原版 `RcGeneralKeysView` 在 IDC 建连后分别查询 `com.yunos.tv.mpanel` 和 `com.yunos.tv.alitvasr`，两个包均存在才显示[魔键](02-remote-control.md#3-键值映射表)。ASR 模块在线不能代替这两次查询。
+
+旧记录把 RPM 的 `IdcPacket_GetAppInfoResponse` 字段 `appIsExist` 混入了直发命令。`IdcPacket_Cmd_PackageInfo_Resp` 读的是 `existed`，与 [M638_ALI 的正反两条回包](../history/device-validation-2026-07.md#12-月-17-日魔键与系统属性)一致。
 
 ## 4. LAN 鉴权
 

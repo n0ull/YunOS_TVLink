@@ -199,9 +199,10 @@ private fun ConnectedScreen(
 @Composable
 internal fun TextCommandDialog(
     app: TvLinkApp,
+    available: Boolean,
     onDismiss: () -> Unit,
 ) {
-    var text by remember { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("文本指令") },
@@ -210,14 +211,21 @@ internal fun TextCommandDialog(
                 value = text,
                 onValueChange = { text = it },
                 label = { Text("输入指令文本，如“打开优酷”") },
+                supportingText =
+                    if (available) {
+                        null
+                    } else {
+                        { Text("电视语音助手暂不可用") }
+                    },
                 singleLine = true,
             )
         },
         confirmButton = {
             TextButton(
+                enabled = available && text.isNotBlank(),
                 onClick = {
+                    if (!app.state.value.remote.textCommandAvailable) return@TextButton
                     app.textCommand(text)
-                    text = ""
                     onDismiss()
                 },
             ) { Text("发送") }

@@ -4,6 +4,7 @@
 package app.tvlink.acceptance
 
 import app.tvlink.app.Channel
+import app.tvlink.app.ChannelPhase
 import app.tvlink.app.GamepadAxes
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
@@ -20,6 +21,77 @@ class RemoteAcceptanceTest {
     private val asrModule = "com.yunos.tv.asr:etao"
 
     // ------------------------------------------------------------------ S7
+
+    @Test
+    fun `S7 magic requires two matching packages and a live IB session`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule } as FakeHost
+                awaitConditionWithoutAdvancingTime {
+                    host.packageQueries.size >= 2 &&
+                        app.state.value.remote.textCommandAvailable
+                }
+                val panel = host.packageQueries.single { it.name == "com.yunos.tv.mpanel" }
+                val voice = host.packageQueries.single { it.name == "com.yunos.tv.alitvasr" }
+                host.sendPackageReply(voice, true)
+                host.sendPackageReply(voice, true, name = panel.name)
+                // The module event follows both replies on the same socket.
+                host.announceModule(asrModule, false)
+                awaitConditionWithoutAdvancingTime { !app.state.value.remote.textCommandAvailable }
+                assertFalse(app.state.value.remote.magicAvailable)
+                host.sendPackageReply(panel, true)
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.magicAvailable }
+                app.keyDown(RemoteKey.MAGIC)
+                app.keyUp(RemoteKey.MAGIC)
+                awaitConditionWithoutAdvancingTime { host.received.filterIsInstance<TvMessage.Key>().size == 2 }
+                assertEquals(
+                    listOf(TvMessage.Key(Channel.IB, 193, true), TvMessage.Key(Channel.IB, 193, false)),
+                    host.received.filterIsInstance<TvMessage.Key>(),
+                )
+                host.dropConnection(Channel.IB)
+                awaitConditionWithoutAdvancingTime { app.state.value.ib.phase == ChannelPhase.RETRYING }
+                assertFalse(app.state.value.remote.magicAvailable)
+                app.retry(Channel.IB, app.state.value.ib.selectionId)
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.magicAvailable }
+                assertEquals(2, host.packageQueries.size)
+            }
+        }
+
+    @Test
+    fun `S7 IDC reconnect forgets both packages and S9 follows ASR independently`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule } as FakeHost
+                awaitConditionWithoutAdvancingTime { host.packageQueries.size == 2 }
+                host.packageQueries.forEach { host.sendPackageReply(it, true) }
+                awaitConditionWithoutAdvancingTime {
+                    app.state.value.remote.magicAvailable &&
+                        app.state.value.remote.textCommandAvailable
+                }
+                host.dropConnection(Channel.IDC)
+                awaitConditionWithoutAdvancingTime { app.state.value.idc.phase == ChannelPhase.RETRYING }
+                assertFalse(app.state.value.remote.magicAvailable)
+                assertFalse(app.state.value.remote.textCommandAvailable)
+                app.retry(Channel.IDC, app.state.value.idc.selectionId)
+                awaitConditionWithoutAdvancingTime {
+                    host.packageQueries.size == 4 &&
+                        app.state.value.remote.textCommandAvailable
+                }
+                assertFalse(app.state.value.remote.magicAvailable)
+                for (query in host.packageQueries.takeLast(2)) {
+                    host.sendPackageReply(query, existed = query.name == "com.yunos.tv.alitvasr")
+                }
+                host.announceModule(asrModule, false)
+                awaitConditionWithoutAdvancingTime { !app.state.value.remote.textCommandAvailable }
+                host.announceModule(asrModule, true)
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.textCommandAvailable }
+                assertFalse(app.state.value.remote.magicAvailable)
+                assertTrue(
+                    app.state.value.notices
+                        .isEmpty(),
+                )
+            }
+        }
 
     /** S7 按键：IB 可用时短按发送 down+up。 */
     @Test
@@ -451,6 +523,7 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { modules += asrModule }
 
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.textCommandAvailable }
                 app.textCommand("打开优酷")
                 // The first frame lands on real socket threads; wait deterministically for
                 // its recording itself, without consuming any virtual time, so the 149ms+1ms
@@ -514,6 +587,7 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
 
+                assertFalse(app.state.value.remote.textCommandAvailable)
                 app.textCommand("打开优酷")
 
                 assertTrue(

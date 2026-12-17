@@ -22,6 +22,8 @@ object IdcConst {
     const val ID_VCONN_DATA = 20100
     const val ID_VCONN_SYN = 20200
     const val ID_VCONN_FIN = 20300
+    const val ID_CMD_PACKAGE_INFO_REQ = 20500
+    const val ID_CMD_PACKAGE_INFO_RESP = 20600
     const val ID_CMD_SYSPROP_REQ = 21100
     const val ID_CMD_SYSPROP_RESP = 21200
     const val ID_CMD_SCREENSHOT_REQ = 20900
@@ -79,6 +81,12 @@ data class SysPropResponse(
     val cmdReqId: Int?,
     val propKey: String,
     val propValue: String,
+)
+
+data class PackageInfoResponse(
+    val cmdReqId: Int,
+    val packageName: String,
+    val existed: Boolean,
 )
 
 data class LoginResponse(
@@ -205,6 +213,22 @@ object IdcCodec {
             extProp = fields.text("m_extprop"),
             online = fields.bool("isOnline"),
         )
+    }
+
+    fun encodePackageInfoRequestBody(
+        packageName: String,
+        cmdReqId: Int,
+    ): ByteArray =
+        lengthPrefixed(
+            """{"cmdReqID":$cmdReqId}""".encodeToByteArray(),
+            """{"pkg":${JsonPrimitive(packageName)}}""".encodeToByteArray(),
+        )
+
+    fun decodePackageInfoResponseBody(body: ByteArray): PackageInfoResponse {
+        val buf = BodyReader(body)
+        val header = parseJsonObject(buf.getLPString())
+        val fields = parseJsonObject(buf.getLPString())
+        return PackageInfoResponse(header.int("cmdReqID"), fields.text("pkg"), fields.bool("existed"))
     }
 
     /**

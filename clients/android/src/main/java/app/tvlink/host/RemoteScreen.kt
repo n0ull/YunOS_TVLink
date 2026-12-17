@@ -69,6 +69,7 @@ import app.tvlink.app.AppSnapshot
 import app.tvlink.app.MonotonicClock
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
+import app.tvlink.app.RemoteView
 import app.tvlink.app.Tab
 import app.tvlink.app.TvLinkApp
 
@@ -187,7 +188,7 @@ internal fun RemoteScreen(
     order: BackPosition,
     onSwap: () -> Unit,
 ) {
-    var panel by rememberSaveable { mutableStateOf<Panel?>(null) }
+    var panel by rememberSaveable(snapshot.idc.selectionId) { mutableStateOf<Panel?>(null) }
     var previousShot by rememberSaveable { mutableStateOf<Long?>(null) }
     val mode = snapshot.remote.mode
     if (mode == RemoteMode.JOYSTICK) {
@@ -216,7 +217,7 @@ internal fun RemoteScreen(
         null -> {}
 
         Panel.TEXT -> {
-            TextCommandDialog(app) { panel = null }
+            TextCommandDialog(app, snapshot.remote.textCommandAvailable) { panel = null }
         }
 
         Panel.DEVICE -> {
@@ -228,7 +229,7 @@ internal fun RemoteScreen(
         }
 
         Panel.EXTRAS -> {
-            ExtrasSheet(app, onClose = { panel = null }, onText = { panel = Panel.TEXT }) {
+            ExtrasSheet(app, snapshot.remote, onClose = { panel = null }, onText = { panel = Panel.TEXT }) {
                 // Only the tap fires the shutter. Restoring the sheet must never take a second picture.
                 previousShot = app.state.value.screenshot.latestId
                 app.capture()
@@ -417,17 +418,22 @@ private fun ModeSheet(
 @Composable
 private fun ExtrasSheet(
     app: TvLinkApp,
+    remote: RemoteView,
     onClose: () -> Unit,
     onText: () -> Unit,
     onScreenshot: () -> Unit,
 ) {
     MenuSheet("扩展操作", onClose) {
-        MenuKey("魔键", RemoteIcons.AutoFixHigh) {
-            onClose()
-            app.keyDown(RemoteKey.MAGIC)
-            app.keyUp(RemoteKey.MAGIC)
+        if (remote.magicAvailable) {
+            MenuKey("魔键", RemoteIcons.AutoFixHigh) {
+                onClose()
+                app.keyDown(RemoteKey.MAGIC)
+                app.keyUp(RemoteKey.MAGIC)
+            }
         }
-        MenuKey("文本指令", RemoteIcons.Keyboard, onClick = onText)
+        if (remote.textCommandAvailable) {
+            MenuKey("文本指令", RemoteIcons.Keyboard, onClick = onText)
+        }
         MenuKey("截屏", RemoteIcons.CenterFocusStrong, onClick = onScreenshot)
     }
 }

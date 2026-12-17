@@ -48,6 +48,19 @@ class SmokePeerTest(unittest.TestCase):
                 self.assertEqual(SID, json.loads(hello)["sid"])
                 self.assertFalse(fixture.errors)
 
+    def test_magic_package_queries_use_the_direct_command_reply(self):
+        with SmokeTv() as fixture:
+            with socket.create_connection(("127.0.0.1", fixture.idc_port), timeout=2) as peer:
+                for number, name in enumerate(("com.yunos.tv.mpanel", "com.yunos.tv.alitvasr"), 1):
+                    command = lp(json_bytes({"cmdReqID": number}))
+                    body = command + lp(json_bytes({"pkg": name}))
+                    peer.sendall(struct.pack(">iiii", IDC.MAGIC, 4242, 20500, 16 + len(body)) + body)
+                    magic, _, kind, total = struct.unpack(">iiii", read_exact(peer, 16))
+                    self.assertEqual((IDC.MAGIC, 20600), (magic, kind))
+                    reply = {"pkg": name, "existed": number == 2}
+                    self.assertEqual(command + lp(json_bytes(reply)), read_exact(peer, total - 16))
+                self.assertEqual(2, fixture.facts["package_info"])
+
     def test_module_info_pushes_current_app_and_keeps_ib_open(self):
         with SmokeTv() as fixture:
             with socket.create_connection(("127.0.0.1", fixture.ib_port), timeout=2) as peer:

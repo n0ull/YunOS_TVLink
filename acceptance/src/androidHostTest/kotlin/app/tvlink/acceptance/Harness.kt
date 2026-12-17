@@ -165,6 +165,13 @@ class FakeHost(
     @Volatile
     private var currentModuleIds: Map<String, Int> = emptyMap()
 
+    data class PackageQuery(
+        val name: String,
+        val header: String,
+    )
+
+    val packageQueries = java.util.concurrent.CopyOnWriteArrayList<PackageQuery>()
+
     private val idcServerThread =
         Thread({ serveIdc() }, "acceptance-tv-$ip").apply {
             isDaemon = true
@@ -228,14 +235,7 @@ class FakeHost(
         val moduleIds =
             modules.toList().mapIndexed { index, moduleName -> moduleName to index + 1 }.toMap()
         currentModuleIds = moduleIds
-        for ((moduleName, moduleId) in moduleIds) {
-            val json =
-                """{"m_name":${jsonString(moduleName)},"m_ver":1,"m_extprop":"","m_id":$moduleId,"isOnline":true}"""
-            writeIdcFrame(
-                output,
-                wireFrame(ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
-            )
-        }
+        for (moduleName in moduleIds.keys) announceModule(moduleName, online = true)
         while (true) {
             val frame = reader.readFrame()?.takeIf { it.key == ACCEPTANCE_CONN_KEY } ?: break
             if (frame.packetId == ID_HEARTBEAT) {
@@ -253,12 +253,40 @@ class FakeHost(
     ) {
         when (frame.packetId) {
             ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
+            ID_CMD_PACKAGE_INFO_REQ -> recordPackageQuery(frame)
             ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds, output)
             ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
             ID_CMD_SCREENSHOT_REQ -> recordScreenshotRequestFrame(frame, output)
             ID_CMD_LAUNCH_STH -> recordLaunchSthFrame(frame)
             else -> Unit
         }
+    }
+
+    private fun recordPackageQuery(frame: WireFrame) {
+        val (header, params) = readLpStrings(frame.body)
+        val name = Regex(""""pkg":"([^"]+)"""").find(params)?.groupValues?.get(1) ?: return
+        packageQueries.add(PackageQuery(name, header))
+    }
+
+    fun sendPackageReply(
+        query: PackageQuery,
+        existed: Boolean,
+        name: String = query.name,
+    ) {
+        val body = lpStringBody(query.header) + lpStringBody("""{"pkg":${jsonString(name)},"existed":$existed}""")
+        writeIdcFrame(checkNotNull(currentIdcOutput), wireFrame(ID_CMD_PACKAGE_INFO_RESP, ACCEPTANCE_CONN_KEY, body))
+    }
+
+    fun announceModule(
+        name: String,
+        online: Boolean,
+    ) {
+        val id = currentModuleIds.getValue(name)
+        val json = """{"m_name":${jsonString(name)},"m_ver":1,"m_extprop":"","m_id":$id,"isOnline":$online}"""
+        writeIdcFrame(
+            checkNotNull(currentIdcOutput),
+            wireFrame(ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
+        )
     }
 
     private fun recordIdcKeyFrame(frame: WireFrame) {
@@ -1283,6 +1311,8 @@ private const val ID_HEARTBEAT = 10200
 private const val ID_OPCMD_KEY = 10500
 private const val ID_MODULE_AVAILABILITY = 20000
 private const val ID_VCONN_DATA = 20100
+private const val ID_CMD_PACKAGE_INFO_REQ = 20500
+private const val ID_CMD_PACKAGE_INFO_RESP = 20600
 private const val ID_CMD_SYSPROP_REQ = 21100
 private const val ID_CMD_SYSPROP_RESP = 21200
 private const val ID_CMD_SCREENSHOT_REQ = 20900

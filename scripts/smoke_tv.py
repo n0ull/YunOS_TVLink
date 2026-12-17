@@ -230,6 +230,13 @@ class SmokeTv:
                 self._record("idc_login")
             elif kind == IDC.ID_HEARTBEAT:
                 send(kind, body)
+            elif kind == IDC.ID_CMD_PACKAGE_INFO_REQ:
+                command, params = split_lp(body)
+                package, _ = split_lp(params)
+                name = json.loads(package)["pkg"]
+                self._record("package_info")
+                reply = {"pkg": name, "existed": name == "com.yunos.tv.alitvasr"}
+                send(IDC.ID_CMD_PACKAGE_INFO_RESP, lp(command) + lp(json_bytes(reply)))
             elif kind == IDC.ID_CMD_LAUNCH_STH:
                 command, _ = split_lp(body)
                 if json.loads(command).get("action") != WAKE_ACTION:

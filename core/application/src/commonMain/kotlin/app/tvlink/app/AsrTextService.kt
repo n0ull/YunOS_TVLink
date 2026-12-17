@@ -53,6 +53,8 @@ internal class AsrTextService(
     private var active: Operation? = null
     private var isClosed = false
 
+    val available: Boolean get() = isConnected && module != null
+
     fun send(
         text: String,
         selectionId: Long,
