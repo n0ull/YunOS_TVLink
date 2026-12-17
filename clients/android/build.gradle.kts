@@ -12,7 +12,7 @@ val releaseProperties =
         ?: file(System.getProperty("user.home") + "/.android/tvlink-release/keystore.properties")
 
 android {
-    namespace = "app.tvlink"
+    namespace = "app.n0ull140.tvlink"
     compileSdk {
         version =
             release(37) {
@@ -21,7 +21,7 @@ android {
     }
     buildToolsVersion = "37.0.0"
     defaultConfig {
-        applicationId = "app.tvlink"
+        applicationId = "app.n0ull140.tvlink"
         minSdk = 23
         targetSdk = 36
         versionCode = 2

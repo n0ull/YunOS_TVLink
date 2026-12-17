@@ -59,7 +59,7 @@ Android 负责接收手势、调用系统能力和显示结果。[AppControl](..
 | 提示还没消失，又来了新错误 | 显示提示，按原提示的标识确认 | 决定排队顺序，防止旧确认移除新错误 |
 | 用户已经选了电视，启动时的历史才读完 | 展示当前设备和已保存设备 | 决定是否还能自动连接，防止旧记录覆盖用户选择 |
 
-改 UI 时从 [TvLinkHost](../clients/android/src/main/java/app/tvlink/host/TvLinkHost.kt) 和[页面操作表](spec.md#1-导航与操作)开始。手势和临时显示可以留在控件里。其他页面也要遵守的决定，例如选哪台电视、哪些请求仍有效，应由共享逻辑处理。
+改 UI 时从 [TvLinkHost](../clients/android/src/main/java/app/n0ull140/tvlink/host/TvLinkHost.kt) 和[页面操作表](spec.md#1-导航与操作)开始。手势和临时显示可以留在控件里。其他页面也要遵守的决定，例如选哪台电视、哪些请求仍有效，应由共享逻辑处理。
 
 ### 断开、忘记和退出有什么区别？
 
@@ -80,7 +80,7 @@ graph TD
   link --> protocol
 ```
 
-- **宿主**提供界面和系统服务。Android 的 [TvLinkHostViewModel](../clients/android/src/main/java/app/tvlink/host/TvLinkHostViewModel.kt) 持有应用实例，通过 `PlatformServices` 传入网络观测、选媒、存储、图片处理和震动等能力。
+- **宿主**提供界面和系统服务。Android 应用 ID 和宿主命名空间为 `app.n0ull140.tvlink`，共享模块沿用 `app.tvlink` 下的包名。Android 的 [TvLinkHostViewModel](../clients/android/src/main/java/app/n0ull140/tvlink/host/TvLinkHostViewModel.kt) 持有应用实例，通过 `PlatformServices` 传入网络观测、选媒、存储、图片处理和震动等能力。
 - **应用库**在平台入口 [createApp](../core/application/src/androidMain/kotlin/app/tvlink/app/AndroidApp.kt) 接好串行回合、发现与连接、投屏控制、HTTP 服务和地址解析。业务规则由共享代码执行。
 - **连接库与协议库**分别接入平台的网卡、组播、探测与握手调度，以及底层流读写、连接握手与保活。宿主无需直接操作这些对象。
 

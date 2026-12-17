@@ -54,7 +54,7 @@ jobs:
           tools="$ANDROID_HOME/build-tools/37.0.0"
           apk=androidApp-release-unsigned.apk
           "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -q "^package: name='app[.]tvlink' versionCode='[1-9][0-9]*' " badging.txt
+          grep -q "^package: name='app[.]n0ull140[.]tvlink' versionCode='[1-9][0-9]*' " badging.txt
           if grep -q '^application-debuggable' badging.txt; then exit 1; fi
           "$tools/zipalign" -c -P 16 4 "$apk"
           version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" badging.txt)
