@@ -18,7 +18,7 @@ TVLink 是 Android 上的 YunOS 电视和盒子遥控客户端。改用户行为
 
 三个核心库在 `commonMain` 放共享规则，在 `androidMain` 接入平台。它们和 `:acceptance` 都是仅有 Android 目标的 KMP 模块。宿主与验收只经 `createApp` 和 `TvLinkApp` 使用应用。`:application` 通过 `implementation` 引用连接和协议，二者对宿主与验收不可见。
 
-模块路径见 [settings.gradle.kts](settings.gradle.kts)。下表同时列出本地验证入口。核心库的 `commonTest`（共享规则）和 `androidHostTest`（平台集成）一起运行，独立验收放在 `androidHostTest`。
+模块路径见 [settings.gradle.kts](settings.gradle.kts)，本地验证入口见下方[按变更选择检查](#按变更选择检查)。核心库的 `commonTest`（共享规则）和 `androidHostTest`（平台集成）一起运行，独立验收放在 `androidHostTest`。
 
 ## 构建、检查与工具
 
@@ -108,17 +108,17 @@ APK 位于 `clients/android/build/outputs/apk/release/`。有配置时生成 `an
 | [docs/re](docs/re/README.md) | 协议参考 | 获得新的报文或反编译证据时，更新对应主题并标明来源与适用范围 |
 | [docs/adr](docs/adr/) | 决策记录 | 已接受的 ADR 保留原文。变更决策时追加 ADR，注明取代哪一条，并同步现行文档 |
 | [docs/history](docs/history/device-validation-2026-07.md) | 历史证据 | 有新真机证据时按日期、设备和固件记录，纠正旧判断时保留原始观察 |
-| 临时计划、交接记录 | 随任务结束 | 任务结束时把仍有效的约束、决定和证据归入上面的对应文档，删除临时文件和指向它的现行链接 |
+| 临时计划、交接记录 | 随任务结束 | 任务结束时把仍有效的约束、决定和证据归入文档地图中对应的文档，删除临时文件和指向它的现行链接 |
 
 ### 如何判断一条说明是否仍然适用
 
 1. **先分清依据。** 规格描述应有行为，代码和测试说明当前实现及已验证范围。发现冲突时先查对应场景、提交和决策。需求不明确时记录差异并确认，不能靠改规格消除测试失败。
 2. **随变更核对。** 改交互、导航或错误反馈时，核对场景编号、验收断言与实际界面。纯视觉调整沿用行为约束。构建或脚本改动同时检查 README、本页和 CI 的命令。
 3. **按读者需要写。** 正文讲读者要作的决定、理由和容易误判的后果。可以在使用处简述关键前提，完整规则只维护一份。避免逐行复述代码或复制整张表。
-4. **提交前检查引用。** 移动路径、删除文件或改标题时，全仓搜索旧引用，逐一核对相对路径、大小写和章节锚点。文档提交与代码提交都适用。
+4. **提交前检查引用。** 移动路径、删除文件或改标题时，全仓搜索旧引用，逐一核对相对路径、大小写和章节锚点。文档提交与代码提交都适用。持久文本（文档、提交信息、评审意见、issue）引用名称而不是位置：写符号名、配置项、文件名或标题锚点；锁定历史时用含完整 commit SHA 的永久链接，逐字日志和已归档记录保留原样。
 
 ### 决策索引
 
 - [0001 线程与 FIFO](docs/adr/0001-io-threading-model.md)、[0004 历史数据](docs/adr/0004-data-migration.md)、[0005 KMP 与 UI](docs/adr/0005-kmp-and-ui-stack.md) 解释当前实现的关键取舍。
-- [0006 验收隔离](docs/adr/0006-acceptance-test-isolation.md) 的产品入口隔离仍有效。[0007 共享业务实现](docs/adr/0007-shared-domain-logic.md) 仅取代其中对 `:application/commonMain` 只放产品契约的限制。实际验收命令见下表。
+- [0006 验收隔离](docs/adr/0006-acceptance-test-isolation.md) 的产品入口隔离仍有效。[0007 共享业务实现](docs/adr/0007-shared-domain-logic.md) 仅取代其中对 `:application/commonMain` 只放产品契约的限制。实际验收命令见[按变更选择检查](#按变更选择检查)。
 - [0002 原地替换](docs/adr/0002-new-code-location.md) 和 [0003 代码复用](docs/adr/0003-reusable-code.md) 记录已完成的重设计。原文引用的[切片计划](https://github.com/n0ull/YunOS_TVLink/blob/eb1219a66b2d6a431daf8e5e3d9b671fd8dd393d/docs/redesign/plan.md)和[旧实现盘点](https://github.com/n0ull/YunOS_TVLink/blob/eb1219a66b2d6a431daf8e5e3d9b671fd8dd393d/docs/redesign/inventory.md)仅在 Git 历史中保留。
