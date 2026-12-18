@@ -215,11 +215,93 @@ class IbTransportTest {
             }
         }
 
+    @Test
+    fun twoUnansweredKeepalivesStopSilentSessionOnceAndRejectFurtherKeys() =
+        runBlocking {
+            val stopped = CountDownLatch(1)
+            val callbacks = AtomicInteger()
+            ScriptedTv { null }.use { tv ->
+                val session =
+                    tv.fastSession {
+                        callbacks.incrementAndGet()
+                        stopped.countDown()
+                    }
+                session.use { transport ->
+                    assertNotNull(transport.connect(3_000))
+                    assertTrue(stopped.await(3, TimeUnit.SECONDS), "open=${transport.isOpen}, received=${tv.types}")
+                    assertFalse(transport.isOpen)
+                    assertTrue(transport.awaitStopped(3_000))
+                    assertEquals(1, callbacks.get())
+                    tv.awaitEnd()
+                    assertEquals(2, tv.types.count { it == IbConst.REQ_KEEPALIVE })
+
+                    val key = IbCodec.keyDownCommand(103)
+                    val result = withTimeout(3_000) { transport.writeBatch(listOf(key)).await() }
+                    assertTrue(result is IbWriteResult.NotWritten)
+                    assertEquals(IbWriteResult.NoWrite.UNUSABLE, result.noWrite)
+                }
+            }
+        }
+
+    @Test
+    fun ordinaryRepliesCannotMaskMissingKeepaliveResponses() {
+        ScriptedTv { IbConst.RSP_MASK or IbConst.REQ_MODULEINFO }.use { tv ->
+            tv.fastSession().use { transport ->
+                assertNotNull(transport.connect(3_000))
+                tv.awaitEnd()
+                assertFalse(transport.isOpen)
+                assertEquals(2, tv.types.count { it == IbConst.REQ_KEEPALIVE })
+            }
+        }
+    }
+
+    @Test
+    fun idleSessionSurvivesRegularKeepaliveResponses() {
+        ScriptedTv().use { tv ->
+            tv.fastSession().use { transport ->
+                assertNotNull(transport.connect(3_000))
+                tv.awaitFrames(3 + 5)
+                assertTrue(transport.isOpen)
+            }
+        }
+    }
+
+    @Test
+    fun oneLateResponseAfterTheSecondRequestResetsTheMissCount() {
+        val reply = IbConst.RSP_MASK or IbConst.REQ_KEEPALIVE
+        ScriptedTv { beat -> if (beat == 2) reply else null }.use { tv ->
+            tv.fastSession().use { transport ->
+                assertNotNull(transport.connect(3_000))
+                tv.awaitEnd()
+                assertFalse(transport.isOpen)
+                assertEquals(4, tv.types.count { it == IbConst.REQ_KEEPALIVE })
+            }
+        }
+    }
+
+    private fun ScriptedTv.fastSession(onStopped: () -> Unit = {}) =
+        IbTransport(
+            "127.0.0.1",
+            port,
+            onStopped,
+            monotonicMillis = { System.nanoTime() / 1_000_000 },
+            firstKeepaliveDelayMillis = 50,
+            keepaliveIntervalMillis = 200,
+        )
+
     /** Loopback TV answering HELLO with a negative sid and the real-TV zero downstream header. */
-    private class ScriptedTv : AutoCloseable {
+    private class ScriptedTv(
+        private val replyToKeepalive: (Int) -> Int? = { IbConst.RSP_MASK or IbConst.REQ_KEEPALIVE },
+    ) : AutoCloseable {
         private val serverSocket = ServerSocket(0)
         val port: Int = serverSocket.localPort
         private val frames = ConcurrentLinkedQueue<IbCodec.Frame>()
+        private val ended = CountDownLatch(1)
+        val types: List<Int> get() = frames.map { it.type }
+
+        fun awaitEnd() {
+            assertTrue(ended.await(3, TimeUnit.SECONDS), "Peer still connected, received=$types")
+        }
 
         private val thread =
             Thread({ serve() }, "ib-transport-test-tv").apply {
@@ -234,7 +316,7 @@ class IbTransportTest {
                 if (snapshot.size >= count) return snapshot
                 Thread.sleep(10)
             }
-            error("TV received ${frames.size} frames, expected at least $count")
+            error("Expected at least $count frames, received=$types")
         }
 
         private fun serve() {
@@ -243,30 +325,40 @@ class IbTransportTest {
                 socket.use { client -> handleSession(client) }
             } catch (_: Exception) {
                 // Client disconnect mid-test is an expected way for this loop to end.
+            } finally {
+                ended.countDown()
             }
         }
 
         private fun handleSession(client: Socket) {
             val reader = IbFrameReader(client.getInputStream())
             var isHelloAnswered = false
+            var beats = 0
             while (true) {
-                val frame = reader.readFrame() ?: break
+                val frame = reader.readFrame() ?: return
                 frames.add(frame)
                 if (!isHelloAnswered && frame.type == IbConst.REQ_HELLO) {
                     isHelloAnswered = true
                     val body = """{"sid":-310,"ver":"3.29"}""".toByteArray(Charsets.UTF_8)
-                    client.getOutputStream().write(helloResponseFrame(body))
+                    client.getOutputStream().write(responseFrame(IbConst.RSP_MASK or IbConst.REQ_HELLO, body))
+                    client.getOutputStream().flush()
+                } else if (frame.type == IbConst.REQ_KEEPALIVE) {
+                    val type = replyToKeepalive(++beats) ?: continue
+                    client.getOutputStream().write(responseFrame(type, ByteArray(0)))
                     client.getOutputStream().flush()
                 }
             }
         }
 
         /** Real TVs send zero reserve and checksum downstream; the client must accept that. */
-        private fun helloResponseFrame(body: ByteArray): ByteArray {
+        private fun responseFrame(
+            type: Int,
+            body: ByteArray,
+        ): ByteArray {
             val frame = ByteBuffer.allocate(IbCodec.HEADER_SIZE + body.size)
             frame.putInt(IbConst.MAGIC)
             frame.putInt(body.size)
-            frame.putInt(IbConst.RSP_MASK or IbConst.REQ_HELLO)
+            frame.putInt(type)
             frame.putInt(0)
             frame.putInt(0)
             frame.put(body)

@@ -13,7 +13,7 @@ internal interface CastController {
         val name: String = "",
         val duration: Long = 0,
         val position: Long = 0,
-        val volume: Int = 0,
+        val volume: Int = -1,
         val rate: Int = 0,
         val state: String = "",
     )
@@ -64,7 +64,10 @@ internal interface CastController {
         canStart: () -> Boolean = { true },
     ): Reply = postRequest("/seek?value=$millis", canStart = canStart)
 
-    fun setVolume(value: Int): Reply = postRequest("/volume?value=$value")
+    fun setVolume(
+        value: Int,
+        canStart: () -> Boolean = { true },
+    ): Reply = postRequest("/volume?value=$value", canStart = canStart)
 
     fun setRate(value: Int): Reply = postRequest("/rate?value=$value")
 
@@ -76,7 +79,7 @@ internal interface CastController {
             name = fields.text("name"),
             duration = fields.long("duration"),
             position = fields.long("position"),
-            volume = fields.long("volume").toInt(),
+            volume = fields.text("volume").toIntOrNull() ?: -1,
             rate = fields.long("rate").toInt(),
             state = fields.text("state"),
         )

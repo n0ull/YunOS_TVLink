@@ -475,7 +475,8 @@ class ScreenshotServiceTest {
             assertEquals(1, fixture.images.saved.size)
             val savedBytes = fixture.images.saved.single()
             assertTrue(savedBytes.contentEquals(byteArrayOf(1)))
-            assertEquals(listOf("截图已保存"), fixture.notices)
+            assertEquals(firstId, fixture.service.view.savedId)
+            assertTrue(fixture.notices.isEmpty())
         }
 
     @Test
@@ -490,6 +491,32 @@ class ScreenshotServiceTest {
 
             assertEquals(listOf("截图已失效，无法保存"), fixture.notices)
             assertTrue(fixture.images.saved.isEmpty())
+        }
+
+    @Test
+    fun lateSaveDoesNotMarkThePreviewAsSaved() =
+        runTest {
+            val fixture = Fixture(this)
+            fixture.connected()
+            fixture.captureOne(this, byteArrayOf(1))
+            val id = assertNotNull(fixture.service.view.latestId)
+            val gate = CompletableDeferred<Unit>()
+            fixture.images.saveGate = gate
+            fixture.control.turn { fixture.service.save(id) }
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals("截图保存结果未确认", fixture.service.view.saveError)
+
+            gate.complete(Unit)
+            runCurrent()
+            assertNull(fixture.service.view.savedId)
+            assertEquals(false, fixture.service.view.saving)
+            assertEquals("截图保存结果未确认", fixture.service.view.saveError)
+
+            fixture.control.turn { fixture.service.save(id) }
+            runCurrent()
+            assertEquals(id, fixture.service.view.savedId)
+            assertNull(fixture.service.view.saveError)
         }
 
     @Test
@@ -508,11 +535,15 @@ class ScreenshotServiceTest {
             fixture.control.turn { fixture.service.save(imageId) }
             runCurrent()
             assertEquals(listOf("上一保存仍在结束"), fixture.notices)
+            assertTrue(fixture.service.view.saving)
+            assertNull(fixture.service.view.savedId)
 
             saveGate.complete(Unit)
             runCurrent()
+            assertEquals(false, fixture.service.view.saving)
+            assertEquals(imageId, fixture.service.view.savedId)
             assertEquals(1, fixture.images.saved.size)
-            assertEquals(listOf("上一保存仍在结束", "截图已保存"), fixture.notices)
+            assertEquals(listOf("上一保存仍在结束"), fixture.notices)
         }
 
     @Test
@@ -791,7 +822,8 @@ class ScreenshotServiceTest {
                     .single()
                     .contentEquals(byteArrayOf(1)),
             )
-            assertEquals(listOf("截图已保存"), fixture.notices)
+            assertEquals(imageId, fixture.service.view.savedId)
+            assertTrue(fixture.notices.isEmpty())
         }
 
     @Test

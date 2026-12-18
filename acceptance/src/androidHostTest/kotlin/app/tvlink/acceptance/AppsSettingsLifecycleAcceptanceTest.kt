@@ -13,9 +13,9 @@ import app.tvlink.app.AppsStage
 import app.tvlink.app.Channel
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.DeviceCard
+import app.tvlink.app.DeviceProperty
 import app.tvlink.app.DeviceSource
 import app.tvlink.app.MediaKind
-import app.tvlink.app.MorePage
 import app.tvlink.app.PropertyResult.Unconfirmed
 import app.tvlink.app.PropertyResult.Value
 import app.tvlink.app.Screen.Main
@@ -47,7 +47,7 @@ class AppsSettingsLifecycleAcceptanceTest {
             withAcceptanceApp { env, app ->
                 connect(app, env, ib = false)
 
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 advance(10_000)
 
                 assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
@@ -62,6 +62,40 @@ class AppsSettingsLifecycleAcceptanceTest {
             }
         }
 
+    @Test
+    fun `S12 reentering after module timeout starts a fresh wait`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env, ib = false)
+                app.setAppsPageActive(true)
+                advance(10_000)
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
+
+                app.setAppsPageActive(false)
+                app.setAppsPageActive(true)
+                assertEquals(AppsReadiness.WAITING_FOR_MODULE, app.state.value.apps.readiness)
+                advance(10_000)
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
+            }
+        }
+
+    @Test
+    fun `S12 leaving during module discovery cancels only that visit's timeout`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                connect(app, env, ib = false)
+                app.setAppsPageActive(true)
+                advance(2_000)
+                app.setAppsPageActive(false)
+                app.setAppsPageActive(true)
+
+                advance(9_999)
+                assertEquals(AppsReadiness.WAITING_FOR_MODULE, app.state.value.apps.readiness)
+                advance(1)
+                assertEquals(AppsReadiness.UNSUPPORTED, app.state.value.apps.readiness)
+            }
+        }
+
     /** S12 应用管理：分页合并后按显示名排序。 */
     @Test
     fun `S12 apps pages are merged and sorted by display name`() =
@@ -73,7 +107,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 )
                 host.queueAppsPage(AppsPage(listOf(TvApp("c.pkg", "Charlie")), isFinished = true))
 
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
 
                 awaitCondition { app.state.value.apps.apps.size == 3 }
                 assertEquals(
@@ -97,7 +131,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                         modules += appStoreModule
                         (this as FakeHost).appsSystemGate = systemGate
                     }
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
 
                 app.apps(Open("a.pkg", app.state.value.idc.selectionId))
                 advance(100)
@@ -114,7 +148,7 @@ class AppsSettingsLifecycleAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(AppsPage(listOf(TvApp("a.pkg", "Alpha")), isFinished = true))
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 awaitCondition {
                     app.state.value.apps.apps
                         .isNotEmpty()
@@ -149,7 +183,7 @@ class AppsSettingsLifecycleAcceptanceTest {
         runTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { modules += appStoreModule }
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 app.openInstallDialog()
 
                 app.submitInstall("", "not-a-url", app.state.value.idc.selectionId)
@@ -168,7 +202,7 @@ class AppsSettingsLifecycleAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
                 app.openInstallDialog()
 
@@ -188,7 +222,7 @@ class AppsSettingsLifecycleAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val first = connect(app, env, ib = false) { modules += appStoreModule }
                 first.queueAppsPage(AppsPage(listOf(TvApp("a.pkg", "Alpha")), isFinished = true))
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 awaitCondition {
                     app.state.value.apps.apps
                         .isNotEmpty() &&
@@ -217,7 +251,7 @@ class AppsSettingsLifecycleAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { modules += appStoreModule }
                 host.queueAppsPage(AppsPage(emptyList(), isFinished = true))
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 awaitCondition { app.state.value.apps.readiness == AppsReadiness.READY }
 
                 app.openInstallDialog()
@@ -285,7 +319,7 @@ class AppsSettingsLifecycleAcceptanceTest {
                 // would otherwise legally conflate the LOADING publication away.
                 val listGate = java.util.concurrent.CountDownLatch(1)
                 (host as FakeHost).appsListGate = listGate
-                app.openMore(MorePage.APPS)
+                app.setAppsPageActive(true)
                 awaitCondition {
                     recorded.any { it.apps.readiness == AppsReadiness.LOADING }
                 }
@@ -390,6 +424,40 @@ class AppsSettingsLifecycleAcceptanceTest {
         }
 
     // ------------------------------------------------------------------ S14
+
+    @Test
+    fun `S14 expanding the television loads details once without replacing the manual result`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val expected =
+                    mapOf(
+                        DeviceProperty.BRAND to "TV",
+                        DeviceProperty.SYSTEM_VERSION to "4.4.4",
+                        DeviceProperty.BUILD_ID to "build",
+                    )
+                connect(app, env, ib = false) {
+                    for ((field, value) in expected) queueProperty(field.key, value)
+                    queueProperty("ro.custom", "user")
+                }
+                app.queryProperty("ro.custom")
+                awaitConditionWithoutAdvancingTime { app.state.value.property == Value("ro.custom", "user") }
+                assertTrue(
+                    app.state.value.settings.details
+                        .isEmpty(),
+                )
+                val selection = app.state.value.idc.selectionId
+                app.loadDeviceDetails(selection)
+                awaitConditionWithoutAdvancingTime { app.state.value.settings.details == expected }
+                app.loadDeviceDetails(selection)
+                assertTrue(!app.state.value.settings.loadingDetails)
+                assertEquals(Value("ro.custom", "user"), app.state.value.property)
+                app.disconnect()
+                assertTrue(
+                    app.state.value.settings.details
+                        .isEmpty(),
+                )
+            }
+        }
 
     /** S14 设置与关于：版本来自构建配置，MAC 未知时为空并由 UI 显示占位。 */
     @Test
@@ -569,18 +637,18 @@ class AppsSettingsLifecycleAcceptanceTest {
 
     // ------------------------------------------------------------------ S16
 
-    /** S16 返回：子页 → 更多根 → 遥控根。 */
     @Test
-    fun `S16 back walks from a subpage to the remote root`() =
+    fun `S16 cast and settings return directly to the remote`() =
         runTest {
             withAcceptanceApp { env, app ->
                 connect(app, env, ib = false)
-                app.openMore(MorePage.APPS)
-
-                app.back()
-                assertEquals(Main(Tab.MORE), app.state.value.screen)
-                app.back()
-                assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+                assertEquals(listOf(Tab.REMOTE, Tab.CAST, Tab.SETTINGS), Tab.entries)
+                for (tab in listOf(Tab.CAST, Tab.SETTINGS)) {
+                    app.openTab(tab)
+                    assertEquals(Main(tab), app.state.value.screen)
+                    app.back()
+                    assertEquals(Main(Tab.REMOTE), app.state.value.screen)
+                }
             }
         }
 

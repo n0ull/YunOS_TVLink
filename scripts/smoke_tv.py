@@ -16,8 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SID = -(2**31)
 KEY = 4242
 MODULE_ID = 7
+# Only the TV sends this notification (docs/re/02-remote-control.md).
+PROTO_CURRENTAPP = 274
 PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 )
 
 
@@ -192,6 +194,14 @@ class SmokeTv:
     def _idc(self, peer):
         write_lock = threading.Lock()
         state = {"announced": False, "open": False}
+        properties = {
+            "ro.product.model": "Local fixture",
+            "ro.product.brand": "TVLink",
+            "ro.product.manufacturer": "Example",
+            "ro.build.version.release": "4.4.4",
+            "ro.build.display.id": "smoke-1",
+            "ro.product.name": "smoke",
+        }
         apps = {
             "com.example.alpha": {"packageName": "com.example.alpha", "appName": "示例 {应用}", "versionCode": 1},
             "com.example.beta": {"packageName": "com.example.beta", "appName": "第二个应用", "versionCode": 2},
@@ -228,6 +238,23 @@ class SmokeTv:
                 self._record("idc_login")
             elif kind == IDC.ID_HEARTBEAT:
                 send(kind, body)
+            elif kind == IDC.ID_CMD_PACKAGE_INFO_REQ:
+                command, params = split_lp(body)
+                package, _ = split_lp(params)
+                name = json.loads(package)["pkg"]
+                self._record("package_info")
+                reply = {"pkg": name, "existed": name == "com.yunos.tv.alitvasr"}
+                send(IDC.ID_CMD_PACKAGE_INFO_RESP, lp(command) + lp(json_bytes(reply)))
+            elif kind == IDC.ID_CMD_SYSPROP_REQ:
+                command, params = split_lp(body)
+                request, _ = split_lp(params)
+                query = json.loads(request)
+                if query.get("is_get_prop") is not True:
+                    raise ValueError("Only property reads are supported")
+                key = query["prop_key"]
+                self._record("property")
+                reply = {"prop_key": key, "prop_val": properties.get(key, "")}
+                send(IDC.ID_CMD_SYSPROP_RESP, lp(command) + lp(json_bytes(reply)))
             elif kind == IDC.ID_CMD_LAUNCH_STH:
                 command, _ = split_lp(body)
                 if json.loads(command).get("action") != WAKE_ACTION:
@@ -290,7 +317,7 @@ class SmokeTv:
             elif kind == IB.REQ_KEEPALIVE:
                 response = (kind | IB.RSP_MASK, b"")
             elif kind == IB.REQ_MODULEINFO:
-                response = (IB.PROTO_CURRENTAPP, json_bytes({"cur_app": "tvlink.smoke"}))
+                response = (PROTO_CURRENTAPP, json_bytes({"cur_app": "tvlink.smoke"}))
             if response is not None:
                 kind, body = response
                 peer.sendall(struct.pack(">iiiii", IB.MAGIC, len(body), kind, 0, 0) + body)

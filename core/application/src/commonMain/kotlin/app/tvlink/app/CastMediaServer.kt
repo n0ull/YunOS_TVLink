@@ -2,7 +2,7 @@ package app.tvlink.app
 
 import app.tvlink.protocol.IpLiterals
 
-/** One listener per cast owner. Reader leases include time spent opening and closing the cache. */
+/** One listener per cast owner. An entry shares a positional reader until its final HTTP request finishes. */
 internal interface CastMediaServer {
     var writeTimeoutMillis: Long
     val isRunning: Boolean
@@ -20,14 +20,13 @@ internal interface CastMediaServer {
 
     /**
      * Returns an unguessable path id. Both unregister and listener shutdown seal the entry,
-     * then deliver onDrained exactly once after every pending and active reader has closed.
+     * then deliver onDrained exactly once after the last request finishes.
      */
     fun register(
         kind: String,
         mime: String,
-        size: Long,
+        input: MediaInput,
         onDrained: () -> Unit,
-        openReader: () -> CastCacheReader?,
     ): String
 
     fun unregister(id: String)
@@ -35,47 +34,27 @@ internal interface CastMediaServer {
     fun urlFor(id: String): String = "$baseUrl/$id"
 }
 
-/**
- * The platform serializes these transitions and runs callbacks outside its lock.
- * Blocking reader opens are reserved before they begin, so a concurrent stop cannot
- * delete a file while its reader is being acquired.
- */
+/** The platform serializes admission and release, and runs the close callback outside the lock. */
 internal class MediaReadLeases<Client>(
     private var onDrained: (() -> Unit)?,
 ) {
     private val clients = mutableSetOf<Client>()
     private var isSealed = false
-    private var inFlight = 0
 
-    fun reserve(): Boolean {
-        if (isSealed) return false
-        inFlight++
-        return true
-    }
+    fun admit(client: Client): Boolean = !isSealed && clients.add(client)
 
-    fun admit(client: Client): Boolean {
-        if (isSealed) return false
-        clients += client
-        return true
-    }
-
-    fun detach(client: Client) {
-        clients -= client
+    fun finish(client: Client): (() -> Unit)? {
+        clients.remove(client)
+        return takeDrainedCallback()
     }
 
     fun seal(): List<Client> {
         isSealed = true
-        return clients.toList().also { clients.clear() }
-    }
-
-    fun finish(): (() -> Unit)? {
-        check(inFlight > 0)
-        inFlight--
-        return takeDrainedCallback()
+        return clients.toList()
     }
 
     fun takeDrainedCallback(): (() -> Unit)? {
-        if (!isSealed || inFlight > 0) return null
+        if (!isSealed || clients.isNotEmpty()) return null
         return onDrained.also { onDrained = null }
     }
 }

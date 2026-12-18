@@ -1,10 +1,18 @@
+import java.util.Properties
+
 plugins {
     kotlin("plugin.compose")
     id("com.android.application")
 }
 
+val releaseProperties =
+    rootProject
+        .file("keystore.properties")
+        .takeIf { it.isFile }
+        ?: file(System.getProperty("user.home") + "/.android/tvlink-release/keystore.properties")
+
 android {
-    namespace = "app.tvlink"
+    namespace = "app.n0ull140.tvlink"
     compileSdk {
         version =
             release(37) {
@@ -13,14 +21,35 @@ android {
     }
     buildToolsVersion = "37.0.0"
     defaultConfig {
-        applicationId = "app.tvlink"
+        applicationId = "app.n0ull140.tvlink"
         minSdk = 23
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.0"
     }
+    val localSigning =
+        if (releaseProperties.isFile) {
+            val properties =
+                Properties().apply {
+                    releaseProperties.reader(Charsets.UTF_8).use { load(it) }
+                }
+
+            fun required(name: String): String =
+                properties.getProperty(name)?.takeIf { it.isNotEmpty() }
+                    ?: error("Missing $name in $releaseProperties")
+
+            signingConfigs.create("release") {
+                storeFile = releaseProperties.parentFile.resolve(required("storeFile"))
+                storePassword = required("storePassword")
+                keyAlias = required("keyAlias")
+                keyPassword = required("keyPassword")
+            }
+        } else {
+            null
+        }
     buildTypes {
         release {
+            signingConfig = localSigning
             isMinifyEnabled = false
         }
     }

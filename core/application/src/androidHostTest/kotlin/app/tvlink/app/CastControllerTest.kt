@@ -54,7 +54,10 @@ internal class ScriptedCastServer : AutoCloseable {
     var playbackDurationMs: Long = 120_000
 
     @Volatile
-    var playbackVolume: Int = 10
+    var playbackVolume: Int? = 10
+
+    @Volatile
+    var followVolumeWrites = true
 
     @Volatile
     var playbackRate: Int = 1
@@ -80,6 +83,9 @@ internal class ScriptedCastServer : AutoCloseable {
     /** Optional gate held before answering `/play`, to pin the window after `/setmedia`. */
     @Volatile
     var playResponseGate: CountDownLatch? = null
+
+    @Volatile
+    var mediaResponseGate: CountDownLatch? = null
 
     val eventAckLatch = CountDownLatch(1)
 
@@ -215,6 +221,7 @@ internal class ScriptedCastServer : AutoCloseable {
     private fun respond(recorded: RecordedRequest): Pair<Int, String> =
         when (recorded.target.substringBefore('?')) {
             "/setmedia" -> {
+                mediaResponseGate?.await(10, TimeUnit.SECONDS)
                 when (setMediaMode) {
                     SetMediaMode.ACCEPTED -> 200 to "{}"
                     SetMediaMode.REJECTED -> 500 to "{}"
@@ -242,7 +249,7 @@ internal class ScriptedCastServer : AutoCloseable {
                 recorded.target
                     .substringAfter("value=", "")
                     .toIntOrNull()
-                    ?.let { playbackVolume = it }
+                    ?.let { if (followVolumeWrites) playbackVolume = it }
                 200 to "{}"
             }
 

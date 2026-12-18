@@ -40,6 +40,7 @@ internal class AppControl(
     parseUrl: (String) -> UrlAuthority?,
 ) : TvLinkApp {
     private val noticeQueue = NoticeQueue()
+    private val magicKey = MagicKeyAvailability(selection)
 
     private val asrText =
         AsrTextService(
@@ -77,7 +78,6 @@ internal class AppControl(
             clock = services.clock,
             control = controlLoop,
             picker = services.mediaPicker,
-            cache = services.castCache,
             ports = services.ports,
             writeTimeoutMillis = { services.castWriteTimeoutMillis },
             notify = ::addNotice,
@@ -150,7 +150,6 @@ internal class AppControl(
             }
         }
         inTurn {
-            castFeature.onStart()
             history.loadOnce()
         }
     }
@@ -231,30 +230,12 @@ internal class AppControl(
 
     override fun openTab(tab: Tab) =
         inTurn {
-            if (draft.screen is Screen.Main) setScreen(Screen.Main(tab))
+            if (draft.screen !is Screen.Main) return@inTurn
+            apps.setPageActive(false)
+            draft = draft.copy(screen = Screen.Main(tab))
         }
 
-    override fun openMore(page: MorePage) =
-        inTurn {
-            if (draft.screen is Screen.Main) setScreen(Screen.Main(Tab.MORE, page))
-        }
-
-    override fun back() =
-        inTurn {
-            val main = draft.screen as? Screen.Main ?: return@inTurn
-            val next =
-                when {
-                    main.more != null -> Screen.Main(Tab.MORE)
-                    main.tab != Tab.REMOTE -> Screen.Main(Tab.REMOTE)
-                    else -> return@inTurn
-                }
-            setScreen(next)
-        }
-
-    private fun setScreen(nextScreen: Screen) {
-        draft = draft.copy(screen = nextScreen)
-        apps.setPageActive((nextScreen as? Screen.Main)?.more == MorePage.APPS)
-    }
+    override fun back() = openTab(Tab.REMOTE)
 
     // ------------------------------------------------------------------ remote, cast, screenshot, apps, property
 
@@ -262,7 +243,11 @@ internal class AppControl(
 
     override fun setRemoteMode(mode: RemoteMode) = inTurn { remote.setMode(mode, draft.idc.selectionId) }
 
-    override fun keyDown(key: RemoteKey) = inTurn { remote.keyDown(key, draft.idc.selectionId) }
+    override fun keyDown(key: RemoteKey) =
+        inTurn {
+            if (key == RemoteKey.MAGIC && !draft.remote.magicAvailable) return@inTurn
+            remote.keyDown(key, draft.idc.selectionId)
+        }
 
     override fun keyUp(key: RemoteKey) = inTurn { remote.keyUp(key) }
 
@@ -284,15 +269,8 @@ internal class AppControl(
         modeEpoch: Long,
     ) = inTurn { remote.joystick(axes, release, draft.idc.selectionId, modeEpoch) }
 
-    override fun wheelMove(
-        dx: Int,
-        dy: Int,
-        modeEpoch: Long,
-    ) = inTurn { remote.wheelMove(dx, dy, draft.idc.selectionId, modeEpoch) }
-
-    override fun wheelClick(modeEpoch: Long) = inTurn { remote.wheelClick(draft.idc.selectionId, modeEpoch) }
-
-    override fun textCommand(text: String) = inTurn { asrText.send(text, draft.idc.selectionId) }
+    override fun textCommand(text: String): Boolean =
+        controlLoop.turn { !isClosed && asrText.send(text, draft.idc.selectionId) }
 
     override fun pickMedia(kind: MediaKind) = inTurn { castFeature.pickMedia(kind, draft.idc.selectionId) }
 
@@ -317,6 +295,11 @@ internal class AppControl(
 
     override fun displayScreenshot(imageId: Long) = inTurn { screenshot.displayScreenshot(imageId) }
 
+    override fun setAppsPageActive(active: Boolean) =
+        inTurn {
+            if (draft.screen is Screen.Main) apps.setPageActive(active)
+        }
+
     override fun apps(action: AppsAction) = inTurn { apps.action(action) }
 
     override fun openInstallDialog() = inTurn { apps.openInstallDialog() }
@@ -328,6 +311,8 @@ internal class AppControl(
     ) = inTurn { apps.submitInstall(packageName, url, selectionId) }
 
     override fun dismissInstallDialog() = inTurn { apps.dismissInstallDialog() }
+
+    override fun loadDeviceDetails(selectionId: Long) = inTurn { sysProp.loadDetails(selectionId) }
 
     override fun queryProperty(key: String) = inTurn { sysProp.query(key, draft.idc.selectionId) }
 
@@ -348,6 +333,7 @@ internal class AppControl(
         discovery.close()
         selection.close()
         remote.reset()
+        magicKey.close()
         asrText.reset()
         sysProp.reset()
         screenshot.close()
@@ -386,6 +372,7 @@ internal class AppControl(
     }
 
     private fun applyDisconnected(settled: DeviceSelection.State) {
+        apps.setPageActive(false)
         applySelection(settled, screenOverride = Screen.DevicePicker)
         draft =
             draft.copy(
@@ -440,6 +427,7 @@ internal class AppControl(
         val idcConnected = settled.phase == LanePhase.CONNECTED
 
         remote.onSelectionState(settled.selectionId)
+        magicKey.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected)
         asrText.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected)
         sysProp.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected)
         screenshot.onSelectionState(settled.selectionId, settled.idcSessionId, idcConnected, settled.rcsVersion)
@@ -448,7 +436,6 @@ internal class AppControl(
             selectionId = settled.selectionId,
             idcSessionId = settled.idcSessionId,
             connected = idcConnected,
-            pageActive = (nextScreen as? Screen.Main)?.more == MorePage.APPS,
         )
 
         if (settled.failure == LaneFailure.RETRIES_EXHAUSTED &&
@@ -477,25 +464,33 @@ internal class AppControl(
                         deviceModel = settled.deviceModel.ifBlank { target?.model.orEmpty() }.ifBlank { null },
                         mac = target?.mac?.ifBlank { null },
                         ibVersion = settled.ibVersionText,
+                        idcVersion = settled.rcsVersion,
                     ),
             )
     }
 
     private fun flushSnapshot() {
         val castView = castFeature.view
+        val remoteView = remote.view
         val next =
             draft.copy(
-                remote = remote.view,
+                remote =
+                    remoteView.copy(
+                        magicAvailable = magicKey.confirmed && remoteView.ibReady,
+                        textCommandAvailable = asrText.available,
+                    ),
                 cast = castView,
                 screenshot = screenshot.view,
                 apps = apps.view,
-                propertyView = PropertyView(result = sysProp.result, errorText = sysProp.errorText),
+                propertyView = sysProp.view,
                 history = history.record,
                 notices = noticeQueue.snapshot(),
                 settings =
                     draft.settings.copy(
                         mediaServerUrl = castView.mediaServerUrl,
                         serverInfo = castView.serverInfo,
+                        details = sysProp.details,
+                        loadingDetails = sysProp.loadingDetails,
                     ),
             )
         draft = next

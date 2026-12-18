@@ -2,7 +2,7 @@
 
 方向键能用，音量键却没反应时，先核对遥控通道的版本，再看电视控制通道能否接手。下文以[原版应用](README.md#反编译来源)为依据。另见 [IDC 帧格式](01-device-discovery.md#2-idc-协议基础与握手)和[文本指令](05-idc-modules.md#2-asr语音文本转发vconn)。
 
-> 原 App 另含体感（`PROTO_G_SENSOR=257` / `PROTO_GYRO_SENSOR=260`）与 IDC 远程输入法 Rinput（`10600`–`10900`），两者已移出 TVLink 产品范围（见[产品规格](../spec.md#5-非目标)），本页不再展开。
+> 原 App 的体感和 IDC 远程输入法 Rinput（`10600`–`10900`）均在 TVLink 的[非目标](../spec.md#5-非目标)之列。
 
 ## 1. 双通道与按键路由
 
@@ -82,14 +82,19 @@
 
 ## 4. 触控板、方向盘与摇杆
 
-- 原 App 的 `TouchpadView` 把手势翻译成方向键，滑动超 80dp 触发，`>=10000px/s` 时连发 2 次，单击发 ENTER。TVLink 发送鼠标相对位移并另提供方向键，见 [S8](../spec.md#s8-触控板手柄方向盘)。
-- **方向盘（`SteeringwheelView`）**：原 App 唯一真实鼠标模式——拖动发 `sendMouseMoveIf(-dx, -dy)`（方向取反，无归一化），单击发左键 down/up。
+TVLink 的[触控板](../spec.md#s8-触控板与手柄)使用鼠标相对位移。查原版应用的鼠标报文时，应从方向盘视图追踪。
+
+- **原版触控板（`TouchpadView`）** 把手势翻译成方向键，滑动超 80dp 触发，`>=10000px/s` 时连发 2 次，单击发 ENTER。
+- **原版方向盘（`SteeringwheelView`，5.3.1 复核）** 是横屏游戏控制器，左侧 A/X，右侧 B/Y。空白区单击发鼠标左键按下和松开，拖动发与手指同向的相对位移（`263`）。[Android GestureDetector](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/view/GestureDetector.java) 传给 `onScroll` 的距离是上次坐标减去当前坐标。原版将其截为整数再取负，例如手指向右移动 10px，回调为 `-10`，发出的 X 位移为 `+10`。
+  - 轮盘图像按加速度计 Y 轴读数旋转。另一路 `IbSensor.enable(null, false)` 启用横屏体感。传感器存在且通道可用时，通过 IB 发送加速度（`257`）和陀螺仪（`260`）三轴数据，每类发送间隔至少 50ms。电视端的游戏支持情况未经实机验证。
 - **摇杆（`JoystickView` / `RcStickView`）**：
   - UI 归一化范围 `[-100, +100]`，`RcStickView` 死区阈值 `10`（变化 `>=10` 或回中触发）。
   - 轴号：左摇杆 `axis 0(X)` / `1(Y)`，右摇杆 `axis 2(X)` / `5(Y)`。
   - 值映射：`|v| < 5` → `128`；否则 `((v / 100) + 1) * 255 / 2`（`[-100, 100] → [0, 255]`，中点 `128`）。
 
 ## 5. 关键反编译出处
+
+方向盘复核使用 `com.yunos.tvhelper` 5.3.1（`versionCode=2100500301`，APK SHA-256 为 `8b092745915a108404c3957f38facee1296d431674a0ca0697de2ee09d91c773`）。布局见 `res/layout/rc_steeringwheel{,_top,_bottom}.xml`，体感发送见 `com/yunos/tvhelper/inputboost/biz/sensor/IbSensor.java`。其余记录的来源见[反编译来源](README.md#反编译来源)。
 
 - `com/yunos/tvhelper/inputboost/biz/rc/IbRc.java`、`inputboost/api/IbPublic.java`、`inputboost/biz/IbBizBu.java`
 - `com/yunos/tvhelper/inputboost/biz/main/{IB,comm/IbConn,packet/IbPacket,protocol/IbType}.java`

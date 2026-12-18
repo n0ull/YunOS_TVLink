@@ -50,12 +50,26 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 - 单模块串行验证：`python -m scripts.verify <module> --offline --consumer acceptance:testAndroidHostTest`。依次执行 `ktlintFormat`、`:<module>:check` 与消费者任务，首次失败即停，完整日志写入 `build/verification/<module>/`；它不能替代最终全量 `check :androidApp:assembleDebug`。
 - 批量文本替换可用 `scripts.source_edit.replace_exact(path, before, after, expected_count=1)`（匹配数不符时拒绝写入，多文件非事务，修改后仍须检查 diff）。
 
+### 正式版签名与发布
+
+**本机签名**　将 [keystore.properties.example](keystore.properties.example) 复制为 `keystore.properties`，填好四项后执行 `./gradlew :androidApp:assembleRelease`。优先读取仓库根目录，其次读取用户主目录下的 `.android/tvlink-release/`。密钥库的相对路径以配置文件所在目录为准。配置含明文密码，建议放在仓库外，限制文件访问权限。
+
+APK 位于 `clients/android/build/outputs/apk/release/`。有配置时生成 `androidApp-release.apk`，无配置时生成 `androidApp-release-unsigned.apk`。正式版更新需要[相同的签名身份](https://developer.android.com/studio/publish/app-signing)。备份时保留密钥库、别名和密码。在新机器恢复后，用 `apksigner verify --print-certs` 核对 APK 的证书指纹。
+
+**GitHub 发布**
+
+1. 在 [Android 构建配置](clients/android/build.gradle.kts) 手动递增 `versionCode`，更新 `versionName`（例如 `1.0.0`）。将改动合入 `main`。
+2. 从 Actions → [Release](.github/workflows/release.yml) → Run workflow 选择 `main`，按需填写发布说明或勾选预发布。工作流复用 [CI](.github/workflows/build.yml) 的检查，按 APK 版本生成 `v<versionName>`。已有同名标签、草稿或正式发布时会停止，无需预先打标签。
+3. 在 Releases 打开草稿，核对版本、说明、APK 和 SHA-256 校验文件。确认后手动点击 Publish release。修改说明可直接编辑草稿。
+
+构建任务输出未签名 APK。独立的签名步骤使用仓库 Actions Secrets 中的 `TVLINK_KEYSTORE_BASE64`（PKCS12 文件的 Base64）和 `TVLINK_STORE_PASSWORD`（密钥库与私钥共用密码），别名为 `tvlink`。验签指纹不符时先排查密钥来源。
+
 ## 实现约束与陷阱
 
 ### 改界面
 
-- 按[导航与操作](docs/spec.md#1-导航与操作)保留三个主标签与「更多」子页，核对[返回规则](docs/spec.md#s16-关闭与返回)。
-- 青色种子色 `#0E7490`，跟随系统深浅色，遥控页恒深。使用系统字体，不做动态取色。
+- 按[导航与操作](docs/spec.md#1-导航与操作)保留「遥控」「投屏」「设置」三个主标签，核对[返回规则](docs/spec.md#s16-关闭与返回)。
+- 改界面先核对[界面设计](DESIGN.md)的交互语义、状态反馈和视觉基准。
 - 使用本地 Material Symbols Rounded 向量。旧版 [AppIcons](https://github.com/n0ull/YunOS_TVLink/blob/99e0984266999385dfc7adb228fbebbb94cc8a5d/clients/shared/src/jvmCommonMain/kotlin/app/tvlink/ui/icons/AppIcons.kt) 已随旧宿主移除，当前宿主没有该组件。
 - 不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`。
 
@@ -88,8 +102,9 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 |---|---|---|
 | [README.md](README.md) | 现行指南 | 支持范围、用户操作或构建入口变化时，对照 Android 宿主、Gradle 配置和 CI |
 | [docs/spec.md](docs/spec.md) | 现行产品规格 | 用户可观察行为、数据或权限变化时，对照对应场景、验收用例和平台实现 |
+| [DESIGN.md](DESIGN.md) | 现行界面设计 | 跨页面的交互或视觉规则变化时，核对产品规格和代表性界面。单页流程只维护在产品规格里 |
 | [docs/architecture.md](docs/architecture.md) | 现行架构 | 模块依赖、装配、状态归属或不变式变化时，对照模块配置、实现和架构检查 |
-| [AGENTS.md](AGENTS.md) | 现行工程约定 | 工具、检查、UI 约束或协作流程变化时，对照脚本、钩子和[工作流](.github/workflows/build.yml) |
+| [AGENTS.md](AGENTS.md) | 现行工程约定 | 工具、检查、UI 约束或协作流程变化时，对照脚本、钩子、[CI](.github/workflows/build.yml) 和[发布工作流](.github/workflows/release.yml) |
 | [docs/re](docs/re/README.md) | 协议参考 | 获得新的报文或反编译证据时，更新对应主题并标明来源与适用范围 |
 | [docs/adr](docs/adr/) | 决策记录 | 已接受的 ADR 保留原文。变更决策时追加 ADR，注明取代哪一条，并同步现行文档 |
 | [docs/history](docs/history/device-validation-2026-07.md) | 历史证据 | 有新真机证据时按日期、设备和固件记录，纠正旧判断时保留原始观察 |

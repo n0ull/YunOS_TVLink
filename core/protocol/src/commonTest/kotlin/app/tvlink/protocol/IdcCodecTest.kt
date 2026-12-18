@@ -34,6 +34,22 @@ class IdcCodecTest {
     }
 
     @Test
+    fun packageInfoUsesTheDirectCommandFieldsFromTheTv() {
+        val name = "com.yunos.tv.mpanel"
+        val header = lpStringBody("""{"cmdReqID":7}""")
+        assertContentEquals(
+            header + lpStringBody("""{"pkg":"$name"}"""),
+            IdcCodec.encodePackageInfoRequestBody(name, 7),
+        )
+        val absent = header + lpStringBody("""{"existed":false,"pkg":"$name","vercode":0}""")
+        assertEquals(PackageInfoResponse(7, name, false), IdcCodec.decodePackageInfoResponseBody(absent))
+        val present = header + lpStringBody("""{"existed":true,"pkg":"$name","vercode":1}""")
+        assertEquals(PackageInfoResponse(7, name, true), IdcCodec.decodePackageInfoResponseBody(present))
+        val rpm = header + lpStringBody("""{"appIsExist":true,"pkg":"$name"}""")
+        assertEquals(false, IdcCodec.decodePackageInfoResponseBody(rpm).existed)
+    }
+
+    @Test
     fun sysPropUsesByteLengthsForMultibyteKeys() {
         val encoded = IdcCodec.encodeSysPropRequestBody("电视", 7)
         val header = """{"cmdReqID":7}""".encodeToByteArray()

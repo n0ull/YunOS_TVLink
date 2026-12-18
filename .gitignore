@@ -24,6 +24,12 @@ __pycache__/
 
 # Local config
 local.properties
+*.jks
+*.p12
+*.keystore
+*.dpapi
+keystore.properties
+key.properties
 
 # Reverse-engineering reference artifacts (decompiled original APK)
 jadx_out/

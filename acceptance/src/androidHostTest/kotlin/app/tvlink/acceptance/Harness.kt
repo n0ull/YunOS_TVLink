@@ -5,7 +5,6 @@ package app.tvlink.acceptance
 import app.tvlink.app.Channel
 import app.tvlink.app.ChannelPhase
 import app.tvlink.app.ConnectionPorts
-import app.tvlink.app.FileCastCache
 import app.tvlink.app.HistoryStorage
 import app.tvlink.app.MediaInput as ProductMediaInput
 import app.tvlink.app.MediaKind
@@ -166,6 +165,13 @@ class FakeHost(
     @Volatile
     private var currentModuleIds: Map<String, Int> = emptyMap()
 
+    data class PackageQuery(
+        val name: String,
+        val header: String,
+    )
+
+    val packageQueries = java.util.concurrent.CopyOnWriteArrayList<PackageQuery>()
+
     private val idcServerThread =
         Thread({ serveIdc() }, "acceptance-tv-$ip").apply {
             isDaemon = true
@@ -229,14 +235,7 @@ class FakeHost(
         val moduleIds =
             modules.toList().mapIndexed { index, moduleName -> moduleName to index + 1 }.toMap()
         currentModuleIds = moduleIds
-        for ((moduleName, moduleId) in moduleIds) {
-            val json =
-                """{"m_name":${jsonString(moduleName)},"m_ver":1,"m_extprop":"","m_id":$moduleId,"isOnline":true}"""
-            writeIdcFrame(
-                output,
-                wireFrame(ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
-            )
-        }
+        for (moduleName in moduleIds.keys) announceModule(moduleName, online = true)
         while (true) {
             val frame = reader.readFrame()?.takeIf { it.key == ACCEPTANCE_CONN_KEY } ?: break
             if (frame.packetId == ID_HEARTBEAT) {
@@ -254,12 +253,40 @@ class FakeHost(
     ) {
         when (frame.packetId) {
             ID_OPCMD_KEY -> recordIdcKeyFrame(frame)
+            ID_CMD_PACKAGE_INFO_REQ -> recordPackageQuery(frame)
             ID_VCONN_DATA -> recordVConnDataFrame(frame, moduleIds, output)
             ID_CMD_SYSPROP_REQ -> recordSysPropRequestFrame(frame, output)
             ID_CMD_SCREENSHOT_REQ -> recordScreenshotRequestFrame(frame, output)
             ID_CMD_LAUNCH_STH -> recordLaunchSthFrame(frame)
             else -> Unit
         }
+    }
+
+    private fun recordPackageQuery(frame: WireFrame) {
+        val (header, params) = readLpStrings(frame.body)
+        val name = Regex(""""pkg":"([^"]+)"""").find(params)?.groupValues?.get(1) ?: return
+        packageQueries.add(PackageQuery(name, header))
+    }
+
+    fun sendPackageReply(
+        query: PackageQuery,
+        existed: Boolean,
+        name: String = query.name,
+    ) {
+        val body = lpStringBody(query.header) + lpStringBody("""{"pkg":${jsonString(name)},"existed":$existed}""")
+        writeIdcFrame(checkNotNull(currentIdcOutput), wireFrame(ID_CMD_PACKAGE_INFO_RESP, ACCEPTANCE_CONN_KEY, body))
+    }
+
+    fun announceModule(
+        name: String,
+        online: Boolean,
+    ) {
+        val id = currentModuleIds.getValue(name)
+        val json = """{"m_name":${jsonString(name)},"m_ver":1,"m_extprop":"","m_id":$id,"isOnline":$online}"""
+        writeIdcFrame(
+            checkNotNull(currentIdcOutput),
+            wireFrame(ID_MODULE_AVAILABILITY, ACCEPTANCE_CONN_KEY, lpStringBody(json)),
+        )
     }
 
     private fun recordIdcKeyFrame(frame: WireFrame) {
@@ -1003,7 +1030,7 @@ class TestEnvironment(
     private val root = Files.createTempDirectory("tvlink-acceptance")
 
     override val filesDir: Path = Files.createDirectories(root.resolve("files"))
-    override val cacheDir: Path = Files.createDirectories(root.resolve("cache"))
+
     override val picturesDir: Path = Files.createDirectories(root.resolve("pictures"))
     override val clock = VirtualClock(scope)
     override val dispatcher = StandardTestDispatcher(scope.testScheduler)
@@ -1088,7 +1115,7 @@ fun TestEnvironment.platformServices(historyStorageOverride: HistoryStorage? = n
                     return next.toProductMediaSource()
                 }
             }
-        override val castCache = FileCastCache(environment.cacheDir.resolve("cast").toFile())
+
         override val castWriteTimeoutMillis: Long
             get() = environment.castWriteTimeoutMillis
     }
@@ -1100,33 +1127,25 @@ private fun MediaSource.toProductMediaSource(): ProductMediaSource {
     return object : ProductMediaSource {
         override val displayName: String = picked.displayName
         override val mimeType: String? = picked.mimeType
-        override val totalBytes: Long = picked.bytes.size.toLong()
 
         override fun open(): ProductMediaInput =
             object : ProductMediaInput {
-                private var position = 0
+                override val size = picked.bytes.size.toLong()
 
-                @Synchronized
-                override fun read(
+                override fun readAt(
+                    position: Long,
                     buffer: ByteArray,
                     offset: Int,
                     length: Int,
                 ): Int {
-                    require(offset >= 0 && length >= 0 && offset + length <= buffer.size) { "invalid read window" }
-                    if (length == 0) return 0
-                    if (position >= picked.bytes.size) return -1
-                    val count = minOf(length, picked.bytes.size - position)
-                    picked.bytes.copyInto(
-                        buffer,
-                        destinationOffset = offset,
-                        startIndex = position,
-                        endIndex = position + count,
-                    )
-                    position += count
+                    if (position !in 0 until size) return -1
+                    val start = position.toInt()
+                    val count = minOf(length, picked.bytes.size - start)
+                    picked.bytes.copyInto(buffer, offset, start, start + count)
                     return count
                 }
 
-                override fun close() = Unit
+                override fun close() = picked.closed.set(true)
             }
     }
 }
@@ -1292,6 +1311,8 @@ private const val ID_HEARTBEAT = 10200
 private const val ID_OPCMD_KEY = 10500
 private const val ID_MODULE_AVAILABILITY = 20000
 private const val ID_VCONN_DATA = 20100
+private const val ID_CMD_PACKAGE_INFO_REQ = 20500
+private const val ID_CMD_PACKAGE_INFO_RESP = 20600
 private const val ID_CMD_SYSPROP_REQ = 21100
 private const val ID_CMD_SYSPROP_RESP = 21200
 private const val ID_CMD_SCREENSHOT_REQ = 20900

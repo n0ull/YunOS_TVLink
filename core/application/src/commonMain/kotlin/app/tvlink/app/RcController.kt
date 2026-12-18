@@ -58,7 +58,7 @@ private fun RemoteMode.ibModeValue(): Int =
 
 /**
  * Owns S7/S8 remote keys, long-press repeat, power confirmation, mode switching, and
- * continuous touchpad/joystick/wheel input inside AppControl's serial turn.
+ * continuous touchpad and joystick input inside AppControl's serial turn.
  */
 @Suppress("LongParameterList", "LargeClass")
 internal class RcController(
@@ -79,8 +79,6 @@ internal class RcController(
     ) {
         var ibDownSent = false
         var upRequested = false
-        var upSent = false
-        var cancelled = false
     }
 
     private class Transition(
@@ -90,7 +88,7 @@ internal class RcController(
         val deadlineMillis: Long,
     )
 
-    private var heldKey: HeldKey? = null
+    private val heldKeys = linkedMapOf<RemoteKey, HeldKey>()
     private var repeatJob: Job? = null
     private var stream: InputSession? = null
     private var transition: Transition? = null
@@ -130,7 +128,10 @@ internal class RcController(
             onStateChanged()
             return
         }
-        cancelHeldKey()
+        if (transition != null) return
+        val gamepad = publishedMode == RemoteMode.JOYSTICK
+        if (gamepad && !canPressGamepadKey(key)) return
+        if (!gamepad) cancelHeldKeys()
         val spec = KeySpec.of(key)
         if (key == RemoteKey.MUTE) {
             sendClick(selectionId, spec)
@@ -142,35 +143,56 @@ internal class RcController(
             notify(UNAVAILABLE_TEXT)
             return
         }
+        val repeat = !gamepad && key in REPEATABLE_KEYS
         if (useIb) {
             val held = HeldKey(key, selectionId, context.ibSessionId)
-            heldKey = held
-            admitIbKeyDown(held, spec, startRepeat = key in REPEATABLE_KEYS)
+            admitIbKeyDown(held, spec, startRepeat = repeat)
         } else {
             admitIdcClick(selectionId, spec)
-            if (key in REPEATABLE_KEYS) {
+            if (repeat) {
                 val held = HeldKey(key, selectionId, 0L)
-                heldKey = held
+                heldKeys[key] = held
                 startRepeatJob(held, spec, useIb = false)
             }
         }
     }
 
+    private fun canPressGamepadKey(key: RemoteKey): Boolean {
+        if (!ibReady || !gamepadConfigured()) return false
+        val previous = heldKeys[key] ?: return true
+        return previous.upRequested
+    }
+
     fun keyUp(key: RemoteKey) {
         control.requireTurn()
-        val held = heldKey ?: return
-        if (held.key != key) return
+        if (transition != null) return
+        val held = heldKeys[key] ?: return
         repeatJob?.cancel()
         repeatJob = null
         held.upRequested = true
-        if (held.ibSessionId != 0L) {
-            if (held.ibDownSent && !held.upSent) {
-                held.upSent = true
-                heldKey = null
-                sendIbBatch(held.selectionId, held.ibSessionId, listOf(IbCodec.keyUpCommand(KeySpec.of(key).ibCode)))
-            }
+        if (held.ibSessionId == 0L) {
+            heldKeys.remove(key)
         } else {
-            heldKey = null
+            flushKeyUps()
+        }
+    }
+
+    private fun flushKeyUps() {
+        if (transition != null || heldKeys.isEmpty()) return
+        val released = heldKeys.values.filter { it.upRequested && it.ibDownSent }
+        if (released.isEmpty()) return
+        val commands = released.map { IbCodec.keyUpCommand(KeySpec.of(it.key).ibCode) }
+        released.forEach { heldKeys.remove(it.key) }
+        if (!sendIbBatch(currentSelectionId, currentIbSessionId, commands)) {
+            released.forEach { heldKeys[it.key] = it }
+        }
+    }
+
+    private fun endKeyPresses() {
+        if (publishedMode == RemoteMode.JOYSTICK && ibReady) {
+            heldKeys.values.forEach { it.upRequested = true }
+        } else {
+            cancelHeldKeys()
         }
     }
 
@@ -212,10 +234,11 @@ internal class RcController(
 
     fun pauseInputs() {
         control.requireTurn()
-        val hadHeld = heldKey != null
+        val hadHeld = heldKeys.isNotEmpty()
         val activeStream = stream
         if (!hadHeld && activeStream == null && !sessionHasNonNeutralAxes) return
-        cancelHeldKey()
+        endKeyPresses()
+        flushKeyUps()
         val hadNonNeutral = activeStream?.hasNonNeutralAxes == true || sessionHasNonNeutralAxes
         abortStream()
         bumpModeEpoch()
@@ -231,7 +254,7 @@ internal class RcController(
 
     fun reset() {
         control.requireTurn()
-        cancelHeldKey()
+        cancelHeldKeys()
         abortStream()
         bumpModeEpoch()
         sessionHasNonNeutralAxes = false
@@ -259,7 +282,7 @@ internal class RcController(
         currentIbSessionId = ctx.ibSessionId
         ibReady = ctx.ibReady
         if (selectionChanged || sessionChanged) {
-            cancelHeldKey()
+            cancelHeldKeys()
             abortStream()
             transition = null
             sessionHasNonNeutralAxes = false
@@ -289,16 +312,17 @@ internal class RcController(
     ) {
         control.requireTurn()
         val ctx = laneContext(selectionId)
-        if ((mode == RemoteMode.JOYSTICK || mode == RemoteMode.WHEEL) && !ctx.ibReady) {
-            notify(IB_REQUIRED_TEXTS[mode] ?: UNAVAILABLE_TEXT)
+        if (mode == RemoteMode.JOYSTICK && !ctx.ibReady) {
+            notify("请先重连遥控通道")
             return
         }
         if (mode == desiredMode && mode == publishedMode && transition == null) return
-        cancelHeldKey()
+        endKeyPresses()
         desiredMode = mode
         bumpModeEpoch()
         val needsDrainOrWireChange =
-            stream != null ||
+            heldKeys.isNotEmpty() ||
+                stream != null ||
                 sessionHasNonNeutralAxes ||
                 (ctx.ibReady && configuredWireMode != mode.ibModeValue())
         if (!needsDrainOrWireChange || !ctx.ibReady) {
@@ -333,7 +357,9 @@ internal class RcController(
             transition = null
             return
         }
-        val commands = mutableListOf<IbCommand>()
+        // The last DOWN receipt resumes the transition. Release only keys the TV actually received.
+        if (heldKeys.values.any { !it.ibDownSent }) return
+        val commands = heldKeys.keys.mapTo(mutableListOf()) { IbCodec.keyUpCommand(KeySpec.of(it).ibCode) }
         val sendingNeutral = sessionHasNonNeutralAxes
         if (sendingNeutral) {
             commands += IbCodec.joystickCommand(0f, 0f, 0f, 0f)
@@ -370,6 +396,7 @@ internal class RcController(
 
     private fun finishTransitionFailure(notice: String) {
         transition = null
+        flushKeyUps()
         notify(notice)
         onStateChanged()
     }
@@ -385,6 +412,7 @@ internal class RcController(
         transition = null
         when {
             outcome is IbWriteResult.Written -> {
+                heldKeys.clear()
                 if (sendingNeutral) sessionHasNonNeutralAxes = false
                 if (sendingChangeType) {
                     configuredIbSessionId = active.sessionId
@@ -397,10 +425,15 @@ internal class RcController(
                 notify(BUSY_TEXT)
             }
 
+            outcome is IbWriteResult.Failed -> {
+                notify(UNCONFIRMED_TEXT)
+            }
+
             else -> {
                 notify(UNAVAILABLE_TEXT)
             }
         }
+        flushKeyUps()
         onStateChanged()
     }
 
@@ -423,26 +456,6 @@ internal class RcController(
     ) {
         control.requireTurn()
         val session = continuousSession(RemoteMode.TOUCHPAD, selectionId, modeEpoch) ?: return
-        handleAdmission(session.click())
-    }
-
-    fun wheelMove(
-        dx: Int,
-        dy: Int,
-        selectionId: Long,
-        modeEpoch: Long,
-    ) {
-        control.requireTurn()
-        val session = continuousSession(RemoteMode.WHEEL, selectionId, modeEpoch) ?: return
-        handleAdmission(session.submit(ContinuousSample.Pointer(-dx, -dy)))
-    }
-
-    fun wheelClick(
-        selectionId: Long,
-        modeEpoch: Long,
-    ) {
-        control.requireTurn()
-        val session = continuousSession(RemoteMode.WHEEL, selectionId, modeEpoch) ?: return
         handleAdmission(session.click())
     }
 
@@ -469,11 +482,7 @@ internal class RcController(
             notify(UNAVAILABLE_TEXT)
             return null
         }
-        if (expectedMode == RemoteMode.JOYSTICK &&
-            (configuredIbSessionId != ctx.ibSessionId || configuredWireMode != IbConst.CHANGETYPE_JOYSTICK)
-        ) {
-            return null
-        }
+        if (expectedMode == RemoteMode.JOYSTICK && !gamepadConfigured()) return null
         val existing = stream
         if (existing != null && existing.isActive) return existing
         val created =
@@ -504,9 +513,11 @@ internal class RcController(
                 continueTransition(activeTransition)
             } else {
                 transition = null
+                flushKeyUps()
                 when (settlement.failure) {
                     InputFailureReason.BUSY -> notify(BUSY_TEXT)
-                    InputFailureReason.UNAVAILABLE, InputFailureReason.UNCONFIRMED -> notify(UNAVAILABLE_TEXT)
+                    InputFailureReason.UNAVAILABLE -> notify(UNAVAILABLE_TEXT)
+                    InputFailureReason.UNCONFIRMED -> notify(UNCONFIRMED_TEXT)
                     null -> Unit
                 }
                 onStateChanged()
@@ -534,35 +545,34 @@ internal class RcController(
         return ver >= IB_VERSION_GATE
     }
 
+    private fun gamepadConfigured(): Boolean =
+        configuredIbSessionId == currentIbSessionId && configuredWireMode == IbConst.CHANGETYPE_JOYSTICK
+
     private fun admitIbKeyDown(
         held: HeldKey,
         spec: KeySpec,
         startRepeat: Boolean,
     ) {
-        when (
-            val admission =
-                writeIbBatch(
-                    held.selectionId,
-                    held.ibSessionId,
-                    listOf(IbCodec.keyDownCommand(spec.ibCode)),
-                )
-        ) {
+        val commands = mutableListOf<IbCommand>()
+        // A rapid second tap can beat the first DOWN's receipt. Keep UP before the new DOWN in the same FIFO.
+        if (heldKeys[held.key]?.upRequested == true) commands += IbCodec.keyUpCommand(spec.ibCode)
+        commands += IbCodec.keyDownCommand(spec.ibCode)
+        when (val admission = writeIbBatch(held.selectionId, held.ibSessionId, commands)) {
             IbWriteAdmission.Busy -> {
-                if (heldKey === held) heldKey = null
                 notify(BUSY_TEXT)
             }
 
             IbWriteAdmission.Unavailable -> {
-                if (heldKey === held) heldKey = null
                 notify(UNAVAILABLE_TEXT)
             }
 
             is IbWriteAdmission.Accepted -> {
+                heldKeys[held.key] = held
                 vibrateKeyPress()
                 if (startRepeat) startRepeatJob(held, spec, useIb = true)
                 scope.launch {
                     val outcome = awaitIbOutcome(admission.handle, WRITE_TIMEOUT_MS)
-                    control.turn { settleIbKeyDown(held, spec, outcome) }
+                    control.turn { settleIbKeyDown(held, outcome) }
                 }
             }
         }
@@ -570,24 +580,20 @@ internal class RcController(
 
     private fun settleIbKeyDown(
         held: HeldKey,
-        spec: KeySpec,
         outcome: IbWriteResult,
     ) {
-        if (held.cancelled) return
+        if (heldKeys[held.key] !== held) return
         if (outcome is IbWriteResult.Written) {
             held.ibDownSent = true
-            if (held.upRequested && !held.upSent) {
-                held.upSent = true
-                if (heldKey === held) heldKey = null
-                sendIbBatch(
-                    held.selectionId,
-                    held.ibSessionId,
-                    listOf(IbCodec.keyUpCommand(spec.ibCode)),
-                )
-            }
         } else {
-            if (heldKey === held) cancelHeldKey()
+            heldKeys.remove(held.key)
             if (outcome.isQueueFull()) notify(BUSY_TEXT)
+        }
+        val active = transition
+        if (active == null) {
+            flushKeyUps()
+        } else if (stream == null) {
+            continueTransition(active)
         }
     }
 
@@ -606,7 +612,7 @@ internal class RcController(
                 while (isActive) {
                     val keepGoing =
                         control.turn {
-                            if (heldKey !== held || held.cancelled || held.upRequested) {
+                            if (heldKeys[held.key] !== held || held.upRequested) {
                                 false
                             } else {
                                 if (useIb) {
@@ -633,7 +639,7 @@ internal class RcController(
         ibSessionId: Long,
         commands: List<IbCommand>,
         vibrateOnAccept: Boolean = false,
-    ) {
+    ): Boolean {
         when (val admission = writeIbBatch(selectionId, ibSessionId, commands)) {
             IbWriteAdmission.Busy -> {
                 notify(BUSY_TEXT)
@@ -647,14 +653,15 @@ internal class RcController(
                 if (vibrateOnAccept) vibrateKeyPress()
                 scope.launch {
                     val outcome = awaitIbOutcome(admission.handle, WRITE_TIMEOUT_MS)
-                    if (outcome is IbWriteResult.NotWritten &&
-                        outcome.noWrite == IbWriteResult.NoWrite.QUEUE_FULL
-                    ) {
-                        control.turn { notify(BUSY_TEXT) }
+                    control.turn {
+                        if (outcome.isQueueFull()) notify(BUSY_TEXT)
+                        if (ibSessionId == currentIbSessionId) flushKeyUps()
                     }
                 }
+                return true
             }
         }
+        return false
     }
 
     private fun admitIdcClick(
@@ -706,9 +713,8 @@ internal class RcController(
             handle.release()
         }
 
-    private fun cancelHeldKey() {
-        heldKey?.cancelled = true
-        heldKey = null
+    private fun cancelHeldKeys() {
+        heldKeys.clear()
         repeatJob?.cancel()
         repeatJob = null
     }
@@ -730,7 +736,8 @@ internal class RcController(
         const val REPEAT_INTERVAL_MS = 100L
         const val WRITE_TIMEOUT_MS = 3_000L
         const val TRANSITION_TIMEOUT_MS = 3_000L
-        const val UNAVAILABLE_TEXT = "未连接电视，按键未发送"
+        const val UNAVAILABLE_TEXT = "当前连接不可用"
+        const val UNCONFIRMED_TEXT = "操作结果未确认"
         const val BUSY_TEXT = "输入正忙，请稍后重试"
 
         val REPEATABLE_KEYS =
@@ -741,12 +748,6 @@ internal class RcController(
                 RemoteKey.RIGHT,
                 RemoteKey.VOLUME_DOWN,
                 RemoteKey.VOLUME_UP,
-            )
-
-        val IB_REQUIRED_TEXTS =
-            mapOf(
-                RemoteMode.JOYSTICK to "手柄需要 IB 通道",
-                RemoteMode.WHEEL to "方向盘需要 IB 通道",
             )
     }
 }

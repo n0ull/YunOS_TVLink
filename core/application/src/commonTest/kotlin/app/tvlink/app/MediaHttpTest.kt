@@ -45,23 +45,19 @@ class MediaHttpTest {
     }
 
     @Test
-    fun shutdownWaitsForBothOpeningAndClosingReadersBeforeDeletion() {
-        var deletes = 0
-        val leases = MediaReadLeases<String> { deletes++ }
-        assertTrue(leases.reserve())
+    fun shutdownWaitsForAllReadersBeforeClosingTheFile() {
+        var closes = 0
+        val leases = MediaReadLeases<String> { closes++ }
         assertTrue(leases.admit("first"))
-        assertTrue(leases.reserve())
-
-        assertEquals(listOf("first"), leases.seal())
-        assertFalse(leases.reserve())
-        assertFalse(leases.admit("second"))
+        assertTrue(leases.admit("second"))
+        assertEquals(setOf("first", "second"), leases.seal().toSet())
+        assertFalse(leases.admit("third"))
         assertNull(leases.takeDrainedCallback())
-        leases.detach("first")
-        assertNull(leases.finish())
-        assertEquals(0, deletes)
-        val drained = assertNotNull(leases.finish())
+        assertNull(leases.finish("first"))
+        assertEquals(0, closes)
+        val drained = assertNotNull(leases.finish("second"))
         drained()
-        assertEquals(1, deletes)
+        assertEquals(1, closes)
         assertTrue(leases.seal().isEmpty())
         assertNull(leases.takeDrainedCallback())
     }

@@ -138,7 +138,7 @@ val checkTargetArchitecture = tasks.register("checkTargetArchitecture") {
         val forbiddenImport = Regex("^\\s*import\\s+(${oldPackagePrefixes.joinToString("|")})(\\.|\\s|$)")
         for (source in sources.sortedBy { it.path }) {
             val path = source.relativeTo(rootDir).invariantSeparatorsPath
-            val isHostSource = path.startsWith("clients/android/src/main/java/app/tvlink/host/")
+            val isHostSource = path.startsWith("clients/android/src/main/")
             val isAppSource = path.startsWith("core/application/src/")
             for (line in source.readLines()) {
                 if (forbiddenImport.containsMatchIn(line)) {

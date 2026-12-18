@@ -4,6 +4,7 @@
 package app.tvlink.acceptance
 
 import app.tvlink.app.Channel
+import app.tvlink.app.ChannelPhase
 import app.tvlink.app.GamepadAxes
 import app.tvlink.app.RemoteKey
 import app.tvlink.app.RemoteMode
@@ -14,12 +15,83 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 
 /**
- * S7 遥控按键与长按 / S8 触控板、手柄、方向盘 / S9 文本指令。
+ * S7 遥控按键与长按 / S8 触控板与手柄 / S9 文本指令。
  */
 class RemoteAcceptanceTest {
     private val asrModule = "com.yunos.tv.asr:etao"
 
     // ------------------------------------------------------------------ S7
+
+    @Test
+    fun `S7 magic requires two matching packages and a live IB session`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule } as FakeHost
+                awaitConditionWithoutAdvancingTime {
+                    host.packageQueries.size >= 2 &&
+                        app.state.value.remote.textCommandAvailable
+                }
+                val panel = host.packageQueries.single { it.name == "com.yunos.tv.mpanel" }
+                val voice = host.packageQueries.single { it.name == "com.yunos.tv.alitvasr" }
+                host.sendPackageReply(voice, true)
+                host.sendPackageReply(voice, true, name = panel.name)
+                // The module event follows both replies on the same socket.
+                host.announceModule(asrModule, false)
+                awaitConditionWithoutAdvancingTime { !app.state.value.remote.textCommandAvailable }
+                assertFalse(app.state.value.remote.magicAvailable)
+                host.sendPackageReply(panel, true)
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.magicAvailable }
+                app.keyDown(RemoteKey.MAGIC)
+                app.keyUp(RemoteKey.MAGIC)
+                awaitConditionWithoutAdvancingTime { host.received.filterIsInstance<TvMessage.Key>().size == 2 }
+                assertEquals(
+                    listOf(TvMessage.Key(Channel.IB, 193, true), TvMessage.Key(Channel.IB, 193, false)),
+                    host.received.filterIsInstance<TvMessage.Key>(),
+                )
+                host.dropConnection(Channel.IB)
+                awaitConditionWithoutAdvancingTime { app.state.value.ib.phase == ChannelPhase.RETRYING }
+                assertFalse(app.state.value.remote.magicAvailable)
+                app.retry(Channel.IB, app.state.value.ib.selectionId)
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.magicAvailable }
+                assertEquals(2, host.packageQueries.size)
+            }
+        }
+
+    @Test
+    fun `S7 IDC reconnect forgets both packages and S9 follows ASR independently`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env) { modules += asrModule } as FakeHost
+                awaitConditionWithoutAdvancingTime { host.packageQueries.size == 2 }
+                host.packageQueries.forEach { host.sendPackageReply(it, true) }
+                awaitConditionWithoutAdvancingTime {
+                    app.state.value.remote.magicAvailable &&
+                        app.state.value.remote.textCommandAvailable
+                }
+                host.dropConnection(Channel.IDC)
+                awaitConditionWithoutAdvancingTime { app.state.value.idc.phase == ChannelPhase.RETRYING }
+                assertFalse(app.state.value.remote.magicAvailable)
+                assertFalse(app.state.value.remote.textCommandAvailable)
+                app.retry(Channel.IDC, app.state.value.idc.selectionId)
+                awaitConditionWithoutAdvancingTime {
+                    host.packageQueries.size == 4 &&
+                        app.state.value.remote.textCommandAvailable
+                }
+                assertFalse(app.state.value.remote.magicAvailable)
+                for (query in host.packageQueries.takeLast(2)) {
+                    host.sendPackageReply(query, existed = query.name == "com.yunos.tv.alitvasr")
+                }
+                host.announceModule(asrModule, false)
+                awaitConditionWithoutAdvancingTime { !app.state.value.remote.textCommandAvailable }
+                host.announceModule(asrModule, true)
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.textCommandAvailable }
+                assertFalse(app.state.value.remote.magicAvailable)
+                assertTrue(
+                    app.state.value.notices
+                        .isEmpty(),
+                )
+            }
+        }
 
     /** S7 按键：IB 可用时短按发送 down+up。 */
     @Test
@@ -224,24 +296,52 @@ class RemoteAcceptanceTest {
             }
         }
 
-    /** S8 手柄/方向盘：需要 IB；否则拒绝并保留原模式。 */
+    /** S8 手柄需要 IB，否则拒绝并保留原模式。 */
     @Test
-    fun `S8 joystick and wheel require IB`() =
+    fun `S8 joystick requires IB and preserves the previous mode when unavailable`() =
         runTest {
             withAcceptanceApp { env, app ->
                 connect(app, env, ib = false)
 
-                app.setRemoteMode(RemoteMode.JOYSTICK)
-                advance(10)
-                assertEquals(RemoteMode.KEYPAD, app.state.value.remote.mode)
-                assertTrue(
-                    app.state.value.notices
-                        .isNotEmpty(),
-                )
+                val message = "请先重连遥控通道"
+                for (mode in listOf(RemoteMode.KEYPAD, RemoteMode.TOUCHPAD)) {
+                    app.setRemoteMode(mode)
+                    awaitCondition { app.state.value.remote.mode == mode }
+                    app.setRemoteMode(RemoteMode.JOYSTICK)
+                    awaitCondition {
+                        val notices = app.state.value.notices
+                        notices.any { it.text == message }
+                    }
+                    val snapshot = app.state.value
+                    assertEquals(mode, snapshot.remote.mode)
+                    app.acknowledgeNotice(snapshot.notices.first { it.text == message }.id)
+                }
+            }
+        }
 
-                app.setRemoteMode(RemoteMode.WHEEL)
-                advance(10)
-                assertEquals(RemoteMode.KEYPAD, app.state.value.remote.mode)
+    @Test
+    fun `S8 gamepad releases action and direction independently`() =
+        runTest {
+            withAcceptanceApp { env, app ->
+                val host = connect(app, env)
+                app.setRemoteMode(RemoteMode.JOYSTICK)
+                awaitCondition { app.state.value.remote.mode == RemoteMode.JOYSTICK }
+
+                app.keyDown(RemoteKey.RIGHT)
+                app.keyDown(RemoteKey.A)
+                app.keyUp(RemoteKey.A)
+                awaitConditionWithoutAdvancingTime { host.received.filterIsInstance<TvMessage.Key>().size >= 3 }
+                app.keyUp(RemoteKey.RIGHT)
+                awaitConditionWithoutAdvancingTime { host.received.filterIsInstance<TvMessage.Key>().size >= 4 }
+                assertEquals(
+                    listOf(
+                        TvMessage.Key(Channel.IB, 106, true),
+                        TvMessage.Key(Channel.IB, 306, true),
+                        TvMessage.Key(Channel.IB, 306, false),
+                        TvMessage.Key(Channel.IB, 106, false),
+                    ),
+                    host.received.filterIsInstance<TvMessage.Key>(),
+                )
             }
         }
 
@@ -423,7 +523,8 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false) { modules += asrModule }
 
-                app.textCommand("打开优酷")
+                awaitConditionWithoutAdvancingTime { app.state.value.remote.textCommandAvailable }
+                assertTrue(app.textCommand("打开优酷"))
                 // The first frame lands on real socket threads; wait deterministically for
                 // its recording itself, without consuming any virtual time, so the 149ms+1ms
                 // gap assertions below measure the ASR session gaps exactly.
@@ -486,7 +587,8 @@ class RemoteAcceptanceTest {
             withAcceptanceApp { env, app ->
                 val host = connect(app, env, ib = false)
 
-                app.textCommand("打开优酷")
+                assertFalse(app.state.value.remote.textCommandAvailable)
+                assertFalse(app.textCommand("打开优酷"))
 
                 assertTrue(
                     app.state.value.notices

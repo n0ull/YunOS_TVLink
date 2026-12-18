@@ -115,12 +115,15 @@ class MediaSource(
     val displayName: String,
     val mimeType: String?,
     val bytes: ByteArray,
-)
+) {
+    val closed =
+        java.util.concurrent.atomic
+            .AtomicBoolean()
+}
 
 /** Everything the acceptance harness needs; implemented by the test environment in Harness.kt. */
 interface AcceptanceEnvironment : AutoCloseable {
     val filesDir: Path
-    val cacheDir: Path
     val picturesDir: Path
     val clock: Clock
     val dispatcher: CoroutineDispatcher

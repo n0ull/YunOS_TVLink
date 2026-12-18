@@ -343,8 +343,9 @@ class Slice1HandshakeTest {
                         )
                     client.getOutputStream().write(frame)
                     client.getOutputStream().flush()
-                    // Hold the session open until the client goes away.
-                    reader.readFrame()
+                    while (reader.readFrame() != null) {
+                        // A TV may ignore package queries and still keep its IDC session open.
+                    }
                 }
             } catch (_: Exception) {
                 // Client disconnect mid-test is an expected way for this loop to end.
