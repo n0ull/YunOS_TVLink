@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="32">
+        <path
+            android:fillColor="@android:color/transparent"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="4.0"
+            android:pathData="M46.26,34.82 A14.6,14.6 0 0,1 61.74,34.82" />
+        <path
+            android:fillColor="@android:color/transparent"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="3.1"
+            android:pathData="M41.70,28.96 A22.0,22.0 0 0,1 66.30,28.96" />
+        <!-- Outer body CW + button cutouts CCW so default nonZero winding cuts clean holes on API 23+ -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M47.7,39.3 H60.3 A4.5,4.5 0 0,1 64.8,43.8 V77.2 A4.5,4.5 0 0,1 60.3,81.7 H47.7 A4.5,4.5 0 0,1 43.2,77.2 V43.8 A4.5,4.5 0 0,1 47.7,39.3 Z M54,45.1 A5.0,5.0 0 1,0 54,55.1 A5.0,5.0 0 1,0 54,45.1 Z M50.0,60.5 A2.1,2.1 0 0,0 47.9,62.6 V70.6 A2.1,2.1 0 0,0 52.1,70.6 V62.6 A2.1,2.1 0 0,0 50.0,60.5 Z M57.9,60.8 A2.2,2.2 0 1,0 57.9,65.2 A2.2,2.2 0 1,0 57.9,60.8 Z M57.9,68.1 A2.2,2.2 0 1,0 57.9,72.5 A2.2,2.2 0 1,0 57.9,68.1 Z" />
+    </group>
+</vector>
