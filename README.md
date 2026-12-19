@@ -36,7 +36,7 @@
     </td>
     <td align="center">
       <img src="docs/image/截屏.png" width="200" alt="电视截屏"><br>
-      <sub><b>电视截屏</b><br>单帧截取 · 5 张连拍保存</sub>
+      <sub><b>电视截屏</b><br>单帧截取 · 连拍 5 张，保存当前一张</sub>
     </td>
   </tr>
 </table>
@@ -91,7 +91,7 @@
 
 - **切换左右手**：在遥控页点「切换到左手」或「切换到右手」。默认情况下返回键会跟着换边，也可以在「设置」→「返回键位置」中将其固定在左侧或右侧，应用会记住这个选择。
 - **切换电视与查看详情**：点顶部设备名 →「断开当前设备」再选择其他电视。在「设置」中点电视名称，可查看型号、系统版本、连接与服务详情及系统属性。
-- **关闭自动重连**：下次打开 TVLink 会自动尝试连接上一次使用的电视。若不想再自动连接，进入「设置」→「已保存的设备」→「忘记此设备」（不影响当前连接）。
+- **取消启动时自动连接**　TVLink 启动时会尝试连接上次使用的电视。要取消，进入「设置」→「已保存的设备」→「忘记此设备」。当前连接不受影响，掉线后仍会自动重试。
 
 ## 开发与构建
 
@@ -106,7 +106,29 @@
 ```
 
 - **调试版产物**：本地输出到 `clients/android/build/outputs/apk/debug/androidApp-debug.apk`；也可以登录 GitHub 后从[主分支构建记录](https://github.com/n0ull/YunOS_TVLink/actions/workflows/build.yml?query=branch%3Amain)的 **Artifacts** 下载并解压安装。
-- **签名与发布**：本机签名可使用[配置模板](keystore.properties.example)，手动生成 GitHub Release 草稿见[正式版签名与发布](AGENTS.md#正式版签名与发布)。
+- **验证改动**　参考[分模块检查与 Git 钩子](AGENTS.md#构建检查与工具)。
+
+### 正式版签名与发布
+
+<details>
+<summary>在本机生成签名 APK</summary>
+
+将 [keystore.properties.example](keystore.properties.example) 复制为 `keystore.properties`，填好四项后执行 `./gradlew :androidApp:assembleRelease`。优先读取仓库根目录，其次读取用户主目录下的 `.android/tvlink-release/`。密钥库的相对路径以配置文件所在目录为准。配置含明文密码，建议放在仓库外，限制文件访问权限。
+
+APK 位于 `clients/android/build/outputs/apk/release/`。有配置时生成 `androidApp-release.apk`，无配置时生成 `androidApp-release-unsigned.apk`。正式版更新需要[相同的签名身份](https://developer.android.com/studio/publish/app-signing)。备份时保留密钥库、别名和密码。在新机器恢复后，用 `apksigner verify --print-certs` 核对 APK 的证书指纹。
+
+</details>
+
+<details>
+<summary>在 GitHub 创建发布草稿</summary>
+
+[构建任务](.github/workflows/build.yml)输出未签名 APK。独立的签名步骤使用仓库 Actions Secrets 中的 `TVLINK_KEYSTORE_BASE64`（PKCS12 文件的 Base64）和 `TVLINK_STORE_PASSWORD`（密钥库与私钥共用密码），别名为 `tvlink`。验签指纹不符时先排查密钥来源。
+
+1. 在 [Android 构建配置](clients/android/build.gradle.kts) 中递增 `versionCode` 并更新 `versionName`，将改动合入 `main`。APK 版本与 [IDC 登录字段](docs/re/01-device-discovery.md#2-idc-协议基础与握手)独立。
+2. 在 Actions 中选择 [Release](.github/workflows/release.yml) → Run workflow，在 `main` 上运行，按需填写发布说明或勾选预发布。工作流复用 CI 检查，按 APK 版本生成 `v<versionName>`。不要预先打标签，已有同名标签、草稿或正式发布时工作流会停止。
+3. 在 Releases 打开草稿，核对版本、说明、APK 和 SHA-256 校验文件。可以直接在草稿中修改说明。确认后手动点击 Publish release。
+
+</details>
 
 ### 深入文档
 
@@ -115,7 +137,7 @@
 | [架构说明](docs/architecture.md) | 模块边界、状态流转以及一次按键如何送到电视 |
 | [产品规格](docs/spec.md#1-导航与操作) | 按页面索引的交互约定、边界处理与验收场景 |
 | [协议与真机证据](docs/re/README.md) | 协议报文参考与机型差异排查 |
-| [工程约定](AGENTS.md#构建检查与工具) | 分模块验证命令、Python 工具测试与 Git 钩子 |
+| [界面设计](DESIGN.md) | 跨页面交互、视觉基准、控件与图标维护入口 |
 
 ## 许可
 

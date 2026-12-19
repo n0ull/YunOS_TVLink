@@ -1,6 +1,10 @@
 # AGENTS.md
 
-TVLink 是 Android 上的 YunOS 电视和盒子遥控客户端。改用户行为先查[产品规格](docs/spec.md)，改模块边界或并发逻辑先读[架构说明](docs/architecture.md)。
+TVLink 是 Android 上的 YunOS 电视和盒子遥控客户端。
+
+- 改功能先按[页面查场景和测试](docs/spec.md#1-导航与操作)。改 UI 时同时核对[交互与视觉规则](DESIGN.md)，从[控件与图标](DESIGN.md#改界面从哪里开始)定位实现。
+- 改模块边界、状态归属或并发逻辑先读[架构说明](docs/architecture.md)。查报文或机型差异时从[协议索引](docs/re/README.md)定位证据。
+- 构建与发布见 [Android 环境](README.md#开发与构建)和[本机签名与 GitHub 发布](README.md#正式版签名与发布)。验证改动见[按变更选择检查](#按变更选择检查)。
 
 ## 变更分级与工作纪律
 
@@ -16,13 +20,11 @@ TVLink 是 Android 上的 YunOS 电视和盒子遥控客户端。改用户行为
 
 ## 模块布局
 
-三个核心库在 `commonMain` 放共享规则，在 `androidMain` 接入平台。它们和 `:acceptance` 都是仅有 Android 目标的 KMP 模块。宿主与验收只经 `createApp` 和 `TvLinkApp` 使用应用。`:application` 通过 `implementation` 引用连接和协议，二者对宿主与验收不可见。
-
-模块路径见 [settings.gradle.kts](settings.gradle.kts)，本地验证入口见下方[按变更选择检查](#按变更选择检查)。核心库的 `commonTest`（共享规则）和 `androidHostTest`（平台集成）一起运行，独立验收放在 `androidHostTest`。
+[五个模块](settings.gradle.kts)中，三个核心库和 `:acceptance` 都是仅有 Android 目标的 KMP 模块。共享规则放 `commonMain`，平台实现放 `androidMain`。宿主与验收只经 `createApp` 和 `TvLinkApp` 使用应用。`:application` 以 `implementation` 引用连接和协议，二者对宿主与验收不可见。
 
 ## 构建、检查与工具
 
-Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows 使用 `gradlew.bat`，Unix 使用 `./gradlew`。Python 脚本仅依赖标准库，最低 3.9，CI 使用 3.15。
+Windows 用 `gradlew.bat`，Unix 用 `./gradlew`。核心库的主机测试同时运行 `commonTest` 与 `androidHostTest`，独立验收放在 `androidHostTest`。Python 仅用标准库，最低 3.9，CI 使用 3.15。
 
 ### 按变更选择检查
 
@@ -37,41 +39,22 @@ Android 环境和 APK 构建见 [README](README.md#开发与构建)。Windows �
 | 开发者脚本 | `scripts/` | `python -m unittest discover -s scripts/tests -v` |
 | 仅文档 | [文档地图](#文档地图) | `git diff --check`，核对链接及相关场景、命令、实现或决策依据 |
 
-### 架构与契约检查（定义在 [build.gradle.kts](build.gradle.kts)）
+### 检查失败时
 
-- `checkArchitecture`：校验五模块依赖图，扫描核心库 `commonMain` 和 `commonTest` 的平台包引用及常见 JVM 隐式依赖。文本检查无法证明其他平台可编译。
-- `checkTargetArchitecture`：禁止新源码导入旧包前缀与 `org.jetbrains.compose`，禁止 Host/AppControl 构造 `SocketDiscovery` / `WifiIdentityTracker` / `productionDiscoveryInput`，并核对 `:androidApp` 的 `debugRuntimeClasspath` 仅含目标模块。源码 import 检查不保证识别任意全限定名绕路，真实边界由编译用例把守。
-- `checkDomainContracts` 在各消费者真实编译 classpath 上执行正反编译用例，仅接入全量 `check`。
-- CI 的 `Show test failures and Gradle test totals` 步骤输出失败断言和堆栈。需要完整报告时下载同次运行的 `test-report`，静态检查报告见 `code-quality-report`。
+- [架构检查](build.gradle.kts)中，`checkArchitecture` 查模块依赖和共享源码的平台引用，`checkTargetArchitecture` 查旧包、Compose 依赖、平台装配和调试版运行依赖。文本扫描无法证明跨平台可编译。全量 `check` 的 `checkDomainContracts` 在消费者真实编译环境中验证公开边界。
+- CI 的 `Show test failures and Gradle test totals` 提供失败断言和堆栈。下载同次运行的 `test-report` 或 `code-quality-report` 查看完整报告。
 
 ### 本地脚本与 Git 钩子
 
-- 首次克隆启用 Git 钩子：`git config --local core.hooksPath .githooks`（Unix 另执行 `chmod +x .githooks/pre-commit .githooks/pre-push`）。`pre-commit` 要求暂存的 Kotlin 文件与工作副本一致，并按变更模块运行 `ktlintCheck`、`checkArchitecture`、`checkTargetArchitecture`；`pre-push` 对齐 CI 全量运行 `scripts/tests`、`./gradlew check :androidApp:assembleDebug`。
-- 单模块串行验证：`python -m scripts.verify <module> --offline --consumer acceptance:testAndroidHostTest`。依次执行 `ktlintFormat`、`:<module>:check` 与消费者任务，首次失败即停，完整日志写入 `build/verification/<module>/`；它不能替代最终全量 `check :androidApp:assembleDebug`。
-- 批量文本替换可用 `scripts.source_edit.replace_exact(path, before, after, expected_count=1)`（匹配数不符时拒绝写入，多文件非事务，修改后仍须检查 diff）。
-
-### 正式版签名与发布
-
-**本机签名**　将 [keystore.properties.example](keystore.properties.example) 复制为 `keystore.properties`，填好四项后执行 `./gradlew :androidApp:assembleRelease`。优先读取仓库根目录，其次读取用户主目录下的 `.android/tvlink-release/`。密钥库的相对路径以配置文件所在目录为准。配置含明文密码，建议放在仓库外，限制文件访问权限。
-
-APK 位于 `clients/android/build/outputs/apk/release/`。有配置时生成 `androidApp-release.apk`，无配置时生成 `androidApp-release-unsigned.apk`。正式版更新需要[相同的签名身份](https://developer.android.com/studio/publish/app-signing)。备份时保留密钥库、别名和密码。在新机器恢复后，用 `apksigner verify --print-certs` 核对 APK 的证书指纹。
-
-**GitHub 发布**
-
-1. 在 [Android 构建配置](clients/android/build.gradle.kts) 手动递增 `versionCode`，更新 `versionName`（例如 `1.0.0`）。将改动合入 `main`。
-2. 从 Actions → [Release](.github/workflows/release.yml) → Run workflow 选择 `main`，按需填写发布说明或勾选预发布。工作流复用 [CI](.github/workflows/build.yml) 的检查，按 APK 版本生成 `v<versionName>`。已有同名标签、草稿或正式发布时会停止，无需预先打标签。
-3. 在 Releases 打开草稿，核对版本、说明、APK 和 SHA-256 校验文件。确认后手动点击 Publish release。修改说明可直接编辑草稿。
-
-构建任务输出未签名 APK。独立的签名步骤使用仓库 Actions Secrets 中的 `TVLINK_KEYSTORE_BASE64`（PKCS12 文件的 Base64）和 `TVLINK_STORE_PASSWORD`（密钥库与私钥共用密码），别名为 `tvlink`。验签指纹不符时先排查密钥来源。
+- 首次克隆用 `git config --local core.hooksPath .githooks` 启用钩子。Unix 另执行 `chmod +x .githooks/pre-commit .githooks/pre-push`。[提交前](.githooks/pre-commit)要求暂存的 Kotlin 文件与工作副本一致，检查格式与架构。[推送前](.githooks/pre-push)运行 Python 测试、全量 `check` 和调试版构建。
+- `python -m scripts.verify <module> --offline --consumer acceptance:testAndroidHostTest` 会先格式化，再检查模块与消费者。首败即停，日志见 `build/verification/<module>/`。跨模块改动仍需全量检查。
+- 批量替换可用 [replace_exact](scripts/source_edit.py)。匹配数不符时拒绝写入，多文件操作没有事务保证，完成后核对 diff。
 
 ## 实现约束与陷阱
 
 ### 改界面
 
-- 按[导航与操作](docs/spec.md#1-导航与操作)保留「遥控」「投屏」「设置」三个主标签，核对[返回规则](docs/spec.md#s16-关闭与返回)。
-- 改界面先核对[界面设计](DESIGN.md)的交互语义、状态反馈和视觉基准。
-- 使用本地 Material Symbols Rounded 向量。旧版 [AppIcons](https://github.com/n0ull/YunOS_TVLink/blob/99e0984266999385dfc7adb228fbebbb94cc8a5d/clients/shared/src/jvmCommonMain/kotlin/app/tvlink/ui/icons/AppIcons.kt) 已随旧宿主移除，当前宿主没有该组件。
-- 不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`。
+保留「遥控」「投屏」「设置」三个主标签和[返回规则](docs/spec.md#s16-关闭与返回)。图标用本地 Material Symbols Rounded 向量，不引入 `navigation-compose`、`material3-adaptive`、`material-icons-extended`。
 
 ### 改共享逻辑和平台能力
 
@@ -100,11 +83,11 @@ APK 位于 `clients/android/build/outputs/apk/release/`。有配置时生成 `an
 
 | 文档 | 生命周期 | 何时更新、核对什么 |
 |---|---|---|
-| [README.md](README.md) | 现行指南 | 支持范围、用户操作或构建入口变化时，对照 Android 宿主、Gradle 配置和 CI |
+| [README.md](README.md) | 现行指南 | 功能、截图、构建或签名流程变化时，核对 Android 宿主、Gradle、[CI](.github/workflows/build.yml) 和[发布工作流](.github/workflows/release.yml) |
 | [docs/spec.md](docs/spec.md) | 现行产品规格 | 用户可观察行为、数据或权限变化时，对照对应场景、验收用例和平台实现 |
-| [DESIGN.md](DESIGN.md) | 现行界面设计 | 跨页面的交互或视觉规则变化时，核对产品规格和代表性界面。单页流程只维护在产品规格里 |
+| [DESIGN.md](DESIGN.md) | 现行界面设计 | 改跨页面交互、视觉规则或图标资源时，核对产品规格和代表性界面。单页流程只维护在产品规格里 |
 | [docs/architecture.md](docs/architecture.md) | 现行架构 | 模块依赖、装配、状态归属或不变式变化时，对照模块配置、实现和架构检查 |
-| [AGENTS.md](AGENTS.md) | 现行工程约定 | 工具、检查、UI 约束或协作流程变化时，对照脚本、钩子、[CI](.github/workflows/build.yml) 和[发布工作流](.github/workflows/release.yml) |
+| [AGENTS.md](AGENTS.md) | 现行工程约定 | 工具、检查或协作流程变化时，对照脚本、钩子和 CI |
 | [docs/re](docs/re/README.md) | 协议参考 | 获得新的报文或反编译证据时，更新对应主题并标明来源与适用范围 |
 | [docs/adr](docs/adr/) | 决策记录 | 已接受的 ADR 保留原文。变更决策时追加 ADR，注明取代哪一条，并同步现行文档 |
 | [docs/history](docs/history/device-validation-2026-07.md) | 历史证据 | 有新真机证据时按日期、设备和固件记录，纠正旧判断时保留原始观察 |

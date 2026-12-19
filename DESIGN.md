@@ -21,8 +21,8 @@
 | 查看或选择 | 轻量入口，展开用下箭头，进入下一层用右箭头 | 当前电视、设备信息 |
 | 在互斥选项中选择 | 当前项保持内凹，辅以勾或选中标识 | 遥控模式 |
 | 阅读或输入 | 平面或内凹区域。输入框有标签与焦点，静态信息不做成按键 | 连接详情、电视 IP |
-| 暂时离开当前操作 | 底部面板，关闭后回到原任务 | 切换模式、查看连接 |
-| 完成需要持续注意的任务 | 独立页面，保留进度与返回路径 | 选择电视、截屏预览 |
+| 暂时离开当前操作 | 底部面板，关闭后回到原任务 | 切换模式、查看连接、[截屏预览](docs/spec.md#s11-截屏) |
+| 完成需要持续注意的任务 | 独立页面，保留进度与返回路径 | 选择电视、手动输入 IP |
 
 轻拟物用于说明能否按下。一个操作组只突出一个重点。关闭电源等后果较大的操作明确写出对象与后果，确认规则见[遥控按键](docs/spec.md#s7-遥控按键与长按)。
 
@@ -48,7 +48,7 @@
 3. **展开设备名**查看 IP、各通道状态和可用的恢复操作。只有正在等待自动重试时才显示倒计时。
 4. **主动排查**到[设置中的设备信息](docs/spec.md#s14-设置与关于)查看型号、版本与服务详情。
 
-手动连接时，地址格式错误和电视没有回应需要不同的提示。前者让用户改格式，后者保留地址并允许核对、修改或重试。选择设备和输入 IP 共用[连接成功条件](docs/spec.md#s4-连接与通道状态)。
+[手动连接](docs/spec.md#s2-手动-ip-连接)时，先区分缺少输入、格式错误和电视没有回应。没有地址时禁用提交，格式错误时指出怎么改，连接失败时保留地址并提供重试。临时提示和就地反馈的取舍见[错误与确认](docs/spec.md#35-错误与确认)。
 
 ## 视觉基准
 
@@ -74,6 +74,25 @@
 | 页面边距 / 分组间距 / 键间距 / 图文间距 | 18–20 / 24 / 12 / 8 dp |
 | 普通键 / 信息区 / 底部面板圆角 | 18 / 20 / 28 dp |
 | 图标 / 最小触控范围 | 20–24 dp / 48 × 48 dp |
+
+## 改界面从哪里开始
+
+先按[页面找到行为和测试](docs/spec.md#1-导航与操作)。涉及多个页面的改动，先看[界面和共享逻辑的分工](docs/architecture.md#界面和共享逻辑怎样分工)。
+
+| 要改什么 | 先看哪里 |
+|---|---|
+| 主标签、明暗切换、提示位置 | [TvLinkHost](clients/android/src/main/java/app/n0ull140/tvlink/host/TvLinkHost.kt) 决定当前主题和导航栏是否显示。[RemoteScreen](clients/android/src/main/java/app/n0ull140/tvlink/host/RemoteScreen.kt) 定义配色、主标签和共用底部面板 `RemoteSheet` |
+| 设备名、通道状态和重连 | [DeviceConnection](clients/android/src/main/java/app/n0ull140/tvlink/host/DeviceConnection.kt) 负责共用的连接摘要和分通道操作。设备列表和手动输入见 [DevicePickerScreen](clients/android/src/main/java/app/n0ull140/tvlink/host/DevicePickerScreen.kt) |
+| 换手和返回键位置 | [RemoteKeypad](clients/android/src/main/java/app/n0ull140/tvlink/host/RemoteKeypad.kt) 排列按键。`TvLinkHost.kt` 的 `ConnectedScreen` 让[设置](clients/android/src/main/java/app/n0ull140/tvlink/host/SettingsScreen.kt)里的预览与遥控使用同一份偏好 |
+| 切换到触控板或横屏手柄 | [触控板](clients/android/src/main/java/app/n0ull140/tvlink/host/RemoteTouchpad.kt)复用按键区布局，[手柄](clients/android/src/main/java/app/n0ull140/tvlink/host/RemoteGamepad.kt)单独布局。两种模式都要核对[输入释放规则](docs/spec.md#s8-触控板与手柄) |
+| 模式和扩展操作 | [RemoteScreen](clients/android/src/main/java/app/n0ull140/tvlink/host/RemoteScreen.kt) 选择当前面板。[输入面板](clients/android/src/main/java/app/n0ull140/tvlink/host/InputSheets.kt)处理文本指令和属性查询，[截屏面板](clients/android/src/main/java/app/n0ull140/tvlink/host/ScreenshotHostPanel.kt)处理预览与保存 |
+| 投屏控件 | [CastHostPanel](clients/android/src/main/java/app/n0ull140/tvlink/host/CastHostPanel.kt) 决定各状态显示哪些控件。确认进度和音量的规则见 [S10](docs/spec.md#s10-投屏) |
+
+### 图标与预览图
+
+- **界面按键**使用 [RemoteIcons](clients/android/src/main/java/app/n0ull140/tvlink/host/RemoteIcons.kt) 中的本地 Material Symbols Rounded 向量。图标变更时同时核对读屏名称与触控范围。
+- **桌面图标**由 [自适应图标](clients/android/src/main/res/mipmap-anydpi-v26/ic_launcher.xml) 组合[背景](clients/android/src/main/res/drawable/launcher_background.xml)、[前景](clients/android/src/main/res/drawable/launcher_foreground.xml)和[单色图层](clients/android/src/main/res/drawable/launcher_monochrome.xml)。还要核对[旧版系统图标](clients/android/src/main/res/mipmap-anydpi/ic_launcher.xml)和 README 单独使用的 [SVG](docs/image/icon.svg)。
+- **界面截图**见 [README 预览](README.md#界面预览)。入口、布局或操作含义变化时，核对对应图片和图注。
 
 ## 交付前体验一遍
 

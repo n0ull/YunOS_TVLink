@@ -4,18 +4,24 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 
 ## 1. 导航与操作
 
-首次连通后进入「遥控」。主界面有「遥控」「投屏」「设置」三个标签。改某个页面时，先找到对应场景，再看同行的验收用例。
+首次连通后进入「遥控」。主界面有「遥控」「投屏」「设置」三个标签。按页面找到要改的行为，再选对应的测试。共享验收用例的名称以场景编号开头。
 
-| 页面 | 操作与预期行为 | 验收用例 |
-|---|---|---|
-| 设备页 | [搜索与停止](#s1-发现设备)、[手动输入 IP](#s2-手动-ip-连接)、[恢复上次设备](#s3-历史与冷启动)、[连接与重试](#s4-连接与通道状态)、[切换网络](#s6-wi-fi-变化) | [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) · [Wi-Fi](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/WifiAcceptanceTest.kt) |
-| 遥控 | [按键与长按](#s7-遥控按键与长按)、[切换输入模式](#s8-触控板与手柄)、[发送文本指令](#s9-文本指令) | [遥控](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/RemoteAcceptanceTest.kt) |
-| 投屏 | [选择媒体、取消准备和控制播放](#s10-投屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
-| 遥控 → 扩展操作 → 截屏 | [单帧、连拍、取消和保存当前预览](#s11-截屏) | [投屏与截屏](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) |
-| 设置 | [忘记设备](#s3-历史与冷启动)、[断开](#s4-连接与通道状态)、[重连](#s5-掉线与重连)、[查询系统属性](#s13-系统属性)、[关于](#s14-设置与关于) | [设置](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
-| 所有页面 | [提示](#s15-提示)、[返回和退出](#s16-关闭与返回) | [生命周期](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [退出时保存历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) |
+| 页面 | 行为与场景 | 共享业务验收 | Android 宿主单测 |
+|---|---|---|---|
+| 设备页 | [S1 搜索](#s1-发现设备)、[S2 手动 IP](#s2-手动-ip-连接)、[S3 启动恢复](#s3-历史与冷启动)、[S4 首次连接](#s4-连接与通道状态)、[S6 切网](#s6-wi-fi-变化) | [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) · [切网](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/WifiAcceptanceTest.kt) | [地址与通道状态](../clients/android/src/test/java/app/n0ull140/tvlink/host/ChannelStatusTest.kt) · [网络通知](../clients/android/src/test/java/app/n0ull140/tvlink/host/WifiNetworkTrackerTest.kt) |
+| 遥控 | [S7 按键与换手](#s7-遥控按键与长按)、[S8 触控板与手柄](#s8-触控板与手柄)、[S9 文本指令](#s9-文本指令) | [遥控与指令](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/RemoteAcceptanceTest.kt) | [布局、返回键与触控板](../clients/android/src/test/java/app/n0ull140/tvlink/host/RemoteKeypadTest.kt) · [十字键与摇杆](../clients/android/src/test/java/app/n0ull140/tvlink/host/GamepadInputTest.kt) |
+| 投屏 | [S10 选媒、取消与播放控制](#s10-投屏) | [投屏与供片](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) | [选媒回调](../clients/android/src/test/java/app/n0ull140/tvlink/host/AndroidMediaPickerTest.kt) · [控件显示条件](../clients/android/src/test/java/app/n0ull140/tvlink/host/CastHostPanelTest.kt) |
+| 遥控 → 扩展操作 → 截屏 | [S11 截取、连拍与保存预览](#s11-截屏) | [截屏与保存](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/CastAndScreenshotAcceptanceTest.kt) | [预览与连拍反馈](../clients/android/src/test/java/app/n0ull140/tvlink/host/ScreenshotHostPanelTest.kt) |
+| 设置 | [S3 忘记设备](#s3-历史与冷启动)、[S4 断开](#s4-连接与通道状态)、[S5 掉线重连](#s5-掉线与重连)、[S13 属性](#s13-系统属性)、[S14 设备信息与偏好](#s14-设置与关于) | [设置与属性](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [连接](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/ConnectionAcceptanceTest.kt) · [历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) | [历史文件](../clients/android/src/test/java/app/n0ull140/tvlink/host/AndroidHistoryStorageTest.kt) · [返回键偏好](../clients/android/src/test/java/app/n0ull140/tvlink/host/RemoteKeypadTest.kt) |
+| 所有页面 | [S15 提示](#s15-提示)、[S16 返回与退出](#s16-关闭与返回) | [提示与生命周期](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/AppsSettingsLifecycleAcceptanceTest.kt) · [退出时写入历史](../acceptance/src/androidHostTest/kotlin/app/tvlink/acceptance/HistoryAcceptanceTest.kt) | [暂停与关闭](../clients/android/src/test/java/app/n0ull140/tvlink/host/TvLinkHostViewModelTest.kt) |
 
-验收用例按 S1–S16 编号。回环测试能检查操作结果和状态变化。改 UI 还要在设备上检查[界面约束](../AGENTS.md#实现约束与陷阱)、控件能否操作、系统弹窗和返回路径。具体机型的表现见[真机记录](history/device-validation-2026-07.md)。
+[S12 应用管理](#s12-应用管理)只保留共享实现与回环验收，Android 没有这个页面。
+
+### 如何验证一次改动
+
+- **改业务规则**时，通过产品入口检查动作、状态和电视报文。回环电视能模拟断线或迟到的回复，无法确认真实固件的播放效果。
+- **改界面**时，用宿主单测检查布局计算、输入处理和显示条件，再按[界面体验清单](../DESIGN.md#交付前体验一遍)在设备上检查触控、权限弹窗和返回路径。测试命令见[按变更选择检查](../AGENTS.md#按变更选择检查)。
+- **判断电视是否执行**时，观察电视的画面、声音或应用状态。引用[真机记录](history/device-validation-2026-07.md)时注明设备与固件。
 
 ## 2. 核心场景
 
@@ -33,7 +39,7 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 
 在设备页的「手动输入 IP」中填写地址，点击「连接」。
 
-1. 只接受 IPv4 或 IPv6 字面量，IPv6 可带 `%zone`。主机名、空值和非法地址在输入处报错，不发起连接。
+1. 地址为空或全是空白时禁用「连接」。提交时去掉首尾空白，只接受 IPv4 或 IPv6 字面量，IPv6 可带 `%zone`。主机名和非法地址在输入处报错，不发起连接。
 2. 地址合法时停止正在进行的搜索，走与点击设备卡片相同的连接流程。目标名称缺失时以 IP 作为显示名。
 3. 等待时可取消连接。两条通道都失败时保留地址并就地提示，允许修改后提交或重试。编辑时清除上次的错误提示。
 
@@ -42,7 +48,7 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 1. 冷启动时自动连接最近保存的设备。用户已手动选择设备时，迟到的历史读取结果不能覆盖该选择。
 2. 只保存最近一台成功连接的电视。IDC 握手返回名称、型号、UUID 和投屏端口后，补全同一条记录。
 3. 保存失败时提示「设备历史尚未保存，下次启动可能需要重新选择」，当前连接不受影响。
-4. 设置页显示已保存的设备。「忘记此设备」清空记录，下次启动不自动连接。同一次连接中迟到的设备信息不能恢复已忘记的记录。
+4. 设置页显示已保存的设备。「忘记此设备」清空记录，下次启动不自动连接。当前连接和[掉线重试](#s5-掉线与重连)不受影响。同一次连接中迟到的设备信息不能恢复已忘记的记录。
 5. 旧版历史按[数据兼容规则](#4-数据兼容)处理。
 
 ### S4 连接与通道状态
@@ -52,7 +58,7 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 | 首次连接结果 | 用户看到什么 |
 |---|---|
 | 两条都失败 | 保留目标，允许整台重连或展开「连接详情」分别重试。首连失败不自动重试 |
-| 只有 IB 连通 | 进入遥控页。依赖 IDC 的页面显示「电视控制通道不可用」 |
+| 只有 IB 连通 | 进入遥控页。投屏页引导用户点设备名重连 IDC，截屏面板和系统属性查询说明电视控制通道不可用。需要电视模块的扩展操作按 [S7](#s7-遥控按键与长按) 判断是否显示 |
 | IDC 连通 | 进入主界面。可用按键取决于 [IB 状态与版本](#s7-遥控按键与长按)，其他功能还要看电视提供的服务 |
 
 点遥控或投屏页顶部的设备名，查看 IP 地址和两条通道的状态。等待重试或连接失败的通道旁显示「重连」，单独重连不影响另一条通道。设置页的「设备信息」也提供这些操作。正在连接时提示「连接正在进行，请稍候」，目标已变时提示「设备已切换，请重试」。「断开当前设备」返回设备页，保留历史。
@@ -61,7 +67,7 @@ TVLink 让 Android 6.0（API 23）及以上的手机和平板在同一局域网�
 
 两条通道独立判断掉线。遥控通道（IB）连续两个[保活周期](re/02-remote-control.md)没收到保活回应，就在发送下一次请求前关闭该通道。收到回应后重新计数。按键写入成功不能证明电视仍在线，恢复后不补发失联期间的按键。
 
-IDC 和 IB 各自管理重试次数。下述规则适用于曾成功建立的连接。
+以下规则只适用于曾经连通的通道。IDC 和 IB 各自计数，首次连接失败见 [S4](#s4-连接与通道状态)，启动时连接已保存设备见 [S3](#s3-历史与冷启动)。
 
 1. 掉线后等待 5 秒重试一次。失败后再等 15 秒重试一次。两次都失败则标为不可用，等待用户手动重试。
 2. 等待时显示「重试中」和剩余时间。此时手动重试会提前执行下一次尝试，不增加可用次数。
@@ -117,13 +123,17 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 - 手机直接读取选中的文件，不创建媒体副本。文件须可按位置读取且长度已知。无法直读时提示保存到本地后重选，保留原投屏。音频内嵌封面上限 16 MiB，超限时提示且不替换当前文件。
 - 在打开文件期间可取消，允许重新选文件。迟到的选择或打开结果不能替换新选择。已发送给电视的操作按实际结果处理。
 
-**控制播放。** 支持播放、暂停、停止、跳转、整数倍速（1、2、3）和音量调节（0–100）。播放后每秒查询一次播放信息，播放完成、停止或断开后停止查询。
+**控制播放。** 支持播放、暂停、停止、跳转、整数倍速（1、2、3）和音量调节（0–100）。播放后每秒查询一次播放信息，播放完成、停止或投屏控制连接断开后停止查询。
 
 - 图片只提供换文件和停止。视频和音频把播放与暂停合并为一个键，右侧音量加减每次调一格，点中间的读数打开滑杆，松手时提交。
-- 电视控制通道断开时保留当前投屏的操作，重连后可换文件。投屏结果未确认时可以结束投屏，不自动重发。
 - 调音量时立即显示目标值，连续调节以最后一次为准。电视回报目标值才算确认。等待期间忽略旧值，超过 2.8 秒仍未确认则显示最近一次有效回报并提示。没有读数时不把音量当成 0。
 - 拖动进度条松手后先显示目标位置。2.5 秒内电视回报的位置与目标相差不超过 3 秒，视为跳转成功。超时回到实际进度。线协议使用[毫秒](re/04-local-projection-screenshot.md#进度单位)。
-- 控制连接断开后，下次操作自动重连一次，失败时提示。命令可能已发出但未收到应答时，提示「投屏控制结果未确认」，不得自动重发。
+
+**连接异常。** 先区分[哪条连接出了问题](architecture.md#投屏时视频是怎么到电视上的)。
+
+- **电视控制通道（IDC）断开**时，保留当前投屏的操作。重连 IDC 后才可换文件。
+- **投屏控制连接断开**后，下次操作尝试重建一次，失败时提示。命令可能已发出但未收到应答时，提示「投屏控制结果未确认」，不自动重发。
+- **投屏结果未确认**时，引导用户查看电视画面，允许结束本次投屏后重新选文件，不自动重发请求。
 
 **结束投屏。** 停止向电视[提供文件](#31-电视如何读取投屏文件)后，等最后一次读取结束再关闭文件。切换文件、播放完成或退出都不会删除用户选择的文件。
 
@@ -151,7 +161,7 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 
 在「设置」中展开当前电视，打开「系统属性查询」。IDC 已连接时，点设备型号、设备品牌、制造商、系统版本、构建标识或产品名称即可查询，也可手动输入属性键。只读，一次只允许一个手动查询。
 
-1. 属性键为空白、含 NUL 或超过 1024 个 UTF-8 字节时就地提示，不发送。
+1. 属性键为空或全是空白时禁用「查询」。提交时去掉首尾空白。含 NUL 或超过 1024 个 UTF-8 字节时就地提示，不发送。
 2. 发送和等待回复共用 5 秒。回复必须来自当前电视的本次连接，且请求编号一致。匹配后显示 `key = value`，空值显示 `(空)`。
 3. 超时显示「查询结果未确认」。更换属性键后隐藏旧结果。手动查询优先于设备信息的自动读取，两者查询同一属性时共用本次请求。
 
@@ -187,7 +197,7 @@ Wi-Fi 断开或切换时，即使 IP 相同且没有 SSID，系统网络标识�
 
 ### 3.1 电视如何读取投屏文件
 
-电视通过 HTTP 向手机请求媒体。停止投屏、切换电视或退出时，立即拒绝新读取并关闭所有供片连接。慢客户端有写超时。
+电视通过媒体文件传输连接向手机发出 HTTP 请求。停止投屏、切换电视或退出时，立即拒绝新读取并关闭所有供片连接。慢客户端有写超时。
 
 - 只接受已连接电视的源 IP，媒体 URL 含不可猜的 ID。忽略查询参数。`Content-Type` 优先取系统提供的 MIME，缺失时按文件扩展名推断。
 - GET 返回内容，HEAD 只返回对应的响应头。异源 IP 返回 403，不支持的方法返回 405，未知路径返回 404。
@@ -233,7 +243,8 @@ Android 应用 ID 为 `app.n0ull140.tvlink`。旧包 `app.tvlink` 可与新包�
 
 ### 3.5 错误与确认
 
-- 输入不合法时按对应场景就地指出原因。连接或操作失败时通过 [S15](#s15-提示) 反馈，不能静默丢弃。
+- 必填项为空时禁用提交。输入格式有误或当前操作失败时，优先在原处说明原因并保留可修改的内容。需要临时提示时使用 [S15](#s15-提示)，例如 [Wi-Fi 切换导致断开](#s6-wi-fi-变化)。
+- 后台补充信息失败按各场景处理。例如 [S14](#s14-设置与关于) 自动读取可选属性失败时不打扰用户，[S13](#s13-系统属性) 的手动查询则要给出结果。
 - 电源待机需要二次确认。系统权限和选媒由 Android 处理。
 - 超时后区分「确定未发送」与「可能已发送但未确认」。后者不得自动重放，避免电视重复执行。
 

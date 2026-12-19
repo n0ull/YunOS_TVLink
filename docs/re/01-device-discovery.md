@@ -53,7 +53,9 @@
 
 ### 握手、加密与心跳（`IdcComm`）
 
-1. TCP 连接电视 `13510` 后发送 **LoginReq (`10000`)**，体为 JSON：
+**发布 APK 时要区分两套身份。** [Android 构建配置](../../clients/android/build.gradle.kts)决定安装包的应用 ID 和版本。[TVLink 的 `IdcCodec.encodeLogin`](../../core/protocol/src/commonMain/kotlin/app/tvlink/protocol/IdcCodec.kt) 当前固定发送 `name="app.tvlink"` 和 `app_ver_code=1`，不会随 APK 版本自动变化。[已有实测](../history/device-validation-2026-07.md#1-真机实测记录)仅比较了特定固件对两个登录名的回应，无法据此断定所有电视都要求或忽略这两个字段。
+
+1. 原版应用通过 TCP 连接电视 `13510` 后发送 **LoginReq (`10000`)**，体为 JSON。
    - `name`（手机包名）、`app_ver_code`、`client_type="Android"`、`dev_name`
    - `login_type`：`NORMAL=1`、`DETECT=2`、`QRCODE=3`
    - `login_magic_number`（仅 `QRCODE` 扫码配对）

@@ -6,8 +6,8 @@
 
 全库无 `AVTransport`/`SetAVTransportURI`/SOAP/cling/CyberLink 投屏调用。协议由两部分组成：
 
-1. **控制通道**：手机作 TCP 客户端直连电视媒体控制端口，运行 HTTP/1.1 风格私有文本协议（含自定义头 `yunos-session-id` 等）。
-2. **媒体通道**：手机内嵌 HTTP 文件服务器（原 App 基于 NanoHTTPD 改造），电视凭 URL 回拉手机媒体流。
+1. **投屏控制连接**由手机发起。手机通过 TCP 直连电视媒体控制端口，使用 HTTP/1.1 风格的私有文本协议（含自定义头 `yunos-session-id` 等）。
+2. **媒体文件传输连接**由电视发起。电视凭 URL 向手机内嵌的 HTTP 文件服务器请求媒体（原 App 基于 NanoHTTPD 改造）。
 
 ## 2. 连接建立与媒体推送流程
 
@@ -15,7 +15,7 @@
 - **推送流程**：
   1. 选媒后注册路径节点（`video-item-<id>`、`audio-item-<id>`、`image-item-<id>`），拼出 `http://<手机IP:port>/<path>`；音乐另附封面 `thumbnail_url`。
   2. `MediaProjectionClientImpl.setMedia()` 复用或新建到电视控制端口的 TCP 长连接（超时 10s），发 `POST /setmedia`；电视随后回拉 `content_url`。
-  3. 电视可在同一控制连接上反向发送 `POST /event?state=...`，手机回 `200 OK`；部分固件不推送 `/event`，需客户端轮询 `GET /playback-info`（见[设备验证记录](../history/device-validation-2026-07.md)）。
+  3. 电视可在同一投屏控制连接上反向发送 `POST /event?state=...`，手机回 `200 OK`；部分固件不推送 `/event`，需客户端轮询 `GET /playback-info`（见[设备验证记录](../history/device-validation-2026-07.md)）。
 
 ## 3. 私有控制协议格式
 
@@ -57,7 +57,7 @@ Content-Length: N
 
 ## 5. 电视截屏（走 IDC 命令通道）
 
-截屏不走投屏 HTTP 通道，而走 IDC 直发 Cmd（基础帧头见[01 报告](01-device-discovery.md#2-idc-协议基础与握手)）：
+截屏使用[电视控制通道（IDC）](01-device-discovery.md#2-idc-协议基础与握手)直发 Cmd，无需先建立投屏控制连接。
 
 - **请求**：`IdcPacket_Cmd_ScreenShot_Req`（packetId **20900**），body 为两段 `LPString`：
   1. `LPString({"cmdReqID":N})`（`IdcPacket_CmdReqBase`）
