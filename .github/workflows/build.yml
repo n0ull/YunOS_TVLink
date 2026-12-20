@@ -157,3 +157,13 @@ jobs:
           path: clients/android/build/outputs/apk/release/androidApp-release-unsigned.apk
           if-no-files-found: error
           retention-days: 1
+
+      # R8 混淆映射：没有它就无法还原线上堆栈，随发布归档。
+      - name: Archive release mapping
+        if: inputs.release
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-mapping
+          path: clients/android/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 90

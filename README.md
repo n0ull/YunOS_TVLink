@@ -117,6 +117,8 @@
 
 APK 位于 `clients/android/build/outputs/apk/release/`。有配置时生成 `androidApp-release.apk`，无配置时生成 `androidApp-release-unsigned.apk`。正式版更新需要[相同的签名身份](https://developer.android.com/studio/publish/app-signing)。备份时保留密钥库、别名和密码。在新机器恢复后，用 `apksigner verify --print-certs` 核对 APK 的证书指纹。
 
+正式版启用 R8 全模式（压缩、混淆、资源优化）。本应用没有反射、序列化或 JNI，不需要自定义 keep 规则。混淆映射生成在 `clients/android/build/outputs/mapping/release/mapping.txt`，发布时 gzip 成 `TVLink-<版本>-mapping.txt.gz` 一并附上；还原线上堆栈时先 `gzip -d` 解压，再用 R8 的 `retrace`。调整混淆配置后运行 `./gradlew :androidApp:analyzeReleaseR8Config`，报告在 `clients/android/build/reports/r8/r8-config-analyzer-release.html`。
+
 </details>
 
 <details>
