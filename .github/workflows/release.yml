@@ -45,6 +45,10 @@ jobs:
         with:
           name: unsigned-release
 
+      - uses: actions/download-artifact@v6
+        with:
+          name: release-mapping
+
       - name: Read the built version and check for duplicate releases
         shell: bash
         env:
@@ -110,4 +114,6 @@ jobs:
           else
             args+=(--generate-notes)
           fi
-          gh release create "$RELEASE_TAG" "${args[@]}" "TVLink-$RELEASE_TAG.apk" "TVLink-$RELEASE_TAG.apk.sha256"
+          # R8 混淆映射：崩溃堆栈要靠它还原，gzip 后约 2 MB，随 APK 一起发布。
+          gzip -9 -c mapping.txt > "TVLink-$RELEASE_TAG-mapping.txt.gz"
+          gh release create "$RELEASE_TAG" "${args[@]}" "TVLink-$RELEASE_TAG.apk" "TVLink-$RELEASE_TAG.apk.sha256" "TVLink-$RELEASE_TAG-mapping.txt.gz"

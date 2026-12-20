@@ -50,7 +50,11 @@ android {
     buildTypes {
         release {
             signingConfig = localSigning
-            isMinifyEnabled = false
+            // R8 全模式：压缩、混淆与资源优化。本应用无反射、序列化或 JNI，不需要自定义
+            // keep 规则。混淆映射在 outputs/mapping/release/mapping.txt，发布时归档。
+            optimization {
+                enable = true
+            }
         }
     }
     compileOptions {
