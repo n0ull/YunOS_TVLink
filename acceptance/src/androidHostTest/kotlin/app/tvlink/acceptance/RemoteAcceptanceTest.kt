@@ -419,9 +419,20 @@ class RemoteAcceptanceTest {
                 }
 
                 app.setRemoteMode(RemoteMode.TOUCHPAD)
+                // IB 握手自己就发过一条 CHANGETYPE(32)（DEFAULT），所以只等
+                // any { it == ChangeType(32) } 会被那条满足，断言可能跑在模式切换自己的
+                // neutral/CHANGETYPE 到达之前（CI 偶发失败）。这里数到第二条 DEFAULT，
+                // 并等中立回中消息（四个轴都是中点 128）到达。
                 awaitCondition {
-                    app.state.value.remote.mode == RemoteMode.TOUCHPAD &&
-                        host.received.any { it == TvMessage.ChangeType(32) }
+                    val received = host.received
+                    val modeChangesToDefault = received.count { message -> message == TvMessage.ChangeType(32) }
+                    val recentered =
+                        received.any { message ->
+                            message is TvMessage.Joystick &&
+                                message.axes.isNotEmpty() &&
+                                message.axes.all { axis -> axis == 128 }
+                        }
+                    modeChangesToDefault >= 2 && recentered
                 }
 
                 val messages = host.received
