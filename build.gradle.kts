@@ -4,14 +4,14 @@ import org.jlleitschuh.gradle.ktlint.KtlintExtension
 import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 
 plugins {
-    kotlin("multiplatform") version "2.4.21" apply false
-    kotlin("plugin.compose") version "2.4.21" apply false
-    kotlin("plugin.serialization") version "2.4.21" apply false
-    id("com.android.application") version "9.5.3" apply false
-    id("com.android.kotlin.multiplatform.library") version "9.5.3" apply false
+    alias(libs.plugins.kotlin.multiplatform) apply false
+    alias(libs.plugins.kotlin.compose) apply false
+    alias(libs.plugins.kotlin.serialization) apply false
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.android.kmp.library) apply false
     // Static analysis and formatting
-    id("org.jlleitschuh.gradle.ktlint") version "14.2.0" apply false
-    id("dev.detekt") version "2.0.0-alpha.6" apply false
+    alias(libs.plugins.ktlint) apply false
+    alias(libs.plugins.detekt) apply false
 }
 
 /** Declared project dependencies of [module] (simple names, self excluded). */
