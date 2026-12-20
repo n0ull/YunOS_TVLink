@@ -1,8 +1,8 @@
 import java.util.Properties
 
 plugins {
-    kotlin("plugin.compose")
-    id("com.android.application")
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.android.application)
 }
 
 val releaseProperties =
@@ -87,12 +87,13 @@ configurations.matching { it.name.contains("LintChecksClasspath") }.configureEac
 
 dependencies {
     implementation(project(":application"))
-    implementation("androidx.core:core:1.18.0")
-    implementation("androidx.compose.runtime:runtime:1.8.0")
-    implementation("androidx.compose.foundation:foundation:1.8.0")
-    implementation("androidx.compose.material3:material3:1.3.2")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
-    implementation("androidx.activity:activity-compose:1.13.0")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.runtime)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.core)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
     testImplementation(kotlin("test-junit"))
 }

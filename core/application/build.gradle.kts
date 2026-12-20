@@ -1,6 +1,6 @@
 plugins {
-    kotlin("multiplatform")
-    id("com.android.kotlin.multiplatform.library")
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.android.kmp.library)
 }
 
 kotlin {
@@ -23,17 +23,17 @@ kotlin {
     sourceSets {
         getByName("commonMain").apply {
             dependencies {
-                api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+                api(libs.kotlinx.coroutines.core)
                 implementation(project(":connection"))
                 implementation(project(":protocol"))
-                implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+                implementation(libs.kotlinx.serialization.json)
             }
         }
         getByName("androidMain").dependsOn(getByName("commonMain"))
         getByName("commonTest").apply {
             dependencies {
                 implementation(kotlin("test"))
-                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+                implementation(libs.kotlinx.coroutines.test)
             }
         }
         getByName("androidHostTest").dependsOn(getByName("commonTest"))
