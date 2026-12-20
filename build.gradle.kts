@@ -228,14 +228,20 @@ fun Project.exportRuntimeGraph(configurationName: String): Provider<File> {
     val taskName = "write${configurationName.replaceFirstChar { it.uppercaseChar() }}ForContracts"
     return tasks.register(taskName) {
         val classpath = ownerConfigurations.named(configurationName)
-        // Standalone resolution needs an explicit artifact type; without it the
-        // library runtime variants stay ambiguous. KMP Android libraries publish
-        // their runtime classes as the 'jar' variant.
-        classpath.get().incoming.attributes.attribute(
-            org.gradle.api.artifacts.type.ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE,
-            "jar",
-        )
-        inputs.files(classpath)
+        // 通过 artifact view 指定 variant，而不是改 configuration 自身的 attributes：
+        // 这个 task 可能在 configuration 已被别的 task 解析并锁定之后才创建，那时再改会直接失败。
+        // 独立解析仍需要 'jar' artifact type，KMP Android 库把 runtime classes 发布成这个 variant。
+        val files =
+            classpath
+                .get()
+                .incoming
+                .artifactView {
+                    attributes.attribute(
+                        org.gradle.api.artifacts.type.ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE,
+                        "jar",
+                    )
+                }.files
+        inputs.files(files)
         outputs.file(destination)
         doLast {
             val lines =
